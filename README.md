@@ -1,260 +1,218 @@
 # CampusOS
 
-College Management System — React + TypeScript + Vite frontend, Hono + Cloudflare Workers API, PostgreSQL (Neon) with Drizzle ORM.
+[![License](https://img.shields.io/badge/license-proprietary-lightgrey)](./LICENSE.md)
+[![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![React](https://img.shields.io/badge/React-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+[![Vite](https://img.shields.io/badge/Vite-646CFF?logo=vite&logoColor=white)](https://vite.dev/)
+[![Cloudflare](https://img.shields.io/badge/Cloudflare-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![Neon](https://img.shields.io/badge/Neon-00E599?logo=neon&logoColor=black)](https://neon.tech)
+[![pnpm](https://img.shields.io/badge/pnpm-F69220?logo=pnpm&logoColor=white)](https://pnpm.io/)
 
-## Stack
+## Introduction
 
-- **Frontend**: React 18 + TypeScript + Vite
-- **API**: Hono + TypeScript on Cloudflare Workers
-- **Database**: PostgreSQL on Neon with Drizzle ORM
-- **Auth**: Better Auth (email/password, server-side sessions)
-- **AI**: OpenRouter gateway (configurable model)
-- **Package Manager**: pnpm workspaces
+CampusOS is a student-focused college management system. The current product is **student-facing**: students register, log in, and manage their academic life from one place. Admin and faculty tooling exists only to maintain the data students see.
 
-## Repository Structure
+Full requirements live in [spec.md](./spec.md).
 
-```
+## Features
+
+- **Registration and login** — student sign-up with email/password sessions
+- **Dashboard** — fees, recent results, and campus activity at a glance
+- **Timetable** — weekly class schedule for the student's cohort
+- **Exams** — published date sheet and venues
+- **Results** — published marks with grades per subject
+- **Notes** — subject study material published by faculty
+- **Assignments** — coursework with due dates
+- **Submissions** — submit work, receive marks and feedback, get returned items
+- **Fees** — fee records with amounts, due dates, and payment status
+- **Circulars** — campus notices
+- **Profile management** — view and update personal details
+- **Session management** — active sessions list with per-session revocation
+- **Navbar search** — global search across the student's content
+- **AI assistant** *(optional)* — grounded Q&A via OpenRouter when configured
+
+## Tech Stack
+
+| Layer | Technology |
+|---|---|
+| Frontend | React, TypeScript, Vite |
+| Hosting (web) | Cloudflare Pages |
+| API | Hono on Cloudflare Workers |
+| Data | Drizzle ORM + Neon PostgreSQL |
+| Auth | Better Auth |
+| AI (optional) | OpenRouter |
+| Tooling | pnpm workspaces |
+
+## Project Structure
+
+```text
 campusos/
 ├── apps/
-│   ├── web/          # React + Vite frontend
-│   └── api/          # Hono + Cloudflare Workers API
-├── db/               # Drizzle schema, migrations, tooling
-├── assets/           # Brand assets (preserved)
+│   ├── web/          # React + Vite frontend (Cloudflare Pages)
+│   └── api/          # Hono API (Cloudflare Workers)
+├── db/               # Drizzle schema, migrations, seed
 ├── spec.md           # Software Requirements Specification
-├── package.json      # Root workspace config
-├── pnpm-workspace.yaml
-├── .env.example      # Environment template
-└── .gitignore
+├── LICENSE.md        # Proprietary license
+└── .env.example      # Environment template
 ```
+
+## Prerequisites
+
+- **Node.js** 20 or newer (`engines.node >= 20`)
+- **pnpm** 9 (pinned via `packageManager`)
+- **Git**
+- A **PostgreSQL** database (Neon recommended — free tier works)
 
 ## Quick Start
 
-### Prerequisites
-
-- Node.js 20+
-- pnpm 9+
-- Neon PostgreSQL database (or local PostgreSQL)
-- OpenRouter API key (optional, for AI features)
-
-### Installation
+Clone the repository:
 
 ```bash
-# Install all workspace dependencies
+git clone https://github.com/gitcasino/campusos.git
+cd campusos
+```
+
+Install dependencies:
+
+```bash
 pnpm install
+```
 
-# Copy environment template
+Create your environment file (see [Environment configuration](#environment-configuration)):
+
+```bash
 cp .env.example .env
-
-# Edit .env with your values
-# Required: DATABASE_URL, BETTER_AUTH_SECRET, BETTER_AUTH_URL
-# Optional: OPENROUTER_API_KEY, OPENROUTER_MODEL
 ```
 
-### Development
+Fill in `.env` with your database URL and secrets, then prepare the database:
 
 ```bash
-# Start web dev server (http://localhost:5173)
-pnpm dev
-
-# Start API dev server (http://localhost:8787)
-pnpm dev:api
-
-# Run both (requires two terminals)
-```
-
-### Database
-
-```bash
-# Generate migrations from schema changes
-pnpm db:generate
-
-# Apply migrations to database
 pnpm db:migrate
-
-# Open Drizzle Studio (GUI for database)
-pnpm db:studio
-
-# Seed deterministic development data (spec.md §19 — demo data only,
-# never real institutional data; idempotent). Re-seed from scratch with:
-#   SEED_RESET=1 pnpm db:seed   (development reset; refused in production)
 pnpm db:seed
-
-# Seeded demo accounts (development only):
-#   admin:   admin@campusdemo.edu
-#   faculty: rajat.kulkarni@campusdemo.edu
-#   student: aarav.sharma@campusdemo.edu
-# Password for ALL seeded accounts: CampusDemo#2026
 ```
 
-### Building
+Start the app:
 
 ```bash
-# Build all packages
-pnpm build
-
-# Build web only
-pnpm build:web
-
-# Build API only
-pnpm build:api
+pnpm dev
 ```
 
-### Code Quality
+```bash
+pnpm --filter api dev
+```
+
+Open http://localhost:5173 and log in with a seeded account (see [Database setup](#database-setup)).
+
+## Environment Configuration
+
+Start from the template:
 
 ```bash
-# TypeScript type checking
+cp .env.example .env
+```
+
+| Variable | Required | Description |
+|---|---|---|
+| `DATABASE_URL` | Yes | PostgreSQL connection string (Neon) |
+| `DATABASE_URL_UNPOOLED` | No | Direct endpoint for drizzle-kit migrations |
+| `BETTER_AUTH_SECRET` | Yes | Session secret, 32+ characters |
+| `BETTER_AUTH_URL` | Yes | Frontend URL, e.g. `http://localhost:5173` |
+| `CORS_ORIGIN` | Yes | Allowed frontend origin |
+| `APP_ENV` | Yes | `development` or `production` |
+| `OPENROUTER_API_KEY` | No | Enables the optional AI assistant |
+| `OPENROUTER_MODEL` | No | e.g. `openrouter/auto` |
+
+Never commit real secrets — `.env` is git-ignored.
+
+## Database Setup
+
+Apply migrations:
+
+```bash
+pnpm db:migrate
+```
+
+Seed deterministic development data (idempotent — safe to run repeatedly; a no-op once seeded):
+
+```bash
+pnpm db:seed
+```
+
+Re-seed from scratch with a destructive reset:
+
+```bash
+SEED_RESET=1 pnpm db:seed
+```
+
+**Warning:** `SEED_RESET=1` truncates all application tables and re-seeds. It is **development-only** and is refused when `APP_ENV=production`. Never run it against production data.
+
+Seeded demo accounts (development only), password `CampusDemo#2026`:
+
+| Role | Email |
+|---|---|
+| Student | `aarav.sharma@campusdemo.edu` |
+| Faculty | `rajat.kulkarni@campusdemo.edu` |
+| Admin | `admin@campusdemo.edu` |
+
+Inspect the database with Drizzle Studio:
+
+```bash
+pnpm db:studio
+```
+
+When schema changes, generate a migration first:
+
+```bash
+pnpm db:generate
+```
+
+## Development
+
+The web app and API run in separate terminals.
+
+Terminal 1 — frontend at http://localhost:5173:
+
+```bash
+pnpm dev
+```
+
+Terminal 2 — API at http://localhost:8787:
+
+```bash
+pnpm --filter api dev
+```
+
+Vite proxies `/api` to the API server, so the browser only needs the web URL.
+
+Quality checks:
+
+```bash
 pnpm typecheck
-
-# Linting
 pnpm lint
-
-# Tests
 pnpm test
+pnpm build
 ```
 
-## Environment Variables
+## Production / Deployment
 
-| Variable | Description | Required |
-|----------|-------------|----------|
-| `DATABASE_URL` | Neon PostgreSQL connection string | Yes |
-| `BETTER_AUTH_SECRET` | Auth session secret (32+ chars) | Yes |
-| `BETTER_AUTH_URL` | Frontend URL for auth callbacks | Yes |
-| `OPENROUTER_API_KEY` | OpenRouter API key | No (AI features) |
-| `OPENROUTER_MODEL` | Model identifier (e.g., `openrouter/auto`) | No |
-| `CORS_ORIGIN` | Frontend origin for CORS | Yes |
-| `APP_ENV` | Environment (`development`/`production`) | Yes |
+Intended architecture:
 
-## API Endpoints (v1)
-
-All endpoints are session-authenticated (better-auth cookie) and role-scoped
-server-side (`admin` / `faculty` / `student`). Students always get
-own-record-only reads; faculty get write access limited to their assigned
-subjects; admins manage full CRUD. Every mutating action writes an audit
-event.
-
-```
-/health                                — app health (no session)
-/health/db                             — live `select 1` probe (no session)
-/api/v1/auth/*                         — better-auth register/login/logout/session, change-password,
-                                        my-sessions (own list + revoke), reset-password (admin)
-/api/v1/people/*                       — students, faculty, profile (own), admin accounts
-                                        (create / role / disable / enable / delete)
-/api/v1/academic/*                     — courses, subjects, offerings, faculty-subject links
-/api/v1/schedule/*                     — timetable entries + exam entries (conflict-checked)
-/api/v1/learning/*                     — results, notes, assignments, submissions (+ grading)
-/api/v1/ops/*                          — circulars, fees (ledger), audit, dashboard metrics,
-                                        search (role-scoped global search)
-/api/v1/ai/assistant                   — role-scoped, tool-based AI helper (OpenRouter)
+```text
+React + Vite
+→ Cloudflare Pages
+→ Cloudflare Workers + Hono
+→ Neon PostgreSQL
 ```
 
-Error shape is stable (spec.md §22):
+- **Web**: Cloudflare Pages — build command `pnpm build:web`, output `apps/web/dist` (SPA fallback via `apps/web/public/_redirects`).
+- **API**: Cloudflare Workers — build with `pnpm build:api`, configure secrets with `wrangler secret put` (never in source).
+- **Database**: Neon — pooled URL at runtime, unpooled URL for migrations.
+- **Auth**: Better Auth sessions handled server-side on the Worker.
+- **AI**: optional OpenRouter key configured as a Worker secret; the product works without it.
 
-```json
-{ "error": { "code": "FORBIDDEN", "message": "...", "requestId": "…" } }
-```
-
-## Feature Notes
-
-- **Auth**: registration is student-only and server-enforced (the role is
-  stamped in a Better Auth `databaseHooks.user.create.before` hook, never
-  accepted from client input). Faculty/admin accounts are created by admins
-  in-app and linked to user accounts.
-- **Archival**: students, programs and subjects are archived (status flags)
-  rather than deleted so historical records survive.
-- **Scheduling**: timetable and exam entries are rejected when they overlap
-  the same cohort, faculty member or room (`TIMETABLE_CONFLICT` /
-  `EXAM_CONFLICT`).
-- **Publication gates**: notes, assignments, results, exams and circulars
-  follow draft → published → archived lifecycles; students only ever see
-  published entries for their own scope.
-- **Fees**: an append-and-adjust ledger; `paid > due` is rejected by both the
-  API and a database CHECK constraint; overdue status derives from due date.
-- **Audit**: every mutation records actor/action/resource/event metadata;
-  audit reads are admin-only and writes never block the underlying action.
-- **AI** (optional, OpenRouter free tier): the assistant maps each question
-  to a fixed, role-authorized server-side tool; the model never receives SQL
-  or credentials and answers are grounded in the tool's rows. Unconfigured or
-  unreachable providers fail closed with a clear 503/502 message.
-
-## Health Checks
-
-- `GET /health` — Application health
-- `GET /health/db` — Database connectivity
-
-## Deployment
-
-- **Frontend**: Cloudflare Pages (build command `pnpm build:web`, output `apps/web/dist`;
-  SPA fallback provided by `apps/web/public/_redirects`)
-- **API**: Cloudflare Workers (`pnpm build:api`; secrets via `wrangler secret put` or dashboard)
-- **Database**: Neon PostgreSQL (pooled `DATABASE_URL` for runtime, unpooled for migrations)
-- **Secrets**: Configure via Cloudflare dashboard (never in source)
-- **CI**: `.github/workflows/ci.yml` runs `pnpm typecheck`, `pnpm lint`, `pnpm test`,
-  `pnpm build` on pushes to `main` and on pull requests
-
-## Operating Envelope
-
-How the system behaves in day-to-day operation (spec.md §26):
-
-**Runtime surfaces**
-
-- Web dev server: `http://localhost:5173` (Vite; proxies `/api` to the API dev server)
-- API dev server: `http://localhost:8787` (Wrangler; serves `/api/v1/*`, `/health*`)
-- Production: Cloudflare Pages (static SPA) + Cloudflare Workers (API), Neon Postgres
-
-**Quality gates (run locally and in CI, in this order)**
-
-```bash
-pnpm typecheck   # tsc across web, api, db
-pnpm lint        # eslint across web, api
-pnpm test        # vitest: API suite + web smoke test
-pnpm build       # vite production bundle + wrangler deploy --dry-run
-```
-
-**Requests, limits and validation**
-
-- Pagination: default 20 rows, server maximum 100 (`page`, `pageSize`, `q`)
-- Rate limits (per IP): login 10 / register 20 / change-password 10 /
-  reset-password 30 per 15 minutes; AI assistant 20 per hour — all return
-  HTTP 429 with a stable error code
-- CSRF: state-changing methods require a same-deploy `Origin` (or no Origin
-  for non-browser clients); foreign origins get `CSRF_ORIGIN_REJECTED` (403)
-- Validation failures return `VALIDATION_FAILED` (400) with the first issue
-  message, per-path `details` and the request `requestId`
-
-**Sessions and accounts**
-
-- Session cookies: Better Auth, 7-day secure cookie cache; logout revokes the
-  server session
-- Settings → Active Sessions lists the signed-in user's own sessions (IDs and
-  labels only, never tokens) with per-session revocation
-- Admins mediate password resets (email delivery is out of scope): the reset
-  endpoint rewrites the credential and revokes every session of the target
-- Disabled accounts (`user.disabled_at`) cannot log in and are rejected on
-  every authenticated request; disabling revokes all of their sessions
-
-**Scoping rules**
-
-- Students: own records only; published content for their own cohort/program
-- Faculty: read/write only within assigned subjects; dashboard aggregates
-  are computed from that scope
-- Admins: full CRUD plus provisioning, lifecycle and audit access
-
-**AI (optional)**
-
-- Core product works without AI. Missing key → `AI_UNAVAILABLE` (503);
-  provider/tool failures → controlled 502 codes. The model only ever calls
-  fixed, role-authorized read-only tools server-side.
-
-**Known limits**
-
-- No OAuth/social login; registration is student-only by design
-- No email delivery (invites/resets are admin-mediated in-app)
-- Demo/seed data only from `pnpm db:seed` — never real institutional data
-
-## Specification
-
-See [spec.md](./spec.md) for the complete Software Requirements Specification.
+Deployment is not yet automated end-to-end; CI (`.github/workflows/ci.yml`) runs typecheck, lint, tests, and builds on pushes and pull requests.
 
 ## License
 
-Proprietary — All Rights Reserved
+CampusOS is proprietary software, © 2026 Rahul Krishna R. All rights reserved. See [LICENSE.md](./LICENSE.md).
