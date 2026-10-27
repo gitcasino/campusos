@@ -1,4 +1,4 @@
-name = "campusos-api"
+name = "campusos"
 main = "src/index.ts"
 # Wrangler 3.114.x bundles a runtime supporting dates up to 2025-07-18.
 # This project targets Node 20 (Wrangler 4 requires Node >= 22), so the
