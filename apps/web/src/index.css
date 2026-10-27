@@ -1,17 +1,11 @@
-* {
-  margin: 0;
-  padding: 0;
-  box-sizing: border-box;
-}
+/*
+ * CampusOS global stylesheet entry.
+ * 1) template.css  — the TemplateMo 607 Glass Admin stylesheet (visual source
+ *    of truth), ported verbatim with CampusOS brand color values.
+ * 2) campusos.css  — CampusOS brand layer (logo assets, sample-data chips,
+ *    auth feedback states, accessibility).
+ */
 
-body {
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  background-color: #f8fafc;
-  color: #1e293b;
-}
-
-#root {
-  min-height: 100vh;
-}
+@import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=Space+Mono:wght@400;700&display=swap');
+@import './styles/template.css';
+@import './styles/campusos.css';

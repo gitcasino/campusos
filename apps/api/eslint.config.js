@@ -3,7 +3,7 @@ import tseslint from '@typescript-eslint/eslint-plugin';
 import tsParser from '@typescript-eslint/parser';
 
 export default [
-  { ignores: ['dist', 'node_modules'] },
+  { ignores: ['dist', 'node_modules', '.wrangler/**'] },
   {
     files: ['**/*.ts'],
     languageOptions: {
@@ -23,6 +23,9 @@ export default [
         Response: 'readonly',
         Headers: 'readonly',
         crypto: 'readonly',
+        AbortController: 'readonly',
+        AbortSignal: 'readonly',
+        structuredClone: 'readonly',
       },
     },
     plugins: {

@@ -1,10 +1,20 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/png" href="/campusos_favicon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>CampusOS</title>
+    <title>CampusOS — College Management System</title>
+    <meta name="description" content="CampusOS — College Management System. Academics, administration and community, all in one place." />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <script>
+      // Prevent theme flash: match the persisted preference before first paint.
+      document.documentElement.setAttribute(
+        'data-theme',
+        localStorage.getItem('theme') === 'light' ? 'light' : 'dark'
+      );
+    </script>
   </head>
   <body>
     <div id="root"></div>

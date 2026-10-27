@@ -9,7 +9,7 @@
     "build": "pnpm --filter web build && pnpm --filter api build",
     "build:web": "pnpm --filter web build",
     "build:api": "pnpm --filter api build",
-    "typecheck": "pnpm --filter web typecheck && pnpm --filter api typecheck",
+    "typecheck": "pnpm --filter web typecheck && pnpm --filter api typecheck && pnpm --filter db typecheck",
     "lint": "pnpm --filter web lint && pnpm --filter api lint",
     "test": "pnpm --filter web test && pnpm --filter api test",
     "db:generate": "pnpm --filter db db:generate",

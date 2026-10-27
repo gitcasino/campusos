@@ -1,16 +1,24 @@
-// Better Auth configuration placeholder
-// Full implementation will be added during authentication feature implementation
+// Better Auth configuration
 // Per spec.md section 4: email/username + password login, secure server-side sessions
 
 import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from '@better-auth/drizzle-adapter';
 import { createDbClient } from '../db/client';
+import * as schema from '@campusos/db';
 
-export const auth = (databaseUrl: string) =>
+export const createAuth = (databaseUrl: string, secret: string, url: string) =>
   betterAuth({
     database: drizzleAdapter(createDbClient(databaseUrl), {
       provider: 'pg',
+      schema,
     }),
+    advanced: {
+      database: {
+        // The schema requires UUID primary keys on user/session/account;
+        // Better Auth's default nano-style ids are rejected by Postgres.
+        generateId: () => crypto.randomUUID(),
+      },
+    },
     emailAndPassword: {
       enabled: true,
       requireEmailVerification: false, // Admin-mediated password reset initially per spec
@@ -21,5 +29,37 @@ export const auth = (databaseUrl: string) =>
         maxAge: 60 * 60 * 24 * 7, // 7 days
       },
     },
+    user: {
+      additionalFields: {
+        role: {
+          type: 'string',
+          required: true,
+          defaultValue: 'student',
+          input: false, // Client input never reaches role; the hook below sets it
+        },
+      },
+    },
+    databaseHooks: {
+      user: {
+        create: {
+          // Explicitly assigns the STUDENT role on every account creation.
+          // Public self-registration must never leave role blank and must
+          // never honor a client-supplied role (input:false above rejects
+          // client input; this hook stamps the server-side value).
+          before: async (user) => {
+            const student = { ...user, role: 'student' as const };
+            return { data: student };
+          },
+        },
+      },
+    },
+    secret,
+    baseURL: url,
     trustedOrigins: ['http://localhost:5173'],
   });
+
+export type Auth = ReturnType<typeof createAuth>;
+
+// Extract Session and User types from the auth instance
+export type Session = Auth['$Infer']['Session']['session'];
+export type User = Auth['$Infer']['Session']['user'];
