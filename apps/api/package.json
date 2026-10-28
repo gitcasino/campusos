@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@better-auth/drizzle-adapter": "^1.0.0",
+    "@campusos/db": "workspace:*",
     "@hono/zod-validator": "^0.9.1",
     "@neondatabase/serverless": "^1.2.0",
     "better-auth": "^1.7.12",

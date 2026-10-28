@@ -29,7 +29,7 @@ export function FeesPage() {
   const isStudent = user?.role === 'student';
 
   const students = useResource<Student>('/api/v1/people/students', { enabled: isAdmin });
-  const fees = useResource<FeeRecord>(isStudent ? '/api/v1/ops/fees' : '/api/v1/ops/fees', { enabled: !isAdmin ? true : true });
+  const fees = useResource<FeeRecord>('/api/v1/ops/fees');
 
   const studentOptions = (isAdmin ? students.data : []).filter((s) => s.enrollmentStatus === 'active').map((s) => ({
     value: s.id,

@@ -47,7 +47,8 @@ app.use('*', async (c, next) => {
   const auth = createAuth(
     runtimeEnv.DATABASE_URL,
     runtimeEnv.BETTER_AUTH_SECRET,
-    runtimeEnv.BETTER_AUTH_URL
+    runtimeEnv.BETTER_AUTH_URL,
+    [runtimeEnv.CORS_ORIGIN, runtimeEnv.BETTER_AUTH_URL]
   );
 
   c.set('auth', auth);

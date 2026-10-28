@@ -12,10 +12,8 @@ interface NavbarProps {
 }
 
 /**
- * Template top navbar (template/index.html):
- * page title (optionally wrapped in a .page-header breadcrumb), search box
- * and the theme toggle. Dashboard pages also carry a "sample data" chip so
- * placeholder content is never mistaken for live production metrics.
+ * Top navbar: page title (optionally wrapped in a .page-header breadcrumb),
+ * search box and the theme toggle.
  *
  * The search box is wired to GET /api/v1/ops/search (role-scoped results,
  * debounced) with a keyboard-navigable result popover.
@@ -108,7 +106,6 @@ export function Navbar({ title, breadcrumb, searchPlaceholder = 'Search anything
       <div className="page-header">
         <h1 className="page-title">{title}</h1>
         {breadcrumb && <div className="page-breadcrumb">{breadcrumb}</div>}
-        <span className="mock-chip">Sample data · not live</span>
       </div>
 
       <div className="navbar-right">

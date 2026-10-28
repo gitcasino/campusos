@@ -7,8 +7,11 @@ main = "src/index.ts"
 compatibility_date = "2025-07-18"
 compatibility_flags = ["nodejs_compat"]
 
+# Local development config only: `pnpm dev:api` runs the API on Wrangler.
+# Production is deployed on Vercel (see vercel.json), where APP_ENV and all
+# other runtime variables come from the Vercel environment.
 [vars]
-APP_ENV = "production"
+APP_ENV = "development"
 
 [observability]
 enabled = true

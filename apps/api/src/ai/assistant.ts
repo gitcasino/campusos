@@ -269,6 +269,43 @@ const tools: ToolDef[] = [
     },
   },
   {
+    name: 'get_my_assignments',
+    scope: ['admin', 'faculty', 'student'],
+    description: "List assignments you are allowed to see: students get their cohort's published assignments, faculty their assigned subjects.",
+    args: 'none',
+    run: async (ctx) => {
+      const conditions = [eq(assignment.publicationState, 'published')];
+
+      if (ctx.user.role === 'student') {
+        const studentId = await studentIdForUser(ctx.db, ctx.user.id);
+        if (!studentId) return { tool: 'get_my_assignments', rows: [] };
+        const own = await ctx.db.select({ programId: student.programId }).from(student).where(eq(student.id, studentId)).limit(1);
+        const programId = own[0]?.programId;
+        if (!programId) return { tool: 'get_my_assignments', rows: [] };
+        conditions.push(eq(assignment.courseId, programId));
+      } else if (ctx.user.role === 'faculty') {
+        const facultyId = await facultyIdForUser(ctx.db, ctx.user.id);
+        const subjectIds = facultyId ? await subjectIdsForFaculty(ctx.db, facultyId) : [];
+        if (subjectIds.length === 0) return { tool: 'get_my_assignments', rows: [] };
+        conditions.push(inArray(assignment.subjectId, subjectIds));
+      }
+
+      const rows = await ctx.db
+        .select({
+          title: assignment.title,
+          subject: subject.code,
+          dueDate: assignment.dueDate,
+          maxMarks: assignment.maxMarks,
+        })
+        .from(assignment)
+        .innerJoin(subject, eq(subject.id, assignment.subjectId))
+        .where(and(...conditions))
+        .orderBy(assignment.dueDate)
+        .limit(10);
+      return { tool: 'get_my_assignments', rows };
+    },
+  },
+  {
     name: 'list_unpaid_fees',
     scope: ['admin'],
     description: 'List recent outstanding fee obligations across the institution.',
@@ -365,6 +402,83 @@ const tools: ToolDef[] = [
 ];
 
 // ---------------------------------------------------------------------------
+// Deterministic intent classification
+// ---------------------------------------------------------------------------
+
+// Keyword rules for the fixed no-argument tools. Evaluated only against the
+// caller's authorized tool names, so scope stays enforced server-side. Rule
+// order breaks equal-score ties (most specific first).
+const INTENT_RULES: Array<{ tool: string; patterns: RegExp[] }> = [
+  {
+    tool: 'get_my_fee_status',
+    patterns: [
+      /\bfees?\b/i,
+      /\bpay(ment|ments)?\b/i,
+      /\bpaid\b/i,
+      /\bowe[sd]?\b/i,
+      /\bowing\b/i,
+      /\bbalance\b/i,
+      /\bdues?\b/i,
+      /\btuition\b/i,
+      /\bledger\b/i,
+      /\barrears\b/i,
+      /\boutstanding\b/i,
+    ],
+  },
+  {
+    tool: 'list_unpaid_fees',
+    patterns: [/\bunpaid\b/i, /\boutstanding\b/i, /\bowe[sd]?\b/i, /\bowing\b/i, /\barrears\b/i, /\bdues?\b/i],
+  },
+  {
+    tool: 'get_my_exam_schedule',
+    patterns: [/\bexams?\b/i, /\bdate\s+sheet\b/i, /\bhall\s+ticket\b/i, /\bexam\s+(schedule|timetable)\b/i],
+  },
+  {
+    tool: 'get_my_timetable',
+    patterns: [/\btimetables?\b/i, /\bclass\s+schedule\b/i, /\bschedule\b/i, /\bclasses\b/i],
+  },
+  {
+    tool: 'get_my_results',
+    patterns: [/\bresults?\b/i, /\bmarks?\b/i, /\bgrades?\b/i, /\bscores?\b/i, /\bhow\s+(did|do)\s+i\s+do\b/i],
+  },
+  {
+    tool: 'get_my_feeds',
+    patterns: [/\bcirculars?\b/i, /\bnotices?\b/i, /\bannouncements?\b/i, /\bfeeds?\b/i, /\bnews\b/i, /\bwhat'?s\s+new\b/i],
+  },
+  {
+    tool: 'get_my_submission_status',
+    patterns: [/\bsubmissions?\b/i, /\bsubmit(ted|s)?\b/i, /\bturned\s+in\b/i, /\bgraded\b/i],
+  },
+  {
+    tool: 'get_my_assignments',
+    patterns: [/\bassignments?\b/i, /\bhomework\b/i, /\bclasswork\b/i, /\bpending\b/i],
+  },
+];
+
+/**
+ * Deterministic question -> tool routing for the no-argument tools.
+ * Returns null when no rule matches, so callers can fall back to the
+ * model-driven planner (search-style tools) or the honest fallback answer.
+ */
+export function classifyIntent(
+  question: string,
+  allowedToolNames: string[]
+): { tool: string; args: Record<string, string> } | null {
+  const normalized = question.toLowerCase();
+  let best: { tool: string; score: number } | null = null;
+
+  for (const rule of INTENT_RULES) {
+    if (!allowedToolNames.includes(rule.tool)) continue;
+    const score = rule.patterns.filter((pattern) => pattern.test(normalized)).length;
+    if (score > 0 && (!best || score > best.score)) {
+      best = { tool: rule.tool, score };
+    }
+  }
+
+  return best ? { tool: best.tool, args: {} } : null;
+}
+
+// ---------------------------------------------------------------------------
 // Assistant orchestration
 // ---------------------------------------------------------------------------
 
@@ -407,25 +521,37 @@ export async function runAssistant(input: AssistantContext): Promise<Outcome> {
     .map((t) => `- ${t.name}: ${t.description} Arguments: ${t.args}`)
     .join('\n');
 
-  // Step 1: model picks a tool + arguments (no SQL, fixed catalogue only).
-  let planContent: string;
-  try {
-    planContent = await openRouter(ctx, [
-      {
-        role: 'system',
-        content:
-          `You are the CampusOS assistant. Select exactly one data tool from the catalogue ` +
-          `and respond with ONLY JSON: {"tool": "<name>", "args": {...}}. ` +
-          `If no tool fits the user question, respond {"tool": null, "args": {}}.\n\nTools:\n${toolCatalogue}`,
-      },
-      { role: 'user', content: ctx.question.slice(0, 500) },
-    ]);
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : 'unknown error';
-    return { ok: false, code: 'AI_PROVIDER_ERROR', message: `AI assistant is unavailable right now (${detail}). Core CampusOS features are unaffected.` };
+  // Step 1a: deterministic routing for the fixed no-argument tools. Common
+  // questions (fees, timetable, exams, results, circulars, assignments) must
+  // not depend on the model's JSON discipline to reach an authorized tool.
+  let plan: { tool: string | null; args: Record<string, string> } | null = classifyIntent(
+    ctx.question,
+    allowed.map((t) => t.name)
+  );
+
+  // Step 1b: model picks a tool + arguments for search-style questions
+  // (no SQL, fixed catalogue only) when deterministic routing has no match.
+  if (!plan) {
+    let planContent: string;
+    try {
+      planContent = await openRouter(ctx, [
+        {
+          role: 'system',
+          content:
+            `You are the CampusOS assistant. Select exactly one data tool from the catalogue ` +
+            `and respond with ONLY JSON: {"tool": "<name>", "args": {...}}. ` +
+            `If no tool fits the user question, respond {"tool": null, "args": {}}.\n\nTools:\n${toolCatalogue}`,
+        },
+        { role: 'user', content: ctx.question.slice(0, 500) },
+      ]);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'unknown error';
+      return { ok: false, code: 'AI_PROVIDER_ERROR', message: `AI assistant is unavailable right now (${detail}). Core CampusOS features are unaffected.` };
+    }
+
+    plan = safeParsePlan(planContent);
   }
 
-  const plan = safeParsePlan(planContent);
   if (!plan || !plan.tool) {
     // Degraded-but-honest answer without a tool.
     return {

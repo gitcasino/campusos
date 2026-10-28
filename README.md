@@ -4,7 +4,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![React](https://img.shields.io/badge/React-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![Vite](https://img.shields.io/badge/Vite-646CFF?logo=vite&logoColor=white)](https://vite.dev/)
-[![Cloudflare](https://img.shields.io/badge/Cloudflare-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
+[![Vercel](https://img.shields.io/badge/Vercel-000000?logo=vercel&logoColor=white)](https://vercel.com/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Neon](https://img.shields.io/badge/Neon-00E599?logo=neon&logoColor=black)](https://neon.tech)
 [![pnpm](https://img.shields.io/badge/pnpm-F69220?logo=pnpm&logoColor=white)](https://pnpm.io/)
@@ -37,8 +37,8 @@ Full requirements live in [spec.md](./spec.md).
 | Layer | Technology |
 |---|---|
 | Frontend | React, TypeScript, Vite |
-| Hosting (web) | Cloudflare Pages |
-| API | Hono on Cloudflare Workers |
+| Hosting | Vercel (Vite frontend + Hono API services) |
+| Local API dev | Wrangler (Cloudflare Workers runtime) |
 | Data | Drizzle ORM + Neon PostgreSQL |
 | Auth | Better Auth |
 | AI (optional) | OpenRouter |
@@ -49,9 +49,10 @@ Full requirements live in [spec.md](./spec.md).
 ```text
 campusos/
 ├── apps/
-│   ├── web/          # React + Vite frontend (Cloudflare Pages)
-│   └── api/          # Hono API (Cloudflare Workers)
+│   ├── web/          # React + Vite frontend (Vercel service: frontend)
+│   └── api/          # Hono API (Vercel service: backend)
 ├── db/               # Drizzle schema, migrations, seed
+├── vercel.json       # Vercel Services routing (frontend + backend)
 ├── spec.md           # Software Requirements Specification
 ├── LICENSE.md        # Proprietary license
 └── .env.example      # Environment template
@@ -196,22 +197,22 @@ pnpm build
 
 ## Production / Deployment
 
-Intended architecture:
+Architecture:
 
 ```text
 React + Vite
-→ Cloudflare Pages
-→ Cloudflare Workers + Hono
+→ Vercel (frontend service, SPA)
+→ Vercel Functions + Hono (backend service)
 → Neon PostgreSQL
 ```
 
-- **Web**: Cloudflare Pages — build command `pnpm build:web`, output `apps/web/dist` (SPA fallback via `apps/web/public/_redirects`).
-- **API**: Cloudflare Workers — build with `pnpm build:api`, configure secrets with `wrangler secret put` (never in source).
+- **Routing**: the root [`vercel.json`](./vercel.json) defines two Vercel Services — `frontend` (`apps/web`) and `backend` (`apps/api`) — and routes `/api/*` and `/health*` to the backend, everything else to the frontend SPA.
+- **API build**: Vercel's zero-config Hono detection compiles `apps/api/src/index.ts`; there is intentionally no API build script. Local API development uses `pnpm dev:api` (Wrangler).
 - **Database**: Neon — pooled URL at runtime, unpooled URL for migrations.
-- **Auth**: Better Auth sessions handled server-side on the Worker.
-- **AI**: optional OpenRouter key configured as a Worker secret; the product works without it.
-
-Deployment is not yet automated end-to-end; CI (`.github/workflows/ci.yml`) runs typecheck, lint, tests, and builds on pushes and pull requests.
+- **Environment**: set `DATABASE_URL`, `DATABASE_URL_UNPOOLED`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `CORS_ORIGIN`, `APP_ENV=production`, and optionally `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` in the Vercel project environment. Never commit secrets.
+- **Auth**: Better Auth sessions handled server-side; trusted origins come from `CORS_ORIGIN` and `BETTER_AUTH_URL`.
+- **AI**: optional OpenRouter key; the product works without it (the assistant returns a controlled `AI_UNAVAILABLE` state).
+- **CI**: `.github/workflows/ci.yml` runs typecheck, lint, tests, and the web build on pushes and pull requests.
 
 ## License
 
