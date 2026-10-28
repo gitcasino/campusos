@@ -1,9 +1,11 @@
-// AI assistant routes (/api/v1/ai).
+
+ // AI assistant routes (/api/v1/ai).
 // Per spec.md section 7: authorized, tool-based, DB-grounded assistant.
 // The LLM never receives arbitrary SQL or credentials; tools are fixed
 // server-side functions scoped to the authenticated user's role.
 
 import { Hono } from 'hono';
+import { env } from 'hono/adapter';
 import { createMiddleware } from 'hono/factory';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
@@ -31,6 +33,7 @@ function rateLimitAi() {
     const key = `ai:${c.req.header('CF-Connecting-IP') ?? 'unknown'}`;
     const now = Date.now();
     const entry = hits.get(key);
+
     if (!entry || entry.resetAt < now) {
       hits.set(key, { count: 1, resetAt: now + WINDOW_MS });
     } else {
@@ -48,6 +51,7 @@ function rateLimitAi() {
         );
       }
     }
+
     await next();
   });
 }
@@ -65,9 +69,15 @@ export function createAiRoutes() {
       const db = c.get('db');
       const { question } = c.req.valid('json');
 
-      if (!c.env.OPENROUTER_API_KEY) {
+      // Read environment variables through Hono's adapter so this route
+      // uses the same environment access pattern as the API entry point.
+      const runtimeEnv = env<Env>(c);
+      const apiKey = runtimeEnv.OPENROUTER_API_KEY;
+
+      if (!apiKey) {
         // AI is optional per spec.md 7.2/7.4 — a controlled state, not a crash.
         logWarn('ai.unavailable', { requestId: c.get('requestId') });
+
         return c.json(
           {
             error: {
@@ -81,8 +91,8 @@ export function createAiRoutes() {
       }
 
       const result = await runAssistant({
-        apiKey: c.env.OPENROUTER_API_KEY,
-        model: c.env.OPENROUTER_MODEL || 'openrouter/auto',
+        apiKey,
+        model: runtimeEnv.OPENROUTER_MODEL || 'openrouter/auto',
         db,
         user: { id: user.id, role: user.role as Role, name: user.name },
         question,
@@ -90,7 +100,11 @@ export function createAiRoutes() {
       });
 
       if (!result.ok) {
-        logWarn('ai.failed', { requestId: c.get('requestId'), code: result.code });
+        logWarn('ai.failed', {
+          requestId: c.get('requestId'),
+          code: result.code,
+        });
+
         return c.json(
           {
             error: {
@@ -113,3 +127,4 @@ export function createAiRoutes() {
 
   return routes;
 }
+
