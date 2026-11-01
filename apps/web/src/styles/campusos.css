@@ -665,6 +665,49 @@
   font-style: italic;
 }
 
+.chat-bubble.chat-error {
+  border-color: rgba(214, 92, 92, 0.55);
+  background: rgba(214, 92, 92, 0.12);
+  color: var(--text-primary);
+}
+
+/* Structured tool rows rendered under a grounded assistant answer. */
+.chat-data {
+  max-width: 100%;
+  margin-top: var(--space-1);
+  overflow-x: auto;
+}
+
+.chat-turn.user .chat-data {
+  align-self: flex-end;
+}
+
+.chat-data-table {
+  border-collapse: collapse;
+  font-size: var(--text-xs);
+  color: var(--text-primary);
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-md);
+}
+
+.chat-data-table th,
+.chat-data-table td {
+  padding: var(--space-1) var(--space-2);
+  text-align: left;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--glass-border);
+}
+
+.chat-data-table th {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.chat-data-table tr:last-child td {
+  border-bottom: none;
+}
+
 .chat-input {
   display: flex;
   gap: var(--space-2);

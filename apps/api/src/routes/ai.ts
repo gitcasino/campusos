@@ -63,11 +63,25 @@ export function createAiRoutes() {
     '/assistant',
     requireAuth,
     rateLimitAi(),
-    zValidator('json', z.object({ question: z.string().min(1).max(500) })),
+    zValidator(
+      'json',
+      z.object({
+        question: z.string().min(1).max(500),
+        history: z
+          .array(
+            z.object({
+              role: z.enum(['user', 'assistant']),
+              text: z.string().max(1000),
+            })
+          )
+          .max(20)
+          .optional(),
+      })
+    ),
     async (c) => {
       const user = c.get('user')!;
       const db = c.get('db');
-      const { question } = c.req.valid('json');
+      const { question, history } = c.req.valid('json');
 
       // Read environment variables through Hono's adapter so this route
       // uses the same environment access pattern as the API entry point.
@@ -96,6 +110,7 @@ export function createAiRoutes() {
         db,
         user: { id: user.id, role: user.role as Role, name: user.name },
         question,
+        history,
         requestId: c.get('requestId'),
       });
 
@@ -120,7 +135,9 @@ export function createAiRoutes() {
       return c.json({
         answer: result.answer,
         tool: result.tool ?? null,
-        grounded: true,
+        // "grounded" is honest: only tool-backed answers are DB-grounded.
+        grounded: Boolean(result.tool),
+        data: result.data ?? null,
       });
     }
   );
