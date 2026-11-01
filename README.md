@@ -122,7 +122,7 @@ cp .env.example .env
 | `CORS_ORIGIN` | Yes | Allowed frontend origin |
 | `APP_ENV` | Yes | `development` or `production` |
 | `OPENROUTER_API_KEY` | No | Enables the optional AI assistant |
-| `OPENROUTER_MODEL` | No | e.g. `openrouter/auto` |
+| `OPENROUTER_MODEL` | No | e.g. `google/gemini-2.5-flash-lite` (must support native tool calling) |
 
 Never commit real secrets — `.env` is git-ignored.
 

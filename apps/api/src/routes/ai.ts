@@ -106,7 +106,9 @@ export function createAiRoutes() {
 
       const result = await runAssistant({
         apiKey,
-        model: runtimeEnv.OPENROUTER_MODEL || 'openrouter/auto',
+        // Default must support native tool calling (spec.md 9.2) — the
+        // configured model advertises `tools`/`tool_choice` on OpenRouter.
+        model: runtimeEnv.OPENROUTER_MODEL || 'google/gemini-2.5-flash-lite',
         db,
         user: { id: user.id, role: user.role as Role, name: user.name },
         question,
