@@ -1,10 +1,13 @@
 // Assistant page — the conversational, authorized, DB-grounded AI companion
 // (spec.md section 7). Sends bounded conversation history for contextual
 // follow-ups, persists turns across navigation (sessionStorage, per account),
-// renders tool rows as structured tables, and maps error codes to friendly
-// copy — raw server traces are never shown.
+// renders tool rows as structured tables, maps error codes to friendly copy —
+// raw server traces are never shown — and renders answers with a small
+// dependency-free markdown-lite renderer (paragraphs, lists, bold, inline
+// code, fenced code) inside the scroll-pinned chat card.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { post, ApiError } from '../api/client';
 import { useAuth } from '../hooks/useAuth';
 import { PageHeader } from '../components/ui';
@@ -149,6 +152,70 @@ function dataTable(rows: Array<Record<string, unknown>>) {
   );
 }
 
+/* ---- Markdown-lite rendering (no dependencies, no raw HTML) ----
+   Supports exactly what the assistant emits: paragraphs split on blank
+   lines, bullet/numbered lists, **bold**, `inline code`, and ``` fences
+   (the fence's first line may be a language tag). Everything else is
+   shown as plain pre-wrapped text. */
+const FENCE_LANGS = new Set([
+  'ts', 'tsx', 'js', 'jsx', 'javascript', 'typescript', 'python', 'py',
+  'json', 'bash', 'sh', 'shell', 'sql', 'html', 'css', 'text', 'txt',
+  'md', 'diff', 'java', 'c', 'cpp', 'go', 'rust', 'rs', 'yaml', 'yml',
+  'ini', 'env', 'graphql', 'react',
+]);
+const LIST_ITEM = /^\s*(?:[-*•]|\d+[.)])\s+/;
+
+function renderInline(text: string): ReactNode[] {
+  const nodes: ReactNode[] = [];
+  const pattern = /(\*\*[^*\n]+\*\*|`[^`\n]+`)/g;
+  let cursor = 0;
+  let key = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > cursor) nodes.push(text.slice(cursor, match.index));
+    const token = match[0];
+    if (token.startsWith('**')) {
+      nodes.push(<strong key={key++}>{token.slice(2, -2)}</strong>);
+    } else {
+      nodes.push(<code key={key++}>{token.slice(1, -1)}</code>);
+    }
+    cursor = match.index + token.length;
+  }
+  if (cursor < text.length) nodes.push(text.slice(cursor));
+  return nodes;
+}
+
+function renderMessage(text: string): ReactNode {
+  const blocks: ReactNode[] = [];
+  let key = 0;
+  text.split('```').forEach((segment, index) => {
+    if (index % 2 === 1) {
+      const lines = segment.split('\n');
+      if (lines.length > 1 && FENCE_LANGS.has(lines[0].trim().toLowerCase())) lines.shift();
+      blocks.push(
+        <pre key={key++}>
+          <code>{lines.join('\n').replace(/\n+$/, '')}</code>
+        </pre>
+      );
+      return;
+    }
+    for (const para of segment.split(/\n{2,}/)) {
+      if (!para.trim()) continue;
+      const lines = para.split('\n');
+      if (lines.every((line) => LIST_ITEM.test(line))) {
+        const ordered = /^\s*\d+[.)]\s+/.test(lines[0]);
+        const items = lines.map((line, lineIndex) => (
+          <li key={lineIndex}>{renderInline(line.replace(LIST_ITEM, ''))}</li>
+        ));
+        blocks.push(ordered ? <ol key={key++}>{items}</ol> : <ul key={key++}>{items}</ul>);
+      } else {
+        blocks.push(<p key={key++}>{renderInline(para)}</p>);
+      }
+    }
+  });
+  return blocks;
+}
+
 interface ChatUser {
   id: string;
   role: 'admin' | 'faculty' | 'student';
@@ -161,6 +228,30 @@ function AssistantChat({ user }: { user: ChatUser | null }) {
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Smart auto-scroll: follow new messages only while the user is near the
+  // bottom of the history, so reading older messages never gets yanked.
+  const logRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottom = useRef(true);
+  const firstScroll = useRef(true);
+
+  function handleLogScroll() {
+    const el = logRef.current;
+    if (!el) return;
+    stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+  }
+
+  useEffect(() => {
+    const el = logRef.current;
+    if (!el || !stickToBottom.current) return;
+    const reduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const behavior: ScrollBehavior = firstScroll.current || reduced ? 'auto' : 'smooth';
+    firstScroll.current = false;
+    el.scrollTo({ top: el.scrollHeight, behavior });
+  }, [turns, busy]);
 
   // Persist across navigation (external system — safe in an effect).
   useEffect(() => {
@@ -209,7 +300,7 @@ function AssistantChat({ user }: { user: ChatUser | null }) {
 
   return (
     <div className="glass-card chat-card">
-      <div className="chat-log">
+      <div className="chat-log" ref={logRef} onScroll={handleLogScroll}>
         {turns.length === 0 ? (
           <div className="chat-empty">
             <p>Ask about fees, timetable, exams, results, circulars or assignments — or just chat.</p>
@@ -224,7 +315,7 @@ function AssistantChat({ user }: { user: ChatUser | null }) {
         ) : (
           turns.map((turn, index) => (
             <div key={index} className={`chat-turn ${turn.role}`}>
-              <div className={`chat-bubble${turn.error ? ' chat-error' : ''}`}>{turn.text}</div>
+              <div className={`chat-bubble${turn.error ? ' chat-error' : ''}`}>{renderMessage(turn.text)}</div>
               {turn.role === 'assistant' && turn.data && turn.data.length > 0 ? dataTable(turn.data) : null}
             </div>
           ))

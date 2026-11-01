@@ -631,20 +631,29 @@
   border-radius: 999px;
 }
 
+/* One turn stacks as a COLUMN: the bubble sits above its data table (the
+   previous row layout placed tables BESIDE the message text and their
+   nowrap cells overflowed the card). align-items positions the stack. */
 .chat-turn {
   display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .chat-turn.user {
-  justify-content: flex-end;
+  align-items: flex-end;
 }
 
 .chat-turn.assistant {
-  justify-content: flex-start;
+  align-items: flex-start;
 }
 
 .chat-bubble {
   max-width: 78%;
+  min-width: 0;
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-lg);
   font-size: var(--text-sm);
@@ -653,6 +662,9 @@
   background: var(--glass-bg);
   border: 1px solid var(--glass-border);
   white-space: pre-wrap;
+  /* Long URLs / registration numbers wrap inside the bubble instead of
+     widening the card or the page. */
+  overflow-wrap: anywhere;
 }
 
 .chat-turn.user .chat-bubble {
@@ -671,11 +683,74 @@
   color: var(--text-primary);
 }
 
+/* ---- Assistant message content (markdown-lite) ----
+   The renderer emits block elements inside the bubble; these rules keep
+   paragraphs, lists, inline code and fenced code blocks readable and
+   inside the bubble's width constraints. */
+.chat-bubble p {
+  margin: 0 0 0.55em;
+}
+
+.chat-bubble p:last-child {
+  margin-bottom: 0;
+}
+
+.chat-bubble ul,
+.chat-bubble ol {
+  margin: 0.2em 0 0.6em;
+  padding-left: 1.4em;
+}
+
+.chat-bubble li {
+  margin: 0.15em 0;
+}
+
+.chat-bubble li::marker {
+  color: var(--gold);
+}
+
+.chat-bubble strong {
+  font-weight: var(--font-semibold);
+  color: var(--text-primary);
+}
+
+.chat-bubble code {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: var(--glass-bg-strong);
+  border: 1px solid var(--glass-border);
+  overflow-wrap: anywhere;
+}
+
+.chat-bubble pre {
+  margin: 0.4em 0 0.7em;
+  padding: var(--space-2) var(--space-3);
+  background: var(--glass-bg-strong);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-md);
+  /* Code scrolls inside its own bounded region — never the page. */
+  overflow-x: auto;
+  max-width: 100%;
+  white-space: pre;
+}
+
+.chat-bubble pre code {
+  padding: 0;
+  border: none;
+  background: none;
+  font-size: var(--text-xs);
+  overflow-wrap: normal;
+}
+
 /* Structured tool rows rendered under a grounded assistant answer. */
 .chat-data {
   max-width: 100%;
+  min-width: 0;
   margin-top: var(--space-1);
   overflow-x: auto;
+  overscroll-behavior-x: contain;
 }
 
 .chat-turn.user .chat-data {
@@ -689,6 +764,10 @@
   background: var(--glass-bg);
   border: 1px solid var(--glass-border);
   border-radius: var(--radius-md);
+  /* Content-driven width, floored at the wrapper width: small tables fill
+     the column evenly; wide ones overflow .chat-data and scroll there. */
+  width: max-content;
+  min-width: 100%;
 }
 
 .chat-data-table th,
@@ -794,6 +873,35 @@
   flex: 0 0 auto;
 }
 
+/* ---- Viewport lock (assistant only) ----
+   The base rules above keep ordinary pages document-scrolling (#root stays
+   min-height). For the assistant that cannot bound the chat: a scroll
+   container with auto height still reports its full content height upward,
+   so a long conversation grows the document instead of engaging
+   .chat-log's scrollbar. When the chat card is present, give #root a
+   DEFINITE viewport height so flex-shrink can resolve the whole chain
+   (navbar auto, inner main flexible, card flexible, log shrinking), and
+   clip any stray overflow instead of exposing a page scrollbar.
+   Other routes never match :has(.chat-card) and are untouched. */
+#root:has(.chat-card) {
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
+}
+
+#root:has(.chat-card) .dashboard {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* The footer stays readable (no shrink-clipping) above the bottom edge;
+   the dashboard absorbs the remainder instead. */
+#root:has(.chat-card) .site-footer {
+  flex: 0 0 auto;
+  padding-bottom: max(20px, env(safe-area-inset-bottom, 0px));
+}
+
 /* ---- AI Assistant page: fit the viewport, only chat history scrolls ----
    The assistant page's <main> claims the height left after the sticky
    header; the card fills that box; .chat-log (overflow-y: auto) absorbs
@@ -803,6 +911,7 @@
 .dashboard > .main-content > main.main-content:has(.chat-card) {
   flex: 1 1 auto;
   min-height: 0;
+  min-width: 0;
   display: flex;
   flex-direction: column;
 }
@@ -814,11 +923,30 @@
 .dashboard > .main-content > main.main-content:has(.chat-card) .chat-card {
   flex: 1 1 auto;
   min-height: 0;
+  min-width: 0;
 }
 
-/* Chat history is the ONLY scrolling area within the card. */
+/* Chat history is the ONLY scrolling area within the card. Thin
+   scrollbar matched to the sidebar's; contain overscroll so reaching the
+   top/bottom never chains elsewhere. */
 .chat-log {
   min-height: 0;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--glass-border) transparent;
+}
+
+.chat-log::-webkit-scrollbar {
+  width: 6px;
+}
+
+.chat-log::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.chat-log::-webkit-scrollbar-thumb {
+  background: var(--glass-border);
+  border-radius: 3px;
 }
 
 /* Composer and any inline error stay fixed in the card (never squeezed
@@ -826,6 +954,13 @@
 .chat-card > .chat-input,
 .chat-card > .form-error {
   flex: 0 0 auto;
+}
+
+/* Hairline separation between the scrolling history and the pinned
+   composer. */
+.chat-card > .chat-input {
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--glass-border);
 }
 
 /* ====================================================================
