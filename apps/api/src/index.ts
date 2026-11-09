@@ -3,12 +3,13 @@ import { env } from 'hono/adapter';
 import { cors } from 'hono/cors';
 import { logger } from 'hono/logger';
 import { secureHeaders } from 'hono/secure-headers';
+import { HTTPException } from 'hono/http-exception';
 import { sql } from 'drizzle-orm';
 import { createAuth } from './auth/config';
 import { createAuthRoutes } from './auth/routes';
 import { createDbClient, type Database } from './db/client';
 import { AppError } from './lib/errors';
-import { logError, errorSummary } from './lib/log';
+import { logError, logWarn, errorSummary } from './lib/log';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { createPeopleRoutes } from './routes/people';
 import { createAcademicRoutes, createScheduleRoutes } from './routes/academic';
@@ -331,6 +332,27 @@ app.notFound((c) => {
 
 // Global error handler.
 app.onError((err, c) => {
+  // Hono's JSON validator turns an unparsable body into HTTPException(400).
+  // Map it through the shared validation contract instead of the generic 500
+  // path, without exposing parser/tooling details.
+  if (err instanceof HTTPException && err.status === 400) {
+    logWarn('request.malformed_json', {
+      requestId: c.get('requestId') || 'unknown',
+    });
+
+    return c.json(
+      {
+        error: {
+          code: 'VALIDATION_FAILED',
+          message: 'Malformed JSON in request body',
+          requestId:
+            c.get('requestId') || 'unknown',
+        },
+      },
+      400
+    );
+  }
+
   if (err instanceof AppError) {
     if (err.status >= 500) {
       logError('app.error', {

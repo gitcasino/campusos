@@ -28,6 +28,19 @@ const hits = new Map<string, { count: number; resetAt: number }>();
 const RATE_LIMIT = 20;
 const WINDOW_MS = 60 * 60 * 1000;
 
+/**
+ * Transport mapping for orchestration failures:
+ * - authorization failures are client-side 403s;
+ * - upstream provider throttling is a dependency-side 503 (distinct from the
+ *   route's own 429 AI_RATE_LIMITED);
+ * - all other provider/tool failures remain 502.
+ */
+function aiFailureStatus(code: string): 403 | 502 | 503 {
+  if (code === 'AI_TOOL_NOT_AUTHORIZED') return 403;
+  if (code === 'AI_PROVIDER_RATE_LIMITED') return 503;
+  return 502;
+}
+
 function rateLimitAi() {
   return createMiddleware<{ Variables: V }>(async (c, next) => {
     const key = `ai:${c.req.header('CF-Connecting-IP') ?? 'unknown'}`;
@@ -130,7 +143,7 @@ export function createAiRoutes() {
               requestId: c.get('requestId'),
             },
           },
-          502
+          aiFailureStatus(result.code)
         );
       }
 

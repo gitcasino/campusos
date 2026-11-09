@@ -730,12 +730,34 @@ async function openRouter(
   return message.content;
 }
 
-function providerError(err: unknown): Outcome {
+function providerError(ctx: AssistantContext, err: unknown): Outcome {
   const detail = err instanceof Error ? err.message : 'unknown error';
+  const providerStatus = err instanceof ProviderHttpError ? err.status : undefined;
+  const rateLimited = providerStatus === 429;
+
+  // Provider, parser and network details stay server-side. Clients only see a
+  // stable code/message so upstream internals can never leak.
+  logWarn('ai.provider_failed', {
+    requestId: ctx.requestId,
+    providerStatus,
+    detail,
+    code: rateLimited ? 'AI_PROVIDER_RATE_LIMITED' : 'AI_PROVIDER_ERROR',
+  });
+
+  if (rateLimited) {
+    return {
+      ok: false,
+      code: 'AI_PROVIDER_RATE_LIMITED',
+      message:
+        'The AI provider is temporarily rate limited. Please try again later. Core CampusOS features are unaffected.',
+    };
+  }
+
   return {
     ok: false,
     code: 'AI_PROVIDER_ERROR',
-    message: `AI assistant is unavailable right now (${detail}). Core CampusOS features are unaffected.`,
+    message:
+      'The AI assistant is unavailable right now. Core CampusOS features are unaffected.',
   };
 }
 
@@ -835,7 +857,7 @@ async function composeFromTool(ctx: AssistantContext, history: ChatMessage[], ex
     );
     return { ok: true, answer, tool: executed.tool, data: executed.rows };
   } catch (err) {
-    return providerError(err);
+    return providerError(ctx, err);
   }
 }
 
@@ -966,7 +988,7 @@ async function runJsonProtocolFallback(
     firstContent = await openRouter(ctx, messages, { temperature: 0.3, maxTokens: 600 });
     plan = parseRouterPlan(firstContent);
   } catch (err) {
-    return providerError(err);
+    return providerError(ctx, err);
   }
 
   if (!plan) {
@@ -978,7 +1000,7 @@ async function runJsonProtocolFallback(
       ];
       plan = parseRouterPlan(await openRouter(ctx, retryMessages, { temperature: 0.3, maxTokens: 600 }));
     } catch (err) {
-      return providerError(err);
+      return providerError(ctx, err);
     }
   }
 
@@ -1010,6 +1032,6 @@ export async function runAssistant(input: AssistantContext): Promise<Outcome> {
       logWarn('ai.tools_fallback', { requestId: ctx.requestId, model: ctx.model });
       return runJsonProtocolFallback(ctx, history, allowed);
     }
-    return providerError(err);
+    return providerError(ctx, err);
   }
 }
