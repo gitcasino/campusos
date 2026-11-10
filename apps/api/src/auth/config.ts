@@ -4,15 +4,32 @@
 import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from '@better-auth/drizzle-adapter';
 import { createDbClient } from '../db/client';
+import { authTrustedOrigins } from '../lib/security';
 import * as schema from '@campusos/db';
+
+function assertProductionAuthUrl(url: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error('Production BETTER_AUTH_URL must be an absolute HTTPS URL');
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Production BETTER_AUTH_URL must use HTTPS');
+  }
+}
 
 export const createAuth = (
   databaseUrl: string,
   secret: string,
   url: string,
-  runtimeTrustedOrigins: string[] = []
-) =>
-  betterAuth({
+  runtimeTrustedOrigins: string[] = [],
+  isProduction = false
+) => {
+  if (isProduction) assertProductionAuthUrl(url);
+
+  return betterAuth({
     database: drizzleAdapter(createDbClient(databaseUrl), {
       provider: 'pg',
       schema,
@@ -30,8 +47,7 @@ export const createAuth = (
     },
     session: {
       cookieCache: {
-        enabled: true,
-        maxAge: 60 * 60 * 24 * 7, // 7 days
+        enabled: false,
       },
     },
     user: {
@@ -62,15 +78,13 @@ export const createAuth = (
     baseURL: url,
     // Trusted origins for Better Auth's own request-origin check. The
     // runtime origins (CORS_ORIGIN, BETTER_AUTH_URL) keep production
-    // logins working; localhost stays trusted for local development.
-    trustedOrigins: [
-      ...new Set(
-        [...runtimeTrustedOrigins, 'http://localhost:5173', 'http://localhost:4173']
-          .filter((origin): origin is string => Boolean(origin))
-          .map((origin) => origin.replace(/\/$/, ''))
-      ),
-    ],
+    // logins working; localhost is trusted only outside production.
+    trustedOrigins: authTrustedOrigins(
+      runtimeTrustedOrigins,
+      isProduction
+    ),
   });
+};
 
 export type Auth = ReturnType<typeof createAuth>;
 

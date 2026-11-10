@@ -12,7 +12,7 @@
 //   - OPTIONS                   → 204 preflight, short-circuited by CORS
 //     before CSRF and routing.
 
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import app from './index';
 import {
   ALLOWED_AUTH_ORIGIN,
@@ -59,6 +59,10 @@ afterAll(() => {
 beforeEach(() => {
   resetBoundaryStubs();
   vi.clearAllMocks();
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 function csrfHeaders(origin?: string, site?: string): Record<string, string> {
@@ -189,6 +193,45 @@ describe('CSRF — origin × sec-fetch-site matrix on unsafe methods', () => {
   }
 });
 
+
+describe('CSRF — production origin policy', () => {
+  it('rejects a configured localhost origin in production', async () => {
+    vi.stubEnv('APP_ENV', 'production');
+    vi.stubEnv('CORS_ORIGIN', 'http://localhost:5173');
+
+    const res = await probeLogout(
+      csrfHeaders('http://localhost:5173')
+    );
+
+    expect(res.status).toBe(403);
+    expect((await readJson<ApiErrorBody>(res)).error.code).toBe(
+      'CSRF_ORIGIN_REJECTED'
+    );
+  });
+
+  it('still accepts a non-loopback production origin', async () => {
+    vi.stubEnv('APP_ENV', 'production');
+
+    const res = await probeLogout(
+      csrfHeaders(ALLOWED_AUTH_ORIGIN)
+    );
+
+    expect(res.status).toBe(401);
+  });
+
+  it('does not emit CORS permission for localhost in production', async () => {
+    vi.stubEnv('APP_ENV', 'production');
+    vi.stubEnv('CORS_ORIGIN', 'http://localhost:5173');
+
+    const res = await app.request('/health', {
+      headers: { Origin: 'http://localhost:5173' },
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Access-Control-Allow-Origin')).toBeNull();
+  });
+});
+
 describe('CSRF — unsafe methods across the method set', () => {
   const unsafe: Array<{ method: string; origin?: string; status: number }> = [
     { method: 'POST', origin: DISALLOWED_ORIGIN, status: 403 },
@@ -242,14 +285,10 @@ describe('CSRF — rejected requests never reach downstream handlers', () => {
     );
 
     // 400 (not 429) proves the rejections never reached loginLimiter. The
-    // body is the raw zod error — the VALIDATION_FAILED envelope rewriter
-    // does not match zod v4's shape (pinned in index.validation.test.ts).
+    // validator result is rewritten to the sanitized contract.
     expect(allowed.status).toBe(400);
-    const body = await readJson<{ success: boolean; error: { name: string } }>(
-      allowed
-    );
-    expect(body.success).toBe(false);
-    expect(body.error.name).toBe('ZodError');
+    const body = await readJson<{ error: { code: string } }>(allowed);
+    expect(body.error.code).toBe('VALIDATION_FAILED');
   });
 });
 

@@ -95,7 +95,14 @@ beforeEach(() => {
 const STUDENT_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const FACULTY_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 
-type RawZodBody = { success: false; error: { name: string; message: string } };
+type ValidationErrorBody = {
+  error: {
+    code: string;
+    message: string;
+    details?: Array<{ path: string; message: string }>;
+    requestId: string;
+  };
+};
 
 function request(
   method: string,
@@ -275,13 +282,12 @@ describe('POST /api/v1/ops/circulars', () => {
     expect(ops.createCircular).toHaveBeenCalledWith(ctxFor('admin'), body);
   });
 
-  it('rejects missing title with the raw zod body', async () => {
+  it('rejects missing title with the sanitized validation envelope', async () => {
     const res = await post('/api/v1/ops/circulars', { body: 'x' }, admin());
 
     expect(res.status).toBe(400);
-    const parsed = (await res.json()) as RawZodBody;
-    expect(parsed.success).toBe(false);
-    expect(parsed.error.name).toBe('ZodError');
+    const parsed = (await res.json()) as ValidationErrorBody;
+    expect(parsed.error.code).toBe('VALIDATION_FAILED');
     expect(JSON.stringify(parsed)).toContain('title');
     expect(ops.createCircular).not.toHaveBeenCalled();
   });
@@ -446,9 +452,8 @@ describe('POST /api/v1/ops/fees', () => {
     const res = await post('/api/v1/ops/fees', { ...body, studentId: 'not-a-uuid' }, admin());
 
     expect(res.status).toBe(400);
-    const parsed = (await res.json()) as RawZodBody;
-    expect(parsed.success).toBe(false);
-    expect(parsed.error.name).toBe('ZodError');
+    const parsed = (await res.json()) as ValidationErrorBody;
+    expect(parsed.error.code).toBe('VALIDATION_FAILED');
     expect(ops.createFee).not.toHaveBeenCalled();
   });
 
@@ -486,9 +491,8 @@ describe('PATCH /api/v1/ops/fees/:id', () => {
     const res = await patch(`/api/v1/ops/fees/${STUDENT_ID}`, {}, admin());
 
     expect(res.status).toBe(400);
-    const parsed = (await res.json()) as RawZodBody;
-    expect(parsed.success).toBe(false);
-    expect(parsed.error.name).toBe('ZodError');
+    const parsed = (await res.json()) as ValidationErrorBody;
+    expect(parsed.error.code).toBe('VALIDATION_FAILED');
     expect(JSON.stringify(parsed)).toContain('addPayment');
     expect(ops.patchFee).not.toHaveBeenCalled();
   });

@@ -5,7 +5,7 @@
 // Only the Better Auth and Neon boundaries are stubbed (preamble below);
 // every middleware and handler under assertion runs for real via app.request().
 
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import app from './index';
 import { createAuth } from './auth/config';
 import { createDbClient } from './db/client';
@@ -19,6 +19,7 @@ import {
   UUID_V4,
   getAuthStub,
   getDbStub,
+  getSetCookies,
   installTestEnv,
   readJson,
   resetBoundaryStubs,
@@ -61,20 +62,19 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+const HEALTH_DIAGNOSTICS_TOKEN = 'health-diagnostics-test-token';
+
 describe('application endpoints', () => {
-  it('GET /health returns ok with the configured env and no secrets', async () => {
+  it('GET /health returns only the public liveness status', async () => {
     const res = await app.request('/health');
 
     expect(res.status).toBe(200);
-    const body = await readJson<{ status: string; env: string; timestamp: string }>(
-      res
-    );
-    expect(body).toEqual({
-      status: 'ok',
-      env: 'test',
-      timestamp: expect.any(String),
-    });
-    expect(Number.isNaN(Date.parse(body.timestamp))).toBe(false);
+    const body = await readJson<Record<string, unknown>>(res);
+    expect(body).toEqual({ status: 'ok' });
 
     const raw = JSON.stringify(body);
     expect(raw).not.toContain(TEST_ENV.DATABASE_URL);
@@ -87,11 +87,64 @@ describe('application endpoints', () => {
     expect(res.status).toBe(200);
   });
 
-  it('GET /health/db reports reachable when the probe succeeds', async () => {
+  it('GET /health/db reports only public readiness when the probe succeeds', async () => {
     const res = await app.request('/health/db');
 
     expect(res.status).toBe(200);
     expect(getDbStub().execute).toHaveBeenCalledTimes(1);
+    const body = await readJson<{ status: string }>(res);
+    expect(body).toEqual({ status: 'ok' });
+  });
+
+  it('GET /health/db reports degraded on probe failure without leaking details', async () => {
+    getDbStub().execute.mockRejectedValueOnce(new Error('neon connection refused'));
+
+    const res = await app.request('/health/db');
+
+    expect(res.status).toBe(503);
+    const body = await res.json();
+    expect(body).toEqual({ status: 'degraded' });
+    expect(JSON.stringify(body)).not.toContain('connection refused');
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('health.db_failed'));
+  });
+
+  it('GET /health/db/details is disabled without a configured token', async () => {
+    const res = await app.request('/health/db/details');
+
+    expect(res.status).toBe(404);
+    expect((await readJson<ApiErrorBody>(res)).error.code).toBe(
+      'NOT_FOUND'
+    );
+  });
+
+  it('GET /health/db/details rejects a missing or wrong bearer token', async () => {
+    vi.stubEnv('HEALTH_DIAGNOSTICS_TOKEN', HEALTH_DIAGNOSTICS_TOKEN);
+
+    const missing = await app.request('/health/db/details');
+    const wrong = await app.request('/health/db/details', {
+      headers: { Authorization: 'Bearer wrong-token' },
+    });
+
+    expect(missing.status).toBe(401);
+    expect(wrong.status).toBe(401);
+    expect(
+      (await readJson<ApiErrorBody>(missing)).error.code
+    ).toBe('UNAUTHENTICATED');
+    expect(
+      (await readJson<ApiErrorBody>(wrong)).error.code
+    ).toBe('UNAUTHENTICATED');
+  });
+
+  it('GET /health/db/details returns detailed diagnostics with the token', async () => {
+    vi.stubEnv('HEALTH_DIAGNOSTICS_TOKEN', HEALTH_DIAGNOSTICS_TOKEN);
+
+    const res = await app.request('/health/db/details', {
+      headers: {
+        Authorization: `Bearer ${HEALTH_DIAGNOSTICS_TOKEN}`,
+      },
+    });
+
+    expect(res.status).toBe(200);
     const body = await readJson<{
       status: string;
       database: string;
@@ -107,10 +160,17 @@ describe('application endpoints', () => {
     expect(Number.isNaN(Date.parse(body.checkedAt))).toBe(false);
   });
 
-  it('GET /health/db reports degraded on probe failure without leaking details', async () => {
-    getDbStub().execute.mockRejectedValueOnce(new Error('neon connection refused'));
+  it('GET /health/db/details reports a sanitized degraded result with the token', async () => {
+    vi.stubEnv('HEALTH_DIAGNOSTICS_TOKEN', HEALTH_DIAGNOSTICS_TOKEN);
+    getDbStub().execute.mockRejectedValueOnce(
+      new Error('neon connection refused')
+    );
 
-    const res = await app.request('/health/db');
+    const res = await app.request('/health/db/details', {
+      headers: {
+        Authorization: `Bearer ${HEALTH_DIAGNOSTICS_TOKEN}`,
+      },
+    });
 
     expect(res.status).toBe(503);
     const body = await res.json();
@@ -120,7 +180,18 @@ describe('application endpoints', () => {
       checkedAt: expect.any(String),
     });
     expect(JSON.stringify(body)).not.toContain('connection refused');
-    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('health.db_failed'));
+  });
+
+  it('keeps public health endpoints independent of the session store', async () => {
+    getAuthStub().api.getSession.mockRejectedValueOnce(
+      new Error('session store unavailable')
+    );
+
+    const liveness = await app.request('/health');
+    const readiness = await app.request('/health/db');
+
+    expect(liveness.status).toBe(200);
+    expect(readiness.status).toBe(200);
   });
 
   it('GET /api/v1 returns the API descriptor and needs no authentication', async () => {
@@ -131,6 +202,127 @@ describe('application endpoints', () => {
       name: 'CampusOS API',
       version: 'v1',
       status: 'initialized',
+    });
+  });
+});
+
+describe('authentication configuration failures', () => {
+  it('returns a sanitized AUTH_CONFIGURATION_INVALID response for a missing production BETTER_AUTH_URL', async () => {
+    vi.stubEnv('APP_ENV', 'production');
+    vi.stubEnv('CORS_ORIGIN', TEST_ENV.CORS_ORIGIN);
+    vi.stubEnv('BETTER_AUTH_URL', '');
+    vi.stubEnv('BETTER_AUTH_SECRET', TEST_ENV.BETTER_AUTH_SECRET);
+    vi.stubEnv('DATABASE_URL', TEST_ENV.DATABASE_URL);
+
+    const invalidAuth = () => {
+      throw new Error('Production BETTER_AUTH_URL must be an absolute HTTPS URL');
+    };
+    vi.mocked(createAuth).mockImplementationOnce(invalidAuth);
+
+    const res = await app.request('/api/v1/auth/me');
+
+    expect(res.status).toBe(503);
+    expect(res.headers.get('content-type')).toContain('application/json');
+    const body = await res.json();
+    expect(body).toEqual({
+      error: {
+        code: 'AUTH_CONFIGURATION_INVALID',
+        message: 'Authentication is temporarily unavailable',
+        requestId: expect.stringMatching(UUID_V4),
+      },
+    });
+
+    const raw = JSON.stringify(body);
+    expect(raw).not.toContain(TEST_ENV.BETTER_AUTH_SECRET);
+    expect(raw).not.toContain(TEST_ENV.DATABASE_URL);
+    expect(raw).not.toContain(TEST_ENV.CORS_ORIGIN);
+    expect(raw).not.toContain('Production BETTER_AUTH_URL');
+  });
+
+  it('returns a sanitized AUTH_CONFIGURATION_INVALID response for a malformed production BETTER_AUTH_URL', async () => {
+    vi.stubEnv('APP_ENV', 'production');
+    vi.stubEnv('CORS_ORIGIN', TEST_ENV.CORS_ORIGIN);
+    vi.stubEnv('BETTER_AUTH_URL', 'not-a-url');
+    vi.stubEnv('BETTER_AUTH_SECRET', TEST_ENV.BETTER_AUTH_SECRET);
+    vi.stubEnv('DATABASE_URL', TEST_ENV.DATABASE_URL);
+
+    const invalidAuth = () => {
+      throw new Error('HTTPS URL');
+    };
+    vi.mocked(createAuth).mockImplementationOnce(invalidAuth);
+
+    const res = await app.request('/api/v1/auth/me');
+
+    expect(res.status).toBe(503);
+    const body = await res.json();
+    expect(body).toEqual({
+      error: {
+        code: 'AUTH_CONFIGURATION_INVALID',
+        message: 'Authentication is temporarily unavailable',
+        requestId: expect.stringMatching(UUID_V4),
+      },
+    });
+
+    const raw = JSON.stringify(body);
+    expect(raw).not.toContain('not-a-url');
+    expect(raw).not.toContain(TEST_ENV.BETTER_AUTH_SECRET);
+    expect(raw).not.toContain(TEST_ENV.DATABASE_URL);
+  });
+
+  it('returns a sanitized AUTH_CONFIGURATION_INVALID response for an HTTP production BETTER_AUTH_URL', async () => {
+    vi.stubEnv('APP_ENV', 'production');
+    vi.stubEnv('CORS_ORIGIN', TEST_ENV.CORS_ORIGIN);
+    vi.stubEnv('BETTER_AUTH_URL', 'http://localhost:5173');
+    vi.stubEnv('BETTER_AUTH_SECRET', TEST_ENV.BETTER_AUTH_SECRET);
+    vi.stubEnv('DATABASE_URL', TEST_ENV.DATABASE_URL);
+
+    const invalidAuth = () => {
+      throw new Error('Production BETTER_AUTH_URL must use HTTPS');
+    };
+    vi.mocked(createAuth).mockImplementationOnce(invalidAuth);
+
+    const res = await app.request('/api/v1/auth/me');
+
+    expect(res.status).toBe(503);
+    const body = await res.json();
+    expect(body).toEqual({
+      error: {
+        code: 'AUTH_CONFIGURATION_INVALID',
+        message: 'Authentication is temporarily unavailable',
+        requestId: expect.stringMatching(UUID_V4),
+      },
+    });
+
+    const raw = JSON.stringify(body);
+    expect(raw).not.toContain('Production BETTER_AUTH_URL');
+    expect(raw).not.toContain(TEST_ENV.BETTER_AUTH_SECRET);
+    expect(raw).not.toContain(TEST_ENV.DATABASE_URL);
+  });
+
+  it('allows a valid HTTPS production BETTER_AUTH_URL through the application boundary', async () => {
+    vi.stubEnv('APP_ENV', 'production');
+    vi.stubEnv('CORS_ORIGIN', TEST_ENV.CORS_ORIGIN);
+    vi.stubEnv('BETTER_AUTH_URL', 'https://auth.api.test');
+    vi.stubEnv('BETTER_AUTH_SECRET', TEST_ENV.BETTER_AUTH_SECRET);
+    vi.stubEnv('DATABASE_URL', TEST_ENV.DATABASE_URL);
+
+    vi.mocked(createAuth).mockImplementationOnce(() =>
+      getAuthStub() as unknown as ReturnType<typeof createAuth>
+    );
+
+    const res = await app.request('/api/v1/auth/me', {
+      headers: sessionHeaders(),
+    });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      user: TEST_USER,
+      session: {
+        id: TEST_SESSION.id,
+        userId: TEST_SESSION.userId,
+        createdAt: TEST_SESSION.createdAt,
+        expiresAt: TEST_SESSION.expiresAt,
+      },
     });
   });
 });
@@ -180,7 +372,7 @@ describe('request context', () => {
   });
 
   it('creates auth and db context per request', async () => {
-    await app.request('/health');
+    await app.request('/api/v1/one');
     await app.request('/api/v1');
 
     expect(vi.mocked(createAuth)).toHaveBeenCalledTimes(2);
@@ -193,7 +385,40 @@ describe('request context', () => {
     });
 
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ user: TEST_USER, session: TEST_SESSION });
+    expect(await res.json()).toEqual({
+      user: TEST_USER,
+      session: {
+        id: TEST_SESSION.id,
+        userId: TEST_SESSION.userId,
+        createdAt: TEST_SESSION.createdAt,
+        expiresAt: TEST_SESSION.expiresAt,
+      },
+    });
+  });
+
+  it('forwards refreshed session cookies from the session boundary', async () => {
+    const sessionResponseHeaders = new Headers();
+    sessionResponseHeaders.append(
+      'Set-Cookie',
+      'better-auth.session_token=refreshed-token; Path=/; HttpOnly'
+    );
+    vi.mocked(getAuthStub().api.getSession).mockResolvedValueOnce({
+      headers: sessionResponseHeaders,
+      response: { user: TEST_USER, session: TEST_SESSION },
+    });
+
+    const res = await app.request('/api/v1', {
+      headers: sessionHeaders(),
+    });
+
+    expect(res.status).toBe(200);
+    expect(getAuthStub().api.getSession).toHaveBeenCalledWith({
+      headers: expect.any(Headers),
+      returnHeaders: true,
+    });
+    expect(getSetCookies(res)).toEqual([
+      'better-auth.session_token=refreshed-token; Path=/; HttpOnly',
+    ]);
   });
 
   it('supports role overrides for later route tests', async () => {
@@ -250,7 +475,7 @@ describe('error handling', () => {
       new Error('boom-internal-detail')
     );
 
-    const res = await app.request('/health');
+    const res = await app.request('/api/v1');
 
     expect(res.status).toBe(500);
     const body = await res.json();

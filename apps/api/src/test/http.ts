@@ -41,13 +41,15 @@
 // optionally overrides the role on that session — build headers with
 // `sessionHeaders({ role })`. Batch 5C additionally stubs the provider
 // methods the real auth handlers call — signInEmail, signUpEmail, signOut,
-// changePassword, revokeSession, listSessions — with happy-path defaults
-// (see the PROVIDER_* constants below) so route tests can assert exact
-// provider arguments and override failures per test with
-// `getAuthStub().api.<method>.mockRejectedValueOnce(...)` etc. Route test
-// files may also `vi.mock` collaborator modules (repositories, services,
-// audit) to assert sensitive arguments; the two boundary mocks above remain
-// mandatory.
+// changePassword, revokeSession — with happy-path defaults (see the
+// PROVIDER_* constants below) so route tests can assert exact provider
+// arguments and override failures per test with
+// `getAuthStub().api.<method>.mockRejectedValueOnce(...)` etc. The
+// changePassword default returns a rotated session cookie so the route's
+// Set-Cookie forwarding is exercised without exposing the token in JSON.
+// Route test files may also `vi.mock` collaborator modules (repositories,
+// services, audit) to assert sensitive arguments; the two boundary mocks
+// above remain mandatory.
 //
 // DB contract: `createDbClient()` returns a stub whose `execute` resolves
 // `[{ ok: 1 }]` by default (override per test with
@@ -55,9 +57,10 @@
 // and whose `select().from().where().limit()` chain resolves `[]` — so
 // requireAuth's disabled-account lookup returns false without a database.
 //
-// Rate-limit isolation: route-level limiters key on CF-Connecting-IP, so
-// any test that intentionally reaches a limited endpoint (login/register)
-// must pass a fresh `uniqueIp()` header to own a private bucket.
+// Rate-limit isolation: route-level limiters key on trusted proxy headers
+// (CF-Connecting-IP locally), so any test that intentionally reaches a
+// limited endpoint (login/register) must pass a fresh `uniqueIp()` header
+// to own a private bucket.
 
 import { vi } from 'vitest';
 
@@ -79,6 +82,7 @@ export const DISALLOWED_ORIGIN = 'https://evil.example';
 export const TEST_SESSION_HEADER = 'x-test-session';
 export const VALID_SESSION_VALUE = 'valid';
 export const TEST_ROLE_HEADER = 'x-test-role';
+export const TEST_USER_ID_HEADER = 'x-test-user-id';
 
 /** crypto.randomUUID() v4 shape — every requestId in the app is one of these. */
 export const UUID_V4 =
@@ -111,20 +115,8 @@ export const PROVIDER_SIGNUP_TOKEN = 'provider-signup-token';
 export const PROVIDER_LOGIN_COOKIE = `better-auth.session=${PROVIDER_LOGIN_TOKEN}; Path=/; HttpOnly; SameSite=Lax`;
 export const PROVIDER_SIGNUP_COOKIE = `better-auth.session=${PROVIDER_SIGNUP_TOKEN}; Path=/; HttpOnly; SameSite=Lax`;
 export const PROVIDER_CLEAR_COOKIE = 'better-auth.session=; Path=/; Max-Age=0; HttpOnly';
-
-/** Default payload returned by the stubbed admin session listing. */
-export const PROVIDER_LISTED_SESSIONS = [
-  {
-    id: '55555555-5555-4555-8555-555555555555',
-    token: 'listed-session-token',
-    userId: '66666666-6666-4666-8666-666666666666',
-    createdAt: '2026-01-01T00:00:00.000Z',
-    updatedAt: '2026-01-02T00:00:00.000Z',
-    expiresAt: '2026-12-31T00:00:00.000Z',
-    ipAddress: '198.51.100.9',
-    userAgent: 'vitest',
-  },
-] as const;
+export const PROVIDER_CHANGED_PASSWORD_TOKEN = 'provider-changed-password-token';
+export const PROVIDER_CHANGED_PASSWORD_COOKIE = `better-auth.session=${PROVIDER_CHANGED_PASSWORD_TOKEN}; Path=/; HttpOnly; SameSite=Lax`;
 
 type RuntimeEnv = Record<string, string | undefined>;
 
@@ -149,17 +141,35 @@ function setCookieHeaders(cookie: string): Headers {
 /** Boundary stub replacing Better Auth: session + provider methods (see header). */
 export function createAuthStub() {
   return {
+    options: {
+      baseURL: TEST_ENV.BETTER_AUTH_URL,
+      advanced: {},
+    },
     api: {
       getSession: vi.fn(
-        async (opts: { headers?: Headers } = {}) => {
+        async (opts: { headers?: Headers; returnHeaders?: boolean } = {}) => {
           const headers = opts.headers;
-          if (!headers || headers.get(TEST_SESSION_HEADER) !== VALID_SESSION_VALUE) {
-            return null;
-          }
-          const role = headers.get(TEST_ROLE_HEADER);
-          const user =
-            role && ROLES.has(role) ? { ...TEST_USER, role } : { ...TEST_USER };
-          return { user, session: { ...TEST_SESSION, userId: user.id } };
+          const data =
+            headers && headers.get(TEST_SESSION_HEADER) === VALID_SESSION_VALUE
+              ? (() => {
+                  const role = headers.get(TEST_ROLE_HEADER);
+                  const userId = headers.get(TEST_USER_ID_HEADER);
+                  const user = {
+                    ...TEST_USER,
+                    ...(role && ROLES.has(role) ? { role } : {}),
+                    ...(userId ? { id: userId } : {}),
+                  };
+                  return {
+                    user,
+                    session: {
+                      ...TEST_SESSION,
+                      userId: user.id,
+                      ...(userId ? { id: `session-${userId}` } : {}),
+                    },
+                  };
+                })()
+              : null;
+          return opts.returnHeaders ? { headers: new Headers(), response: data } : data;
         }
       ),
       signInEmail: vi.fn(
@@ -211,27 +221,38 @@ export function createAuthStub() {
       >(async () => ({ headers: setCookieHeaders(PROVIDER_CLEAR_COOKIE) })),
       changePassword: vi.fn<
         (_opts: {
-          body: { currentPassword: string; newPassword: string };
+          body: {
+            currentPassword: string;
+            newPassword: string;
+            revokeOtherSessions?: boolean;
+          };
           headers?: Headers;
-        }) => Promise<void>
-      >(async () => undefined),
+          returnHeaders?: boolean;
+        }) => Promise<{
+          headers: Headers;
+          response: {
+            token: string;
+            user: {
+              id: string;
+              email: string;
+              name: string;
+              role: string;
+              emailVerified: boolean;
+              createdAt: string;
+              updatedAt: string;
+            };
+          };
+        }>
+      >(async () => ({
+        headers: setCookieHeaders(PROVIDER_CHANGED_PASSWORD_COOKIE),
+        response: {
+          token: PROVIDER_CHANGED_PASSWORD_TOKEN,
+          user: { ...TEST_USER },
+        },
+      })),
       revokeSession: vi.fn<
         (_opts: { body: { token: string }; headers?: Headers }) => Promise<void>
       >(async () => undefined),
-      listSessions: vi.fn<
-        (_opts: { headers?: Headers }) => Promise<
-          Array<{
-            id: string;
-            token: string;
-            userId: string;
-            createdAt: string;
-            updatedAt: string;
-            expiresAt: string;
-            ipAddress: string | null;
-            userAgent: string | null;
-          }>
-        >
-      >(async () => PROVIDER_LISTED_SESSIONS.map((session) => ({ ...session }))),
     },
   };
 }
@@ -281,12 +302,13 @@ export function uniqueIp(): string {
 
 /** Session headers for an authenticated request (role override optional). */
 export function sessionHeaders(
-  opts: { role?: 'admin' | 'faculty' | 'student' } = {}
+  opts: { role?: 'admin' | 'faculty' | 'student'; userId?: string } = {}
 ): Record<string, string> {
   const headers: Record<string, string> = {
     [TEST_SESSION_HEADER]: VALID_SESSION_VALUE,
   };
   if (opts.role) headers[TEST_ROLE_HEADER] = opts.role;
+  if (opts.userId) headers[TEST_USER_ID_HEADER] = opts.userId;
   return headers;
 }
 

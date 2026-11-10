@@ -8,13 +8,7 @@
     <meta name="description" content="CampusOS — College Management System. Academics, administration and community, all in one place." />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <script>
-      // Prevent theme flash: match the persisted preference before first paint.
-      document.documentElement.setAttribute(
-        'data-theme',
-        localStorage.getItem('theme') === 'light' ? 'light' : 'dark'
-      );
-    </script>
+    <script src="/theme-init.js"></script>
   </head>
   <body>
     <div id="root"></div>

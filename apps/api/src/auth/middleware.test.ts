@@ -4,6 +4,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { Hono } from 'hono';
 import { authMiddleware, requireAuth, requireRole } from './middleware';
 import type { Auth, Session, User } from './config';
+import type { Database } from '../db/client';
 
 // Mock auth instance
 const createMockAuth = (user?: User | null, session?: Session | null) => ({
@@ -14,10 +15,27 @@ const createMockAuth = (user?: User | null, session?: Session | null) => ({
   },
 } as unknown as Auth);
 
-const createTestApp = (auth: Auth) => {
-  const app = new Hono<{ Variables: { user?: User; session?: Session; requestId: string } }>();
+const createTestDb = (result: 'active' | 'disabled' | 'throw' = 'active') =>
+  ({
+    select: () => ({
+      from: () => ({
+        where: () => ({
+          limit: async () => {
+            if (result === 'throw') throw new Error('database unavailable');
+            return result === 'disabled' ? [{ disabledAt: new Date() }] : [];
+          },
+        }),
+      }),
+    }),
+  }) as unknown as Database;
+
+const createTestApp = (auth: Auth, db: Database | null = createTestDb()) => {
+  const app = new Hono<{
+    Variables: { user?: User; session?: Session; requestId: string; db?: Database };
+  }>();
   app.use('*', async (c, next) => {
     c.set('requestId', 'test-request-id');
+    if (db) c.set('db', db);
     await next();
   });
   app.use('*', authMiddleware(auth));
@@ -123,6 +141,39 @@ describe('Auth Middleware', () => {
       expect(res.status).toBe(401);
       const body = (await res.json()) as { error: { code: string } };
       expect(body.error.code).toBe('UNAUTHENTICATED');
+    });
+
+    it('should reject access when the account is disabled', async () => {
+      const auth = createMockAuth(mockUser, mockSession);
+      const app = createTestApp(auth, createTestDb('disabled'));
+
+      const res = await app.request('/protected');
+
+      expect(res.status).toBe(403);
+      const body = (await res.json()) as { error: { code: string } };
+      expect(body.error.code).toBe('ACCOUNT_DISABLED');
+    });
+
+    it('should fail closed when the disabled lookup throws', async () => {
+      const auth = createMockAuth(mockUser, mockSession);
+      const app = createTestApp(auth, createTestDb('throw'));
+
+      const res = await app.request('/protected');
+
+      expect(res.status).toBe(503);
+      const body = (await res.json()) as { error: { code: string } };
+      expect(body.error.code).toBe('AUTH_UNAVAILABLE');
+    });
+
+    it('should fail closed when the database context is unavailable', async () => {
+      const auth = createMockAuth(mockUser, mockSession);
+      const app = createTestApp(auth, null);
+
+      const res = await app.request('/protected');
+
+      expect(res.status).toBe(503);
+      const body = (await res.json()) as { error: { code: string } };
+      expect(body.error.code).toBe('AUTH_UNAVAILABLE');
     });
   });
 

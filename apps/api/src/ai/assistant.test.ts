@@ -9,9 +9,13 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Hono } from 'hono';
+import type { NeonQueryFunction } from '@neondatabase/serverless';
+import { drizzle } from 'drizzle-orm/neon-http';
+import * as schema from '@campusos/db';
 import { runAssistant, type AssistantContext } from './assistant';
 import { createAiRoutes } from '../routes/ai';
 import type { Database } from '../db/client';
+import { createRecordingDb, oneRow } from '../repositories/recordingClient';
 import type { User, Session } from '../auth/config';
 
 /** Queued-result fake for the drizzle chain shape the tools use. */
@@ -32,6 +36,26 @@ function forbiddenDb(): Database {
   return {
     select: () => {
       throw new Error('database must not be touched for this message');
+    },
+  } as unknown as Database;
+}
+
+/** Allows only requireAuth's disabled-account lookup; domain queries throw. */
+function authOnlyDb(): Database {
+  let selects = 0;
+  return {
+    select: () => {
+      selects += 1;
+      if (selects > 1) {
+        throw new Error('database must not be touched for this message');
+      }
+      return {
+        from: () => ({
+          where: () => ({
+            limit: async () => [{ disabledAt: null }],
+          }),
+        }),
+      };
     },
   } as unknown as Database;
 }
@@ -417,6 +441,667 @@ describe('runAssistant — campus data via native tool calls', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Assignment authorization — cohort and faculty-subject scope in the query
+// ---------------------------------------------------------------------------
+
+describe('runAssistant — assignment authorization', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  interface AssignmentFixture {
+    title: string;
+    subject: string;
+    subjectId: string;
+    courseId: string;
+    semester: number;
+    publicationState: 'draft' | 'published' | 'archived';
+    dueDate: string;
+    maxMarks: string;
+  }
+
+  /**
+   * Test-only database double at the Neon HTTP boundary. It keeps Drizzle's
+   * real SQL construction, then applies the emitted assignment predicates to
+   * an in-memory dataset so assertions observe actual result isolation.
+   */
+  function scopedAssignmentDb(options: {
+    student?: { id: string; programId: string | null; currentSemester: number | null };
+    facultyId?: string;
+    subjectIds?: string[];
+    assignments: AssignmentFixture[];
+  }): { db: Database; queries: Array<{ sql: string; params: unknown[] }> } {
+    const queries: Array<{ sql: string; params: unknown[] }> = [];
+    const client = (async (sql: string, params: unknown[]) => {
+      queries.push({ sql, params });
+
+      if (sql.includes('select "program_id", "current_semester" from "student"')) {
+        return {
+          rows: options.student
+            ? [[options.student.programId, options.student.currentSemester]]
+            : [],
+        };
+      }
+      if (sql.includes('select "id" from "student"')) {
+        return { rows: options.student ? [[options.student.id]] : [] };
+      }
+      if (sql.includes('select "id" from "faculty"')) {
+        return { rows: options.facultyId ? [[options.facultyId]] : [] };
+      }
+      if (sql.includes('from "faculty_subject"')) {
+        return { rows: (options.subjectIds ?? []).map((id) => [id]) };
+      }
+      if (sql.includes('from "assignment"')) {
+        let rows = [...options.assignments];
+        if (sql.includes('"assignment"."publication_state"')) {
+          rows = rows.filter((row) => row.publicationState === 'published');
+        }
+        const titleTerm = params.find(
+          (param) => typeof param === 'string' && param.startsWith('%') && param.endsWith('%')
+        );
+        if (sql.includes('"assignment"."title" ilike') && typeof titleTerm === 'string') {
+          const needle = titleTerm.slice(1, -1).toLowerCase();
+          rows = rows.filter((row) => row.title.toLowerCase().includes(needle));
+        }
+        if (sql.includes('"assignment"."course_id"')) {
+          rows = rows.filter((row) => row.courseId === options.student?.programId);
+        }
+        if (sql.includes('"assignment"."semester"')) {
+          rows = rows.filter((row) => row.semester === options.student?.currentSemester);
+        }
+        if (sql.includes('"assignment"."subject_id" in')) {
+          rows = rows.filter((row) => options.subjectIds?.includes(row.subjectId));
+        }
+        return {
+          rows: rows.map((row) => [row.title, row.subject, row.dueDate, row.maxMarks]),
+        };
+      }
+
+      throw new Error(`Unexpected query: ${sql}`);
+    }) as unknown as NeonQueryFunction<false, false>;
+    return { db: drizzle(client, { schema }), queries };
+  }
+
+  const studentDb = (assignmentRows: unknown[][]) =>
+    createRecordingDb([
+      [oneRow('student-1')],
+      [oneRow('prog-1', 3)],
+      assignmentRows,
+    ]);
+
+  it('student get_my_assignments filters by the authenticated program and semester', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(llmToolCalls([{ name: 'get_my_assignments', args: {} }]))
+      .mockResolvedValueOnce(llmText('Your lab assignment is due soon.'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { db, queries } = studentDb([
+      oneRow('Authorized lab', 'CS101', '2026-11-10', '100.00'),
+    ]);
+    const out = await runAssistant(aiCtx({ db, question: 'show my assignments' }));
+
+    expect(out.ok).toBe(true);
+    if (out.ok) {
+      expect(out.tool).toBe('get_my_assignments');
+      expect(out.data).toEqual([
+        { title: 'Authorized lab', subject: 'CS101', dueDate: '2026-11-10', maxMarks: '100.00' },
+      ]);
+    }
+    expect(queries).toHaveLength(3);
+    expect(queries[1].sql).toContain('"current_semester"');
+    expect(queries[1].params[0]).toBe('student-1');
+    expect(queries[2].sql).toContain('"assignment"."course_id"');
+    expect(queries[2].sql).toContain('"assignment"."semester"');
+    expect(queries[2].sql).toContain('"assignment"."publication_state"');
+    expect(queries[2].params).toEqual(
+      expect.arrayContaining(['published', 'prog-1', 3])
+    );
+    expect(queries[2].params).not.toContain('prog-2');
+    expect(queries[2].params).not.toContain(4);
+  });
+
+  it('student search_assignments uses the same cohort boundary as get_my_assignments', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(llmToolCalls([{ name: 'search_assignments', args: { q: 'lab' } }]))
+      .mockResolvedValueOnce(llmText('Found your lab assignment.'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { db, queries } = studentDb([
+      oneRow('Authorized lab', 'CS101', '2026-11-10', '100.00'),
+    ]);
+    const out = await runAssistant(aiCtx({ db, question: 'find the lab assignment' }));
+
+    expect(out.ok).toBe(true);
+    if (out.ok) {
+      expect(out.tool).toBe('search_assignments');
+      expect(out.data).toEqual([
+        { title: 'Authorized lab', subject: 'CS101', dueDate: '2026-11-10', maxMarks: '100.00' },
+      ]);
+    }
+    expect(queries).toHaveLength(3);
+    expect(queries[2].sql).toContain('"assignment"."title" ilike');
+    expect(queries[2].sql).toContain('"assignment"."course_id"');
+    expect(queries[2].sql).toContain('"assignment"."semester"');
+    expect(queries[2].params).toEqual(
+      expect.arrayContaining(['published', '%lab%', 'prog-1', 3])
+    );
+    expect(queries[2].params).not.toContain('prog-2');
+    expect(queries[2].params).not.toContain(4);
+  });
+
+  it('JSON-protocol fallback keeps student assignment search cohort-scoped', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(llmError(400))
+      .mockResolvedValueOnce(
+        llmText('{"action":"tool","tool":"search_assignments","args":{"q":"lab"}}')
+      )
+      .mockResolvedValueOnce(llmText('Only your cohort assignment matched.'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { db } = scopedAssignmentDb({
+      student: { id: 'student-1', programId: 'prog-1', currentSemester: 3 },
+      assignments: [
+        {
+          title: 'Visible lab',
+          subject: 'CS101',
+          subjectId: 'subj-1',
+          courseId: 'prog-1',
+          semester: 3,
+          publicationState: 'published',
+          dueDate: '2026-11-10',
+          maxMarks: '100.00',
+        },
+        {
+          title: 'Other cohort lab',
+          subject: 'CS102',
+          subjectId: 'subj-2',
+          courseId: 'prog-1',
+          semester: 4,
+          publicationState: 'published',
+          dueDate: '2026-11-11',
+          maxMarks: '100.00',
+        },
+      ],
+    });
+    const out = await runAssistant(aiCtx({ db, question: 'find lab assignments' }));
+
+    expect(out.ok).toBe(true);
+    if (out.ok) {
+      expect(out.tool).toBe('search_assignments');
+      expect(out.data?.map((row) => row.title)).toEqual(['Visible lab']);
+    }
+  });
+
+  it.each(['get_my_assignments', 'search_assignments'])(
+    'student %s returns only published assignments from the authenticated cohort',
+    async (toolName) => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          llmToolCalls([
+            {
+              name: toolName,
+              args: toolName === 'search_assignments' ? { q: 'lab' } : {},
+            },
+          ])
+        )
+        .mockResolvedValueOnce(llmText('Here are your cohort assignments.'));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const { db } = scopedAssignmentDb({
+        student: { id: 'student-1', programId: 'prog-1', currentSemester: 3 },
+        assignments: [
+          {
+            title: 'Visible lab',
+            subject: 'CS101',
+            subjectId: 'subj-1',
+            courseId: 'prog-1',
+            semester: 3,
+            publicationState: 'published',
+            dueDate: '2026-11-10',
+            maxMarks: '100.00',
+          },
+          {
+            title: 'Wrong semester lab',
+            subject: 'CS102',
+            subjectId: 'subj-2',
+            courseId: 'prog-1',
+            semester: 4,
+            publicationState: 'published',
+            dueDate: '2026-11-11',
+            maxMarks: '100.00',
+          },
+          {
+            title: 'Other program lab',
+            subject: 'CS103',
+            subjectId: 'subj-3',
+            courseId: 'prog-2',
+            semester: 3,
+            publicationState: 'published',
+            dueDate: '2026-11-12',
+            maxMarks: '100.00',
+          },
+          {
+            title: 'Draft cohort lab',
+            subject: 'CS104',
+            subjectId: 'subj-4',
+            courseId: 'prog-1',
+            semester: 3,
+            publicationState: 'draft',
+            dueDate: '2026-11-13',
+            maxMarks: '100.00',
+          },
+        ],
+      });
+      const out = await runAssistant(aiCtx({ db, question: 'show lab assignments' }));
+
+      expect(out.ok).toBe(true);
+      if (out.ok) {
+        expect(out.data?.map((row) => row.title)).toEqual(['Visible lab']);
+      }
+    }
+  );
+
+  it('student empty result does not reveal that unauthorized assignments exist', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(llmToolCalls([{ name: 'get_my_assignments', args: {} }]))
+      .mockResolvedValueOnce(llmText('No assignments were found for your cohort.'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { db } = scopedAssignmentDb({
+      student: { id: 'student-1', programId: 'prog-1', currentSemester: 3 },
+      assignments: [
+        {
+          title: 'Secret wrong semester lab',
+          subject: 'CS102',
+          subjectId: 'subj-2',
+          courseId: 'prog-1',
+          semester: 4,
+          publicationState: 'published',
+          dueDate: '2026-11-11',
+          maxMarks: '100.00',
+        },
+        {
+          title: 'Secret other program lab',
+          subject: 'CS103',
+          subjectId: 'subj-3',
+          courseId: 'prog-2',
+          semester: 3,
+          publicationState: 'published',
+          dueDate: '2026-11-12',
+          maxMarks: '100.00',
+        },
+      ],
+    });
+    const out = await runAssistant(aiCtx({ db, question: 'show my assignments' }));
+
+    expect(out.ok).toBe(true);
+    if (out.ok) {
+      expect(out.tool).toBe('get_my_assignments');
+      expect(out.data).toEqual([]);
+      expect(JSON.stringify(out)).not.toContain('Secret');
+    }
+  });
+
+  it.each(['get_my_assignments', 'search_assignments'])(
+    'student %s cannot widen the cohort with tool arguments',
+    async (toolName) => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          llmToolCalls([
+            {
+              name: toolName,
+              args: {
+                q: 'lab',
+                programId: 'prog-2',
+                courseId: 'prog-2',
+                semester: 9,
+                studentId: 'other-student',
+              },
+            },
+          ])
+        )
+        .mockResolvedValueOnce(llmText('Only your own cohort is included.'));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const { db, queries } = studentDb([
+        oneRow('Authorized lab', 'CS101', '2026-11-10', '100.00'),
+      ]);
+      const out = await runAssistant(aiCtx({ db, question: 'show every assignment' }));
+
+      expect(out.ok).toBe(true);
+      if (out.ok) expect(out.tool).toBe(toolName);
+      const assignmentQuery = queries[queries.length - 1];
+      expect(assignmentQuery.params).toEqual(
+        expect.arrayContaining(['published', 'prog-1', 3])
+      );
+      expect(assignmentQuery.params).not.toContain('prog-2');
+      expect(assignmentQuery.params).not.toContain(9);
+      expect(assignmentQuery.params).not.toContain('other-student');
+    }
+  );
+
+  it.each(['get_my_assignments', 'search_assignments'])(
+    'student %s fails closed when the profile or cohort is missing',
+    async (toolName) => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(llmToolCalls([{ name: toolName, args: { q: 'lab' } }]))
+        .mockResolvedValueOnce(llmText('No assignments were found.'));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const { db, queries } = createRecordingDb([
+        [oneRow('student-1')],
+        [oneRow('prog-1', null)],
+      ]);
+      const out = await runAssistant(aiCtx({ db, question: 'show my assignments' }));
+
+      expect(out.ok).toBe(true);
+      if (out.ok) {
+        expect(out.tool).toBe(toolName);
+        expect(out.data).toEqual([]);
+      }
+      expect(queries).toHaveLength(2);
+      expect(queries[1].sql).toContain('"current_semester"');
+    }
+  );
+
+  it('student without a linked profile receives an empty result without querying assignments', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(llmToolCalls([{ name: 'get_my_assignments', args: {} }]))
+      .mockResolvedValueOnce(llmText('No assignments were found.'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { db, queries } = createRecordingDb([[]]);
+    const out = await runAssistant(aiCtx({ db, question: 'show my assignments' }));
+
+    expect(out.ok).toBe(true);
+    if (out.ok) expect(out.data).toEqual([]);
+    expect(queries).toHaveLength(1);
+  });
+
+  const facultyDb = (subjectRows: unknown[][], assignmentRows: unknown[][]) =>
+    createRecordingDb([
+      [oneRow('fac-1')],
+      subjectRows,
+      assignmentRows,
+    ]);
+
+  it.each(['get_my_assignments', 'search_assignments'])(
+    'faculty %s is scoped to all authorized subjects',
+    async (toolName) => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          llmToolCalls([
+            {
+              name: toolName,
+              args: toolName === 'search_assignments' ? { q: 'lab' } : {},
+            },
+          ])
+        )
+        .mockResolvedValueOnce(llmText('Here are assignments from your subjects.'));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const { db, queries } = facultyDb(
+        [oneRow('subj-1'), oneRow('subj-2')],
+        [oneRow('Authorized lab', 'CS101', '2026-11-10', '100.00')]
+      );
+      const out = await runAssistant(
+        aiCtx({
+          db,
+          user: { id: 'user-2', role: 'faculty', name: 'Test Faculty' },
+          question: 'find lab assignments',
+        })
+      );
+
+      expect(out.ok).toBe(true);
+      if (out.ok) {
+        expect(out.tool).toBe(toolName);
+        expect(out.data).toEqual([
+          { title: 'Authorized lab', subject: 'CS101', dueDate: '2026-11-10', maxMarks: '100.00' },
+        ]);
+      }
+      expect(queries).toHaveLength(3);
+      expect(queries[0].params[0]).toBe('user-2');
+      expect(queries[1].params[0]).toBe('fac-1');
+      expect(queries[2].sql).toContain('"assignment"."subject_id" in');
+      expect(queries[2].params).toEqual(
+        expect.arrayContaining(['published', 'subj-1', 'subj-2'])
+      );
+      expect(queries[2].params).not.toContain('unassigned-subject');
+    }
+  );
+
+  it('faculty search returns only published assignments in authorized subjects', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(llmToolCalls([{ name: 'search_assignments', args: { q: 'lab' } }]))
+      .mockResolvedValueOnce(llmText('Here are your authorized assignments.'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { db } = scopedAssignmentDb({
+      facultyId: 'fac-1',
+      subjectIds: ['subj-1', 'subj-2'],
+      assignments: [
+        {
+          title: 'Authorized lab',
+          subject: 'CS101',
+          subjectId: 'subj-1',
+          courseId: 'prog-1',
+          semester: 3,
+          publicationState: 'published',
+          dueDate: '2026-11-10',
+          maxMarks: '100.00',
+        },
+        {
+          title: 'Second authorized lab',
+          subject: 'CS102',
+          subjectId: 'subj-2',
+          courseId: 'prog-1',
+          semester: 4,
+          publicationState: 'published',
+          dueDate: '2026-11-11',
+          maxMarks: '100.00',
+        },
+        {
+          title: 'Unauthorized subject lab',
+          subject: 'CS103',
+          subjectId: 'unassigned-subject',
+          courseId: 'prog-1',
+          semester: 3,
+          publicationState: 'published',
+          dueDate: '2026-11-12',
+          maxMarks: '100.00',
+        },
+        {
+          title: 'Draft authorized lab',
+          subject: 'CS104',
+          subjectId: 'subj-1',
+          courseId: 'prog-1',
+          semester: 3,
+          publicationState: 'draft',
+          dueDate: '2026-11-13',
+          maxMarks: '100.00',
+        },
+      ],
+    });
+    const out = await runAssistant(
+      aiCtx({
+        db,
+        user: { id: 'user-2', role: 'faculty', name: 'Test Faculty' },
+        question: 'find lab assignments',
+      })
+    );
+
+    expect(out.ok).toBe(true);
+    if (out.ok) {
+      expect(out.data?.map((row) => row.title)).toEqual([
+        'Authorized lab',
+        'Second authorized lab',
+      ]);
+    }
+  });
+
+  it.each(['get_my_assignments', 'search_assignments'])(
+    'faculty %s with no subject mappings receives an empty result without querying assignments',
+    async (toolName) => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          llmToolCalls([
+            {
+              name: toolName,
+              args: toolName === 'search_assignments' ? { q: 'lab' } : {},
+            },
+          ])
+        )
+        .mockResolvedValueOnce(llmText('No assignments were found.'));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const { db, queries } = facultyDb([], []);
+      const out = await runAssistant(
+        aiCtx({
+          db,
+          user: { id: 'user-2', role: 'faculty', name: 'Test Faculty' },
+          question: 'find lab assignments',
+        })
+      );
+
+      expect(out.ok).toBe(true);
+      if (out.ok) {
+        expect(out.tool).toBe(toolName);
+        expect(out.data).toEqual([]);
+      }
+      expect(queries).toHaveLength(2);
+      expect(queries[1].sql).toContain('from "faculty_subject"');
+    }
+  );
+
+  it('faculty search cannot widen scope with supplied faculty or subject ids', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        llmToolCalls([
+          {
+            name: 'search_assignments',
+            args: { q: 'lab', facultyId: 'other-fac', subjectId: 'unassigned-subject' },
+          },
+        ])
+      )
+      .mockResolvedValueOnce(llmText('Here are your authorized assignments.'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { db, queries } = facultyDb(
+      [oneRow('subj-1')],
+      [oneRow('Authorized lab', 'CS101', '2026-11-10', '100.00')]
+    );
+    const out = await runAssistant(
+      aiCtx({
+        db,
+        user: { id: 'user-2', role: 'faculty', name: 'Test Faculty' },
+        question: 'show all assignments',
+      })
+    );
+
+    expect(out.ok).toBe(true);
+    if (out.ok) expect(out.tool).toBe('search_assignments');
+    expect(queries[0].params[0]).toBe('user-2');
+    expect(queries[1].params[0]).toBe('fac-1');
+    expect(queries[2].params).not.toContain('other-fac');
+    expect(queries[2].params).not.toContain('unassigned-subject');
+  });
+
+  it('faculty without a linked profile fails closed before assignment lookup', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(llmToolCalls([{ name: 'search_assignments', args: { q: 'lab' } }]))
+      .mockResolvedValueOnce(llmText('No assignments were found.'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { db, queries } = createRecordingDb([[]]);
+    const out = await runAssistant(
+      aiCtx({
+        db,
+        user: { id: 'user-2', role: 'faculty', name: 'Test Faculty' },
+        question: 'find lab assignments',
+      })
+    );
+
+    expect(out.ok).toBe(true);
+    if (out.ok) expect(out.data).toEqual([]);
+    expect(queries).toHaveLength(1);
+  });
+
+  it('preserves administrator assignment search without cohort or subject restrictions', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(llmToolCalls([{ name: 'search_assignments', args: { q: 'lab' } }]))
+      .mockResolvedValueOnce(llmText('Here are the matching assignments.'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { db, queries } = scopedAssignmentDb({
+      assignments: [
+        {
+          title: 'Program one lab',
+          subject: 'CS101',
+          subjectId: 'subj-1',
+          courseId: 'prog-1',
+          semester: 3,
+          publicationState: 'published',
+          dueDate: '2026-11-10',
+          maxMarks: '100.00',
+        },
+        {
+          title: 'Program two lab',
+          subject: 'CS102',
+          subjectId: 'subj-2',
+          courseId: 'prog-2',
+          semester: 4,
+          publicationState: 'published',
+          dueDate: '2026-11-11',
+          maxMarks: '100.00',
+        },
+        {
+          title: 'Draft lab',
+          subject: 'CS103',
+          subjectId: 'subj-3',
+          courseId: 'prog-1',
+          semester: 3,
+          publicationState: 'draft',
+          dueDate: '2026-11-12',
+          maxMarks: '100.00',
+        },
+      ],
+    });
+    const out = await runAssistant(
+      aiCtx({
+        db,
+        user: { id: 'user-3', role: 'admin', name: 'Test Admin' },
+        question: 'find lab assignments',
+      })
+    );
+
+    expect(out.ok).toBe(true);
+    if (out.ok) {
+      expect(out.tool).toBe('search_assignments');
+      expect(out.data?.map((row) => row.title)).toEqual(['Program one lab', 'Program two lab']);
+    }
+    expect(queries).toHaveLength(1);
+    expect(queries[0].sql).not.toContain('"assignment"."course_id"');
+    expect(queries[0].sql).not.toContain('"assignment"."semester"');
+    expect(queries[0].sql).not.toContain('"assignment"."subject_id" in');
+    expect(queries[0].params).toEqual(expect.arrayContaining(['published', '%lab%']));
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Deterministic security — enforced by code, independent of the model
 // ---------------------------------------------------------------------------
 
@@ -636,7 +1321,7 @@ function buildApp(db: Database) {
 const post = (app: Hono<{ Variables: TestVars }>, question: string, extra: Record<string, unknown> = {}) =>
   app.request('/assistant', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.10' },
     body: JSON.stringify({ question, ...extra }),
   });
 
@@ -695,7 +1380,7 @@ describe('POST /api/v1/ai/assistant', () => {
     const fetchMock = vi.fn().mockResolvedValueOnce(llmText('Hey! What can I do for you?'));
     vi.stubGlobal('fetch', fetchMock);
 
-    const app = buildApp(forbiddenDb());
+    const app = buildApp(authOnlyDb());
 
     const res = await post(app, 'hey');
     expect(res.status).toBe(200);
@@ -745,12 +1430,11 @@ describe('POST /api/v1/ai/assistant', () => {
 
   it('rejects empty and oversized questions', async () => {
     vi.stubEnv('OPENROUTER_API_KEY', 'test-key');
-    const app = buildApp(forbiddenDb());
 
-    const empty = await post(app, '');
+    const empty = await post(buildApp(authOnlyDb()), '');
     expect(empty.status).toBe(400);
 
-    const oversized = await post(app, 'x'.repeat(501));
+    const oversized = await post(buildApp(authOnlyDb()), 'x'.repeat(501));
     expect(oversized.status).toBe(400);
   });
 

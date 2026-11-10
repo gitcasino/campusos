@@ -34,6 +34,38 @@ import { logWarn } from '../lib/log';
 
 export type Role = 'admin' | 'faculty' | 'student';
 
+interface StudentCohort {
+  programId: string;
+  currentSemester: number;
+}
+
+/** Authoritative cohort for the authenticated student; null means fail closed. */
+async function studentCohortForUser(db: Database, userId: string): Promise<StudentCohort | null> {
+  const studentId = await studentIdForUser(db, userId);
+  if (!studentId) return null;
+  const rows = await db
+    .select({ programId: student.programId, currentSemester: student.currentSemester })
+    .from(student)
+    .where(eq(student.id, studentId))
+    .limit(1);
+  const row = rows[0];
+  if (
+    !row?.programId ||
+    row.currentSemester === null ||
+    !Number.isInteger(row.currentSemester) ||
+    row.currentSemester < 1
+  ) {
+    return null;
+  }
+  return { programId: row.programId, currentSemester: row.currentSemester };
+}
+
+/** Subjects the authenticated faculty member may teach; empty means fail closed. */
+async function assignmentSubjectsForFaculty(db: Database, userId: string): Promise<string[]> {
+  const facultyId = await facultyIdForUser(db, userId);
+  return facultyId ? subjectIdsForFaculty(db, facultyId) : [];
+}
+
 export interface ChatMessage {
   role: 'user' | 'assistant';
   text: string;
@@ -346,15 +378,14 @@ const tools: ToolDef[] = [
       const conditions = [eq(assignment.publicationState, 'published')];
 
       if (ctx.user.role === 'student') {
-        const studentId = await studentIdForUser(ctx.db, ctx.user.id);
-        if (!studentId) return { tool: 'get_my_assignments', rows: [] };
-        const own = await ctx.db.select({ programId: student.programId }).from(student).where(eq(student.id, studentId)).limit(1);
-        const programId = own[0]?.programId;
-        if (!programId) return { tool: 'get_my_assignments', rows: [] };
-        conditions.push(eq(assignment.courseId, programId));
+        const cohort = await studentCohortForUser(ctx.db, ctx.user.id);
+        if (!cohort) return { tool: 'get_my_assignments', rows: [] };
+        conditions.push(
+          eq(assignment.courseId, cohort.programId),
+          eq(assignment.semester, cohort.currentSemester)
+        );
       } else if (ctx.user.role === 'faculty') {
-        const facultyId = await facultyIdForUser(ctx.db, ctx.user.id);
-        const subjectIds = facultyId ? await subjectIdsForFaculty(ctx.db, facultyId) : [];
+        const subjectIds = await assignmentSubjectsForFaculty(ctx.db, ctx.user.id);
         if (subjectIds.length === 0) return { tool: 'get_my_assignments', rows: [] };
         conditions.push(inArray(assignment.subjectId, subjectIds));
       }
@@ -427,12 +458,16 @@ const tools: ToolDef[] = [
       const conditions = [eq(assignment.publicationState, 'published'), sql`${assignment.title} ilike ${term}`];
 
       if (ctx.user.role === 'student') {
-        const studentId = await studentIdForUser(ctx.db, ctx.user.id);
-        if (!studentId) return { tool: 'search_assignments', rows: [] };
-        const own = await ctx.db.select({ programId: student.programId }).from(student).where(eq(student.id, studentId)).limit(1);
-        const programId = own[0]?.programId;
-        if (!programId) return { tool: 'search_assignments', rows: [] };
-        conditions.push(eq(assignment.courseId, programId));
+        const cohort = await studentCohortForUser(ctx.db, ctx.user.id);
+        if (!cohort) return { tool: 'search_assignments', rows: [] };
+        conditions.push(
+          eq(assignment.courseId, cohort.programId),
+          eq(assignment.semester, cohort.currentSemester)
+        );
+      } else if (ctx.user.role === 'faculty') {
+        const subjectIds = await assignmentSubjectsForFaculty(ctx.db, ctx.user.id);
+        if (subjectIds.length === 0) return { tool: 'search_assignments', rows: [] };
+        conditions.push(inArray(assignment.subjectId, subjectIds));
       }
 
       const rows = await ctx.db

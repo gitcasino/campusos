@@ -429,6 +429,16 @@ export const auditEvent = pgTable('audit_event', {
   createdAtIdx: index('audit_event_created_at_idx').on(table.createdAt),
 }));
 
+// Fixed-window rate-limit counters shared by all API instances. Rows are
+// keyed by endpoint + trusted client identity and reset in place.
+export const rateLimitCounter = pgTable('rate_limit_counter', {
+  key: text('key').primaryKey(),
+  count: integer('count').default(1).notNull(),
+  resetAt: timestamp('reset_at', { mode: 'date', withTimezone: true }).notNull(),
+}, (table) => ({
+  resetAtIdx: index('rate_limit_counter_reset_at_idx').on(table.resetAt),
+}));
+
 // Schema export for Drizzle
 export const schema = {
   user,
@@ -450,6 +460,7 @@ export const schema = {
   submission,
   feeRecord,
   auditEvent,
+  rateLimitCounter,
 };
 
 // Type exports
@@ -491,3 +502,5 @@ export type FeeRecord = typeof feeRecord.$inferSelect;
 export type NewFeeRecord = typeof feeRecord.$inferInsert;
 export type AuditEvent = typeof auditEvent.$inferSelect;
 export type NewAuditEvent = typeof auditEvent.$inferInsert;
+export type RateLimitCounter = typeof rateLimitCounter.$inferSelect;
+export type NewRateLimitCounter = typeof rateLimitCounter.$inferInsert;

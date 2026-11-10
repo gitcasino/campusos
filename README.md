@@ -118,9 +118,10 @@ cp .env.example .env
 | `DATABASE_URL` | Yes | PostgreSQL connection string (Neon) |
 | `DATABASE_URL_UNPOOLED` | No | Direct endpoint for drizzle-kit migrations |
 | `BETTER_AUTH_SECRET` | Yes | Session secret, 32+ characters |
-| `BETTER_AUTH_URL` | Yes | Frontend URL, e.g. `http://localhost:5173` |
+| `BETTER_AUTH_URL` | Yes | Frontend URL, e.g. `http://localhost:5173`; production requires HTTPS |
 | `CORS_ORIGIN` | Yes | Allowed frontend origin |
 | `APP_ENV` | Yes | `development` or `production` |
+| `HEALTH_DIAGNOSTICS_TOKEN` | No | Bearer token enabling `/health/db/details`; unset disables detailed diagnostics |
 | `OPENROUTER_API_KEY` | No | Enables the optional AI assistant |
 | `OPENROUTER_MODEL` | No | e.g. `google/gemini-2.5-flash-lite` (must support native tool calling) |
 
@@ -208,11 +209,30 @@ React + Vite
 
 - **Routing**: the root [`vercel.json`](./vercel.json) defines two Vercel Services — `frontend` (`apps/web`) and `backend` (`apps/api`) — and routes `/api/*` and `/health*` to the backend, everything else to the frontend SPA.
 - **API build**: Vercel's zero-config Hono detection compiles `apps/api/src/index.ts`; there is intentionally no API build script. Local API development uses `pnpm dev:api` (Wrangler).
-- **Database**: Neon — pooled URL at runtime, unpooled URL for migrations.
-- **Environment**: set `DATABASE_URL`, `DATABASE_URL_UNPOOLED`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `CORS_ORIGIN`, `APP_ENV=production`, and optionally `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` in the Vercel project environment. Never commit secrets.
-- **Auth**: Better Auth sessions handled server-side; trusted origins come from `CORS_ORIGIN` and `BETTER_AUTH_URL`.
+- **Database**: Neon — pooled URL at runtime, unpooled URL for migrations. Apply `db/migrations/0002_breezy_the_enforcers.sql` before deploying rate-limiting changes.
+- **Rate limiting**: production uses the shared Neon `rate_limit_counter` table (no extra provider or environment variable) so all serverless instances enforce one bucket. Client identity comes only from the topology-owned header: `X-Vercel-Forwarded-For` on Vercel or `CF-Connecting-IP` under local Wrangler. `X-Real-IP` and client-supplied `X-Forwarded-For` are ignored; a request without a trusted identity fails closed with `RATE_LIMIT_UNAVAILABLE`.
+- **Counter retention**: Vercel Cron calls the secret-protected `/api/v1/internal/rate-limit-cleanup` endpoint daily. Each run removes expired counters in bounded batches of `1000` (up to `10` batches per run) using the existing `rate_limit_counter_reset_at_idx` index. A cleanup failure does not disable rate limiting or affect authentication correctness.
+
+```sql
+DELETE FROM "rate_limit_counter"
+WHERE "key" IN (
+  SELECT "key"
+  FROM "rate_limit_counter"
+  WHERE "reset_at" <= now()
+  ORDER BY "reset_at" ASC
+  LIMIT 1000
+)
+RETURNING "key";
+```
+
+- **Environment**: set `DATABASE_URL`, `DATABASE_URL_UNPOOLED`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `CORS_ORIGIN`, `APP_ENV=production`, `CRON_SECRET`, and optionally `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` in the Vercel project environment. `BETTER_AUTH_URL` must be an HTTPS URL in production; the API rejects HTTP at runtime. Never commit secrets.
+- **Auth**: Better Auth sessions handled server-side; trusted origins come from `CORS_ORIGIN` and `BETTER_AUTH_URL`. Localhost origins are trusted only outside production; production HTTPS is enforced for `BETTER_AUTH_URL`.
+- **Health**: `/health` is a minimal liveness probe and `/health/db` a minimal readiness probe. Detailed database diagnostics are enabled only when `HEALTH_DIAGNOSTICS_TOKEN` is set and require `Authorization: Bearer <token>` at `/health/db/details`.
+- **Headers**: the Vercel `frontend` service enforces CSP, HSTS, framing, MIME, referrer, permissions and cross-origin policies. The CSP permits only same-origin scripts/connections plus the configured Google Fonts origins.
 - **AI**: optional OpenRouter key; the product works without it (the assistant returns a controlled `AI_UNAVAILABLE` state).
-- **CI**: `.github/workflows/ci.yml` runs typecheck, lint, tests, and the web build on pushes and pull requests.
+- **CI**: `.github/workflows/ci.yml` runs typecheck, lint, tests, the web build, a production dependency audit, and a Gitleaks history scan on pushes and pull requests.
+- **Pre-deploy**: apply `db/migrations/0002_breezy_the_enforcers.sql`; set an HTTPS `BETTER_AUTH_URL`; after deployment, confirm `/health` and `/health/db`, and verify Vercel supplies `X-Vercel-Forwarded-For` to rate-limited endpoints. The API ignores `X-Real-IP` and client-supplied `X-Forwarded-For`, and fails closed without a trusted client identity. Set `HEALTH_DIAGNOSTICS_TOKEN` only if operator diagnostics are needed.
+- **Pre-deploy follow-up**: set `CRON_SECRET`, deploy the Vercel Cron entry, and confirm the scheduled cleanup runs. The endpoint returns `404` when `CRON_SECRET` is unset and requires `Authorization: Bearer <CRON_SECRET>`.
 
 ## License
 

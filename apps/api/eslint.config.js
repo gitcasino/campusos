@@ -26,6 +26,7 @@ export default [
         AbortController: 'readonly',
         AbortSignal: 'readonly',
         structuredClone: 'readonly',
+        URL: 'readonly',
       },
     },
     plugins: {

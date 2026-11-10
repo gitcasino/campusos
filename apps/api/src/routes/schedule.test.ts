@@ -276,7 +276,7 @@ describe('GET /api/v1/schedule/timetable', () => {
     );
   });
 
-  it('ignores an explicit facultyId query (current behavior)', async () => {
+  it('ignores an explicit facultyId query and keeps the own-faculty scope', async () => {
     vi.mocked(scopeLib.facultyIdForUser).mockResolvedValueOnce(FACULTY_ID);
     vi.mocked(schedule.listTimetable).mockResolvedValueOnce({
       data: [{ id: TIMETABLE_ID }],
@@ -291,7 +291,7 @@ describe('GET /api/v1/schedule/timetable', () => {
     expect(schedule.listTimetable).toHaveBeenCalledWith(
       ctxFor(),
       { page: 1, pageSize: 20, q: undefined },
-      allFilters
+      { ...allFilters, facultyId: FACULTY_ID }
     );
   });
 

@@ -10,6 +10,8 @@
 // - subject moves authorize source AND target (two scope round-trips);
 // - updateResult forbids student/subject/assessmentType re-association;
 // - grade: manual entry wins, else recomputed by real computeGrade;
+// - upsertOwnSubmission resolves the authoritative student cohort and rejects
+//   missing/mismatched program-semester pairs before reading submissions;
 // - upsertOwnSubmission intentionally writes NO audit entry;
 // - submission cutoff is inclusive: now <= dueDate T23:59:59.999Z.
 
@@ -19,6 +21,7 @@ import { writeAudit } from '../lib/audit';
 import type { ListQuery } from '../lib/pagination';
 import * as academicRepo from '../repositories/academic';
 import * as learningRepo from '../repositories/learning';
+import * as peopleRepo from '../repositories/people';
 import * as scope from '../lib/scope';
 import type { AuthCtx } from './people';
 import {
@@ -45,6 +48,7 @@ import {
 
 vi.mock('../repositories/learning');
 vi.mock('../repositories/academic');
+vi.mock('../repositories/people');
 vi.mock('../lib/scope');
 vi.mock('../lib/audit');
 
@@ -978,6 +982,8 @@ describe('upsertOwnSubmission', () => {
   const assignment = (over: Partial<Record<string, unknown>> = {}) => ({
     id: 'asg-1',
     subjectId: 's-1',
+    courseId: 'c-1',
+    semester: 3,
     dueDate: '2026-06-15',
     maxMarks: '80',
     publicationState: 'published',
@@ -986,6 +992,10 @@ describe('upsertOwnSubmission', () => {
 
   beforeEach(() => {
     freezeClock();
+    vi.mocked(peopleRepo.getStudentById).mockResolvedValue({
+      student: { programId: 'c-1', currentSemester: 3 },
+      programName: 'Course',
+    } as never);
   });
 
   it('throws NOT_FOUND for a missing assignment before resolving the student', async () => {
@@ -999,6 +1009,7 @@ describe('upsertOwnSubmission', () => {
       message: 'Assignment not found',
     });
     expect(scope.requireStudentIdForUser).not.toHaveBeenCalled();
+    expect(peopleRepo.getStudentById).not.toHaveBeenCalled();
     expect(learningRepo.upsertSubmission).not.toHaveBeenCalled();
     expect(writeAudit).not.toHaveBeenCalled();
   });
@@ -1016,6 +1027,65 @@ describe('upsertOwnSubmission', () => {
       message: 'Assignment is not published',
     });
     expect(scope.requireStudentIdForUser).not.toHaveBeenCalled();
+    expect(peopleRepo.getStudentById).not.toHaveBeenCalled();
+    expect(learningRepo.upsertSubmission).not.toHaveBeenCalled();
+    expect(writeAudit).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { case: 'no student profile row', row: null },
+    {
+      case: 'no program',
+      row: { student: { programId: null, currentSemester: 3 }, programName: null },
+    },
+    {
+      case: 'no current semester',
+      row: { student: { programId: 'c-1', currentSemester: null }, programName: 'Course' },
+    },
+    {
+      case: 'a non-positive semester',
+      row: { student: { programId: 'c-1', currentSemester: 0 }, programName: 'Course' },
+    },
+  ])('fails closed with $case before reading or writing a submission', async ({ row }) => {
+    vi.mocked(learningRepo.getAssignmentById).mockResolvedValue(assignment() as never);
+    vi.mocked(scope.requireStudentIdForUser).mockResolvedValue('stu-1');
+    vi.mocked(peopleRepo.getStudentById).mockResolvedValue(row as never);
+
+    await expect(
+      upsertOwnSubmission(studentCtx, 'user-1', 'asg-1', { content: 'hello' }),
+    ).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+      status: 403,
+      message: 'Student cohort is not configured',
+    });
+    expect(peopleRepo.getStudentById).toHaveBeenCalledWith(db, 'stu-1');
+    expect(learningRepo.getSubmissionForStudent).not.toHaveBeenCalled();
+    expect(learningRepo.upsertSubmission).not.toHaveBeenCalled();
+    expect(writeAudit).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      case: 'a different program',
+      row: { student: { programId: 'c-2', currentSemester: 3 }, programName: 'Other' },
+    },
+    {
+      case: 'a different semester',
+      row: { student: { programId: 'c-1', currentSemester: 4 }, programName: 'Course' },
+    },
+  ])('rejects $case as not found before reading or writing a submission', async ({ row }) => {
+    vi.mocked(learningRepo.getAssignmentById).mockResolvedValue(assignment() as never);
+    vi.mocked(scope.requireStudentIdForUser).mockResolvedValue('stu-1');
+    vi.mocked(peopleRepo.getStudentById).mockResolvedValue(row as never);
+
+    await expect(
+      upsertOwnSubmission(studentCtx, 'user-1', 'asg-1', { content: 'hello' }),
+    ).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+      status: 404,
+      message: 'Assignment not found',
+    });
+    expect(learningRepo.getSubmissionForStudent).not.toHaveBeenCalled();
     expect(learningRepo.upsertSubmission).not.toHaveBeenCalled();
     expect(writeAudit).not.toHaveBeenCalled();
   });
@@ -1110,7 +1180,7 @@ describe('upsertOwnSubmission', () => {
     );
   });
 
-  it('upserts the own submission with resolved student and status, intentionally without audit', async () => {
+  it('upserts the own submission after verifying the student cohort, intentionally without audit', async () => {
     vi.mocked(learningRepo.getAssignmentById).mockResolvedValue(assignment() as never);
     vi.mocked(scope.requireStudentIdForUser).mockResolvedValue('stu-1');
     vi.mocked(learningRepo.getSubmissionForStudent).mockResolvedValue(null as never);
@@ -1123,6 +1193,7 @@ describe('upsertOwnSubmission', () => {
 
     expect(out).toEqual({ id: 'sub-1', status: 'submitted' });
     expect(scope.requireStudentIdForUser).toHaveBeenCalledWith(db, 'user-1');
+    expect(peopleRepo.getStudentById).toHaveBeenCalledWith(db, 'stu-1');
     expect(learningRepo.getSubmissionForStudent).toHaveBeenCalledWith(db, 'asg-1', 'stu-1');
     expect(learningRepo.upsertSubmission).toHaveBeenCalledWith(db, {
       assignmentId: 'asg-1',
@@ -1134,6 +1205,7 @@ describe('upsertOwnSubmission', () => {
     expectSequence(
       vi.mocked(learningRepo.getAssignmentById),
       vi.mocked(scope.requireStudentIdForUser),
+      vi.mocked(peopleRepo.getStudentById),
       vi.mocked(learningRepo.getSubmissionForStudent),
       vi.mocked(learningRepo.upsertSubmission),
     );

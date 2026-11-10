@@ -4,11 +4,12 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
-import { createRateLimiter, type RateLimitOptions } from './rateLimit';
+import { createRateLimiter, type RateLimitOptions, type RateLimitStore } from './rateLimit';
+import { createRecordingDb, oneRow } from '../repositories/recordingClient';
 
 type Vars = { requestId?: string };
 
-function makeApp(options: RateLimitOptions, requestId?: string) {
+function makeApp(options: RateLimitOptions<{ Variables: Vars }>, requestId?: string) {
   const app = new Hono<{ Variables: Vars }>();
   if (requestId !== undefined) {
     app.use('*', (c, next) => {
@@ -29,6 +30,10 @@ function client(ip: string): Record<string, string> {
   return { 'CF-Connecting-IP': ip };
 }
 
+function fillerIp(index: number): string {
+  return `10.0.${Math.floor(index / 256)}.${index % 256}`;
+}
+
 async function errorBody(res: Response) {
   return (await res.json()) as { error: { code: string; message: string; requestId: string } };
 }
@@ -38,6 +43,7 @@ const T0 = Date.UTC(2026, 0, 1, 12, 0, 0);
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
@@ -96,56 +102,94 @@ describe('basic behaviour', () => {
 });
 
 describe('client identification', () => {
-  it('prefers CF-Connecting-IP over X-Forwarded-For', async () => {
+  it('trusts only the Vercel-owned header in a Vercel topology', async () => {
+    vi.stubEnv('VERCEL_ENV', 'preview');
     const app = makeApp({ name: 'probe', limit: 1, windowMs: WINDOW });
-    const both = { 'CF-Connecting-IP': '9.9.9.9', 'X-Forwarded-For': '1.1.1.1' };
+    const both = {
+      'x-vercel-forwarded-for': '9.9.9.9',
+      'CF-Connecting-IP': '7.7.7.7',
+      'X-Real-IP': '8.8.8.8',
+      'X-Forwarded-For': '1.1.1.1',
+    };
     expect((await get(app, both)).status).toBe(200);
-    // Counted under the Cloudflare header…
-    expect((await get(app, { 'CF-Connecting-IP': '9.9.9.9' })).status).toBe(429);
-    // …so the forwarded-for client still has its own bucket.
-    expect((await get(app, { 'X-Forwarded-For': '1.1.1.1' })).status).toBe(200);
+    expect((await get(app, { 'x-vercel-forwarded-for': '9.9.9.9' })).status).toBe(429);
+    expect((await get(app, { 'CF-Connecting-IP': '7.7.7.7' })).status).toBe(503);
+    expect((await get(app, { 'X-Real-IP': '8.8.8.8' })).status).toBe(503);
   });
 
-  it('uses X-Forwarded-For when the Cloudflare header is absent', async () => {
+  it('ignores X-Real-IP and client-supplied X-Forwarded-For outside Vercel', async () => {
     const app = makeApp({ name: 'probe', limit: 1, windowMs: WINDOW });
-    // Counted under the forwarded IP…
-    expect((await get(app, { 'X-Forwarded-For': '2.2.2.2' })).status).toBe(200);
-    // …so the "unknown" bucket stayed untouched by that request…
-    expect((await get(app)).status).toBe(200);
-    // …and repeating the same forwarded IP hits the same bucket.
-    expect((await get(app, { 'X-Forwarded-For': '2.2.2.2' })).status).toBe(429);
+    const both = { 'X-Real-IP': '9.9.9.8', 'CF-Connecting-IP': '7.7.7.8', 'X-Forwarded-For': '1.1.1.8' };
+    expect((await get(app, both)).status).toBe(200);
+    expect((await get(app, { 'CF-Connecting-IP': '7.7.7.8' })).status).toBe(429);
+    expect((await get(app, { 'X-Real-IP': '9.9.9.8' })).status).toBe(503);
+    expect((await get(app, { 'X-Forwarded-For': '1.1.1.8' })).status).toBe(503);
   });
 
-  it('uses the first IP in a comma-separated forwarded header', async () => {
+  it('does not trust CF-Connecting-IP in a Vercel topology', async () => {
+    vi.stubEnv('VERCEL', '1');
+    const hit = vi.fn<RateLimitStore['hit']>().mockResolvedValue({
+      count: 1,
+      resetAt: new Date(T0 + WINDOW),
+    });
+    const app = makeApp({ name: 'probe', limit: 1, windowMs: WINDOW, store: { hit } });
+
+    expect((await get(app, client('7.7.7.7'))).status).toBe(503);
+    expect(hit).not.toHaveBeenCalled();
+    expect((await get(app, { 'x-vercel-forwarded-for': '9.9.9.9' })).status).toBe(200);
+    expect(hit).toHaveBeenCalledWith('probe:9.9.9.9', expect.any(Date), expect.any(Date));
+  });
+
+  it('uses CF-Connecting-IP outside Vercel', async () => {
     const app = makeApp({ name: 'probe', limit: 1, windowMs: WINDOW });
-    expect((await get(app, { 'X-Forwarded-For': '3.3.3.3, 4.4.4.4' })).status).toBe(200);
+    const both = { 'CF-Connecting-IP': '9.9.9.7', 'X-Forwarded-For': '1.1.1.7' };
+    expect((await get(app, both)).status).toBe(200);
+    expect((await get(app, { 'CF-Connecting-IP': '9.9.9.7' })).status).toBe(429);
+    expect((await get(app, { 'X-Forwarded-For': '1.1.1.7' })).status).toBe(503);
+  });
+
+  it('ignores X-Forwarded-For when no trusted proxy header is present', async () => {
+    const app = makeApp({ name: 'probe', limit: 1, windowMs: WINDOW });
+    expect((await get(app, { 'X-Forwarded-For': '2.2.2.2' })).status).toBe(503);
+  });
+
+  it('uses the first IP in a comma-separated trusted header', async () => {
+    const app = makeApp({ name: 'probe', limit: 1, windowMs: WINDOW });
+    expect((await get(app, { 'CF-Connecting-IP': '3.3.3.3, 4.4.4.4' })).status).toBe(200);
     // The trailing proxy hop must be a separate bucket — only if the first
     // entry was used does this request succeed.
-    expect((await get(app, { 'X-Forwarded-For': '4.4.4.4' })).status).toBe(200);
+    expect((await get(app, { 'CF-Connecting-IP': '4.4.4.4' })).status).toBe(200);
     // The first entry shares the original bucket.
-    expect((await get(app, { 'X-Forwarded-For': '3.3.3.3' })).status).toBe(429);
+    expect((await get(app, { 'CF-Connecting-IP': '3.3.3.3' })).status).toBe(429);
   });
 
   it('trims whitespace around the client key', async () => {
     const app = makeApp({ name: 'probe', limit: 1, windowMs: WINDOW });
-    expect((await get(app, { 'X-Forwarded-For': '  5.5.5.5  , 6.6.6.6' })).status).toBe(200);
-    expect((await get(app, { 'X-Forwarded-For': '5.5.5.5' })).status).toBe(429);
+    expect((await get(app, { 'CF-Connecting-IP': '  5.5.5.5  , 6.6.6.6' })).status).toBe(200);
+    expect((await get(app, { 'CF-Connecting-IP': '5.5.5.5' })).status).toBe(429);
   });
 
-  it('shares one "unknown" bucket when no IP headers are present', async () => {
+  it('fails closed when no trusted client identity is present', async () => {
     const app = makeApp({ name: 'probe', limit: 2, windowMs: WINDOW });
-    expect((await get(app)).status).toBe(200);
-    expect((await get(app)).status).toBe(200);
-    expect((await get(app)).status).toBe(429);
-    // A real client IP is a different bucket.
+    const missing = await get(app);
+    expect(missing.status).toBe(503);
+    expect(await errorBody(missing)).toEqual({
+      error: {
+        code: 'RATE_LIMIT_UNAVAILABLE',
+        message: 'Rate limiting is temporarily unavailable.',
+        requestId: 'unknown',
+      },
+    });
+    // A real client IP is unaffected.
     expect((await get(app, client('7.7.7.7'))).status).toBe(200);
   });
 
-  it('treats empty or whitespace-only IP headers as the unknown bucket', async () => {
+  it('fails closed for empty, whitespace-only, or malformed IP headers', async () => {
     const app = makeApp({ name: 'probe', limit: 1, windowMs: WINDOW });
-    expect((await get(app, { 'CF-Connecting-IP': '' })).status).toBe(200);
-    expect((await get(app, { 'X-Forwarded-For': '   ' })).status).toBe(429);
-    expect((await get(app, { 'X-Forwarded-For': ',' })).status).toBe(429);
+    expect((await get(app, { 'CF-Connecting-IP': '' })).status).toBe(503);
+    expect((await get(app, { 'CF-Connecting-IP': '   ' })).status).toBe(503);
+    expect((await get(app, { 'CF-Connecting-IP': ',' })).status).toBe(503);
+    expect((await get(app, { 'CF-Connecting-IP': 'not-an-ip' })).status).toBe(503);
   });
 
   it('keeps independent counters for different client IPs', async () => {
@@ -153,6 +197,102 @@ describe('client identification', () => {
     expect((await get(app, client('8.8.8.8'))).status).toBe(200);
     expect((await get(app, client('8.8.8.8'))).status).toBe(429);
     expect((await get(app, client('8.8.4.4'))).status).toBe(200);
+  });
+});
+
+describe('principal and anonymous buckets', () => {
+  it('uses an explicit identity resolver instead of the client IP', async () => {
+    const hit = vi.fn<RateLimitStore['hit']>().mockResolvedValue({
+      count: 1,
+      resetAt: new Date(T0 + WINDOW),
+    });
+    const app = makeApp({
+      name: 'probe',
+      limit: 1,
+      windowMs: WINDOW,
+      store: { hit },
+      identify: () => 'user:abc',
+    });
+
+    expect((await get(app, client('1.1.1.1'))).status).toBe(200);
+    expect(hit).toHaveBeenCalledWith('probe:user:abc', expect.any(Date), expect.any(Date));
+  });
+
+  it('skips the limiter when an authenticated principal is present', async () => {
+    const hit = vi.fn<RateLimitStore['hit']>();
+    const app = new Hono<{ Variables: Vars & { user?: { id: string } } }>();
+    app.use('*', async (c, next) => {
+      c.set('user', { id: 'user-1' });
+      await next();
+    });
+    app.use('*', createRateLimiter<{ Variables: Vars & { user?: { id: string } } }>({
+      name: 'probe',
+      limit: 0,
+      windowMs: WINDOW,
+      store: { hit },
+      skipAuthenticated: true,
+    }));
+    app.get('/', (c) => c.text('ok'));
+
+    const res = await app.request('/', { headers: client('1.1.1.1') });
+    expect(res.status).toBe(200);
+    expect(hit).not.toHaveBeenCalled();
+  });
+
+  it('limits anonymous requests when the skip-authenticated option is set', async () => {
+    const app = makeApp({ name: 'probe', limit: 1, windowMs: WINDOW, skipAuthenticated: true });
+    expect((await get(app, client('1.1.1.1'))).status).toBe(200);
+    expect((await get(app, client('1.1.1.1'))).status).toBe(429);
+  });
+});
+
+describe('shared store', () => {
+  it('uses the injected store and its returned counter', async () => {
+    const hit = vi.fn<RateLimitStore['hit']>().mockResolvedValue({
+      count: 2,
+      resetAt: new Date(T0 + WINDOW),
+    });
+    const app = makeApp({ name: 'probe', limit: 1, windowMs: WINDOW, store: { hit } });
+
+    expect((await get(app, client('1.1.1.1'))).status).toBe(429);
+    expect(hit).toHaveBeenCalledWith(
+      'probe:1.1.1.1',
+      expect.any(Date),
+      expect.any(Date)
+    );
+  });
+
+  it('fails closed when the shared store is unavailable', async () => {
+    const hit = vi.fn<RateLimitStore['hit']>().mockRejectedValue(new Error('store down'));
+    const app = makeApp({ name: 'probe', limit: 1, windowMs: WINDOW, store: { hit } });
+
+    const res = await get(app, client('1.1.1.1'));
+    expect(res.status).toBe(503);
+    expect((await errorBody(res)).error.code).toBe('RATE_LIMIT_UNAVAILABLE');
+  });
+
+  it('uses the shared database store in production', async () => {
+    vi.stubEnv('VERCEL', '1');
+    const resetAt = new Date(T0 + WINDOW);
+    const { db, queries } = createRecordingDb([[oneRow(1, resetAt)]]);
+    const app = new Hono<{ Variables: { requestId: string; db?: unknown } }>();
+    app.use('*', async (c, next) => {
+      c.set('requestId', 'req-prod');
+      c.set('db', db);
+      await next();
+    });
+    app.use('*', createRateLimiter<{ Variables: { requestId: string; db?: unknown } }>({
+      name: 'probe',
+      limit: 1,
+      windowMs: WINDOW,
+    }));
+    app.get('/', (c) => c.text('ok'));
+
+    const res = await app.request('/', { headers: { 'x-vercel-forwarded-for': '203.0.113.5' } });
+
+    expect(res.status).toBe(200);
+    expect(queries[0].sql).toContain('insert into "rate_limit_counter"');
+    expect(queries[0].params[0]).toBe('probe:203.0.113.5');
   });
 });
 
@@ -218,26 +358,26 @@ describe('bucket sweep', () => {
     const app = makeApp({ name: 'sweep', limit: 2, windowMs: WINDOW });
 
     // A hot bucket that will be full (and rejected) before expiry.
-    expect((await get(app, client('hot'))).status).toBe(200);
-    expect((await get(app, client('hot'))).status).toBe(200);
-    expect((await get(app, client('hot'))).status).toBe(429);
+    expect((await get(app, client('10.255.255.1'))).status).toBe(200);
+    expect((await get(app, client('10.255.255.1'))).status).toBe(200);
+    expect((await get(app, client('10.255.255.1'))).status).toBe(429);
 
     // Fill to exactly 5,000 buckets (1 hot + 4,999 fillers).
     const fillerStatuses: number[] = [];
     for (let i = 0; i < 4_999; i += 1) {
-      fillerStatuses.push((await get(app, client(`fill-${i}`))).status);
+      fillerStatuses.push((await get(app, client(fillerIp(i)))).status);
     }
     expect(fillerStatuses.every((s) => s === 200)).toBe(true);
 
     // Expire everything, then trigger a request: the sweep sees size >= 5000
     // and deletes every expired bucket before registering the new client.
     vi.setSystemTime(T0 + WINDOW + 1);
-    expect((await get(app, client('trigger'))).status).toBe(200);
+    expect((await get(app, client('10.255.255.254'))).status).toBe(200);
 
     // The hot bucket was removed: its counter starts over (200, 200, 429).
-    expect((await get(app, client('hot'))).status).toBe(200);
-    expect((await get(app, client('hot'))).status).toBe(200);
-    expect((await get(app, client('hot'))).status).toBe(429);
+    expect((await get(app, client('10.255.255.1'))).status).toBe(200);
+    expect((await get(app, client('10.255.255.1'))).status).toBe(200);
+    expect((await get(app, client('10.255.255.1'))).status).toBe(429);
   });
 
   it('leaves unexpired buckets in place when the sweep runs', async () => {
@@ -248,16 +388,16 @@ describe('bucket sweep', () => {
     // Fill to 5,000 live (unexpired) buckets.
     const fillerStatuses: number[] = [];
     for (let i = 0; i < 5_000; i += 1) {
-      fillerStatuses.push((await get(app, client(`fill-${i}`))).status);
+      fillerStatuses.push((await get(app, client(fillerIp(i)))).status);
     }
     expect(fillerStatuses.every((s) => s === 200)).toBe(true);
 
     // Trigger the sweep while nothing has expired — no bucket may be dropped.
-    expect((await get(app, client('trigger'))).status).toBe(200);
+    expect((await get(app, client('10.255.255.254'))).status).toBe(200);
 
-    // fill-0 kept its count of 1: the next two requests are 200 then 429.
+    // The first filler kept its count of 1: the next two requests are 200 then 429.
     // (A wrongly deleted bucket would allow two 200s before rejecting.)
-    expect((await get(app, client('fill-0'))).status).toBe(200);
-    expect((await get(app, client('fill-0'))).status).toBe(429);
+    expect((await get(app, client(fillerIp(0)))).status).toBe(200);
+    expect((await get(app, client(fillerIp(0)))).status).toBe(429);
   });
 });

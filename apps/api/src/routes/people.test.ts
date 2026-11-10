@@ -23,8 +23,8 @@
 //       (the repository fabricates `false` for role updates — Batch 4 finding).
 //   P5. Pagination parsing silently falls back to defaults on invalid input;
 //       numeric filters use bare Number() coercion (NaN reaches the service).
-//   P6. Validation failures return the raw zod-v4 body (the VALIDATION_FAILED
-//       rewriter is dead); AppError failures keep their stable envelopes.
+//   P6. Validation failures return the sanitized VALIDATION_FAILED envelope;
+//       AppError failures keep their stable envelopes.
 
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import app from '../index';
@@ -106,7 +106,14 @@ const FACULTY_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const USER_ID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 const OTHER_USER_ID = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 
-type RawZodBody = { success: false; error: { name: string; message: string } };
+type ValidationErrorBody = {
+  error: {
+    code: string;
+    message: string;
+    details?: Array<{ path: string; message: string }>;
+    requestId: string;
+  };
+};
 
 function request(
   method: string,
@@ -306,13 +313,12 @@ describe('PATCH /api/v1/people/profile', () => {
     });
   });
 
-  it('rejects an over-long bio with the raw zod body', async () => {
+  it('rejects an over-long bio with the sanitized validation envelope', async () => {
     const res = await patch('/api/v1/people/profile', { bio: 'x'.repeat(501) }, student());
 
     expect(res.status).toBe(400);
-    const body = (await res.json()) as RawZodBody;
-    expect(body.success).toBe(false);
-    expect(body.error.name).toBe('ZodError');
+    const body = (await res.json()) as ValidationErrorBody;
+    expect(body.error.code).toBe('VALIDATION_FAILED');
     expect(JSON.stringify(body)).toContain('bio');
     expect(people.updateOwnProfile).not.toHaveBeenCalled();
   });
@@ -506,8 +512,8 @@ describe('GET /api/v1/people/students/:id', () => {
     const res = await get('/api/v1/people/students/not-a-uuid', admin());
 
     expect(res.status).toBe(400);
-    const body = (await res.json()) as RawZodBody;
-    expect(body.success).toBe(false);
+    const body = (await res.json()) as ValidationErrorBody;
+    expect(body.error.code).toBe('VALIDATION_FAILED');
     expect(JSON.stringify(body)).toContain('id');
     expect(people.getStudent).not.toHaveBeenCalled();
   });
@@ -542,7 +548,7 @@ describe('POST /api/v1/people/students', () => {
     expect(people.createStudent).toHaveBeenCalledWith(ctxFor('admin'), body);
   });
 
-  it('rejects invalid input with the raw zod body', async () => {
+  it('rejects invalid input with the sanitized validation envelope', async () => {
     const res = await post(
       '/api/v1/people/students',
       { ...body, userId: 'not-a-uuid', email: 'nope' },
@@ -550,9 +556,8 @@ describe('POST /api/v1/people/students', () => {
     );
 
     expect(res.status).toBe(400);
-    const parsed = (await res.json()) as RawZodBody;
-    expect(parsed.success).toBe(false);
-    expect(parsed.error.name).toBe('ZodError');
+    const parsed = (await res.json()) as ValidationErrorBody;
+    expect(parsed.error.code).toBe('VALIDATION_FAILED');
     expect(people.createStudent).not.toHaveBeenCalled();
   });
 

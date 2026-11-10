@@ -4,6 +4,7 @@
 import type { Result, Note, Assignment, Submission } from '@campusos/db';
 import * as learningRepo from '../repositories/learning';
 import * as academicRepo from '../repositories/academic';
+import * as peopleRepo from '../repositories/people';
 import * as scope from '../lib/scope';
 import { writeAudit } from '../lib/audit';
 import { computeGrade } from '../lib/grades';
@@ -327,6 +328,23 @@ export async function upsertOwnSubmission(
     throw forbidden('Assignment is not published');
   }
   const studentId = await scope.requireStudentIdForUser(ctx.db, userId);
+  const own = await peopleRepo.getStudentById(ctx.db, studentId);
+  const programId = own?.student.programId;
+  const currentSemester = own?.student.currentSemester;
+  if (
+    !programId ||
+    currentSemester === null ||
+    currentSemester === undefined ||
+    !Number.isInteger(currentSemester) ||
+    currentSemester < 1
+  ) {
+    throw forbidden('Student cohort is not configured');
+  }
+  // Students may submit only to assignments for their authoritative cohort.
+  // A mismatch is reported as not found so assignment existence is not leaked.
+  if (assignment.courseId !== programId || assignment.semester !== currentSemester) {
+    throw notFound('Assignment');
+  }
   const existing = await learningRepo.getSubmissionForStudent(ctx.db, assignmentId, studentId);
   if (existing && LOCKED.includes(existing.status)) {
     throw conflict('Submission already graded and cannot be changed', { status: existing.status });

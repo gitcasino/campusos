@@ -199,14 +199,18 @@ counted as implemented.
 
 - Email/password login (`POST /api/v1/auth/login`, rate-limited 10 per
   15 minutes per IP), logout, `GET /auth/me`, cookie sessions (Better
-  Auth, 7-day cookie cache).
+  Auth, 7-day session lifetime; session cookie caching disabled).
 - Public self-registration: student role only, enforced server-side
   (strict schema rejects any client-supplied `role`; a database hook
   stamps `student`); a student profile row is auto-created on register
   (registration number `STU-…` derived from the email local part,
   semester 1; profile failure does not fail account creation).
 - Self-service password change (`POST /auth/change-password`,
-  rate-limited 10 per 15 minutes).
+  rate-limited 10 per 15 minutes per authenticated user, with anonymous
+  attempts limited separately per IP). Credential failures return
+  `PASSWORD_CHANGE_FAILED`; invalid new-password failures return
+  `INVALID_NEW_PASSWORD`; provider/database/session-rotation failures
+  return `PASSWORD_CHANGE_UNAVAILABLE`. This is the final F5 behavior.
 - Own sessions: `GET /auth/my-sessions` (ids, timestamps, client
   labels, current-session flag — never tokens) and
   `DELETE /auth/my-sessions/:id` with per-session revocation, surfaced
@@ -255,7 +259,7 @@ counted as implemented.
   failures normalized to `VALIDATION_FAILED`, CORS with credentials,
   strict-origin CSRF rejection (`CSRF_ORIGIN_REJECTED`), secure
   headers.
-- `/health` and `/health/db`.
+- `/health`, `/health/db`, and token-gated `/health/db/details`.
 - Drizzle schema + baseline migration + one follow-up migration;
   deterministic idempotent dev/demo seed (`pnpm db:seed`).
 - Tests: 30 API tests (registration 12, auth middleware 10, pagination
@@ -589,7 +593,8 @@ exists or is permitted.**
   instance created from environment bindings.
 - Email + password only (`POST /api/v1/auth/login`), 8-character
   minimum, rate-limited 10 per 15 minutes per IP (`AUTH_RATE_LIMITED`).
-  Secure session cookies with a 7-day cookie cache; logout clears them
+  Secure session cookies with a 7-day session lifetime (cookie caching
+  disabled); logout clears them
   (`POST /api/v1/auth/logout`).
 - `GET /api/v1/auth/me` returns the session user; the frontend `useAuth`
   hook hydrates application state from it.
@@ -603,7 +608,8 @@ exists or is permitted.**
     from the email local part as `STU-…`, semester 1, active); failure
     here does not fail account creation.
 - Self-service password change for the signed-in user (rate-limited 10
-  per 15 minutes).
+  per 15 minutes per authenticated user; anonymous attempts are limited
+  separately per IP).
 - Own-session management: `GET /auth/my-sessions`,
   `DELETE /auth/my-sessions/:id` (own sessions only; surfaced in
   Settings → Active Sessions).
@@ -630,7 +636,9 @@ exists or is permitted.**
 ## 6.2 Remaining requirements
 
 - Secure production cookie/HTTPS configuration at deployment time
-  (checklist item, section 26).
+  (checklist item, section 26). The runtime rejects a non-HTTPS
+  `BETTER_AUTH_URL` when `APP_ENV=production`; deployed configuration
+  must still use an HTTPS URL.
 - Any admin-facing reset/provisioning UI remains out of product scope
   (section 4.3); the endpoints in 6.1 stand as internal
   infrastructure.
@@ -886,7 +894,8 @@ The backend exposes a versioned REST API under `/api/v1`.
                   dashboard/reports (admin), search
 /api/v1/ai        assistant
 /health           liveness
-/health/db        database probe
+/health/db        database readiness
+/health/db/details database diagnostics (bearer token)
 ```
 
 Mounts are grouped by domain rather than by the original per-resource
@@ -1057,7 +1066,7 @@ the original SRS remains required for the final product.
 
 # 13. Backend architecture
 
-Runtime: **Cloudflare Workers**, **TypeScript**, **Hono**.
+Runtime: **Vercel Functions (Node.js)**, **TypeScript**, **Hono**.
 
 ``` text
 HTTP route (apps/api/src/routes|auth|ai)
@@ -1103,11 +1112,11 @@ Browser
    |
  HTTPS
    v
-Cloudflare Pages (static SPA, apps/web/dist)
+Vercel frontend service (static SPA, apps/web/dist)
    |
  HTTPS
    v
-Cloudflare Worker / API (apps/api, wrangler)
+Vercel Functions + Hono (apps/api)
    |
    +----> Neon PostgreSQL
    |
@@ -1115,16 +1124,22 @@ Cloudflare Worker / API (apps/api, wrangler)
 ```
 
 Current tooling: `pnpm dev` (Vite on 5173, proxying `/api` to the
-Worker on 8787), `pnpm dev:api` (`wrangler dev`), `pnpm build`
-(web `tsc -b && vite build`, then `wrangler deploy --dry-run`),
-`pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm db:generate|migrate|
-seed|studio`. Worker config: `apps/api/wrangler.toml`
+local API on 8787), `pnpm dev:api` (`wrangler dev`, used only for the
+local Cloudflare Workers-compatible runtime), `pnpm build` (web
+`tsc -b && vite build`), `pnpm typecheck`, `pnpm lint`, `pnpm test`,
+`pnpm db:generate|migrate|seed|studio`. Vercel uses zero-config Hono
+detection for `apps/api/src/index.ts`; `vercel.json` routes `/api/*`
+and `/health*` to the backend service and everything else to the
+frontend SPA. Local Wrangler config: `apps/api/wrangler.toml`
 (`nodejs_compat`, pinned compatibility date, `APP_ENV`, observability
 enabled).
 
 Present: CI automation (`.github/workflows/ci.yml` — typecheck, lint,
-test, build on pushes to `main` and on pull requests) and the Pages SPA
-fallback (`apps/web/public/_redirects`). Worker/API production
+test, build, production dependency audit and Gitleaks history scan on
+pushes to `main` and on pull requests, with read-only repository
+permissions) and the static SPA fallback
+(`apps/web/public/_redirects`, retained for local/static tooling;
+Vercel routing is defined in `vercel.json`). Vercel production
 deployment itself is still pending (section 26). Initial deployment
 must be operable within free tiers; the project must never claim
 unlimited free capacity.
@@ -1145,12 +1160,14 @@ OPENROUTER_API_KEY=         (optional; AI fails closed without it)
 OPENROUTER_MODEL=
 CORS_ORIGIN=
 APP_ENV=development
+HEALTH_DIAGNOSTICS_TOKEN=   (optional; enables /health/db/details)
 ```
 
-Cloudflare Workers use environment bindings (the Worker `Env` type);
-local development uses `.env`/`.dev.vars` per Worker tooling.
-Production secrets are configured through the deployment provider's
-secret mechanism, never through source edits. No secrets are committed.
+Vercel Functions read environment variables from the Vercel project;
+local development uses `.env`/`.dev.vars`, with Wrangler providing the
+local API runtime. Production secrets are configured through the
+deployment provider's secret mechanism, never through source edits. No
+secrets are committed.
 
 ------------------------------------------------------------------------
 
@@ -1180,22 +1197,57 @@ never concatenated into SQL.
 React's escaping; user-authored content rendered as text. No
 `dangerouslySetInnerHTML`.
 
+### Browser security headers
+
+The deployed Vercel `frontend` service sets an enforced CSP,
+HSTS, `X-Content-Type-Options`, `X-Frame-Options: DENY`,
+`Referrer-Policy`, `Permissions-Policy`, and cross-origin isolation
+headers. The CSP allows self-hosted scripts and connections, Google
+Fonts styles/fonts, inline style attributes (the UI uses React style
+props), and data images; it does not use `unsafe-eval` or wildcard
+sources. The theme bootstrap is an external same-origin script so no
+CSP script hash is required.
+
 ### CSRF
 
 Implemented as strict origin verification on state-changing methods
 (app-level middleware): a present-but-foreign `Origin` (outside
 `CORS_ORIGIN`/`BETTER_AUTH_URL`) or a `Sec-Fetch-Site: cross-site`
 request is rejected with `CSRF_ORIGIN_REJECTED` (403); safe methods and
-origin-less non-browser clients continue. Backed by session cookies
-from Better Auth (SameSite-aware) and CORS restricted to `CORS_ORIGIN`
-with credentials.
+origin-less non-browser clients continue. In production, loopback
+origins are removed even if accidentally configured, and CORS fails
+closed when no origin is configured. Health probes bypass session
+restoration so liveness/readiness remain available when the session
+store is degraded; diagnostics use a separate bearer token. Backed by session cookies from
+Better Auth (SameSite-aware) and CORS restricted to `CORS_ORIGIN` with
+credentials.
 
 ### Rate limiting
 
-Implemented per-IP on the auth endpoints (login 10, register 20,
+Implemented on the auth endpoints (login 10, register 20,
 change-password 10, reset-password 30 per 15 minutes — code
 `AUTH_RATE_LIMITED`) and on the AI assistant (20 per hour — code
 `AI_RATE_LIMITED`). All return HTTP 429 with stable error codes.
+Change-password buckets are keyed by authenticated user ID, while
+anonymous attempts are limited separately by client IP.
+
+Production counters live in the shared PostgreSQL `rate_limit_counter`
+table so every serverless instance enforces the same bucket. Client
+identity is taken only from the proxy-owned header for the active
+topology: `X-Vercel-Forwarded-For` on Vercel, or `CF-Connecting-IP` for
+Cloudflare/local Wrangler. `X-Real-IP` and client-supplied
+`X-Forwarded-For` are ignored; missing identity or an unavailable store
+fails closed with `RATE_LIMIT_UNAVAILABLE` (503) rather than using an
+`unknown` bucket or isolate-local counters.
+
+Expired counters may be removed through the bounded cleanup helper. The
+helper deletes only rows whose authoritative `reset_at` value has elapsed,
+orders by `reset_at`, applies a positive integer `LIMIT`, and returns the
+number of deleted rows. The existing `rate_limit_counter_reset_at_idx`
+supports the expiry predicate. Cleanup is standalone and does not
+participate in the request path; a cleanup failure does not disable rate
+limiting or affect authentication correctness. The default batch size is
+`1000`.
 
 ### Logging
 
@@ -1238,11 +1290,16 @@ privileged mutations including authentication events (implemented —
 section 8); health endpoints.
 
 ``` text
-GET /health        → { status, timestamp, env }
-GET /health/db     → { status, database, probe, checkedAt } | 503
+GET /health            → { status } | 200
+GET /health/db         → { status } | 200/503
+GET /health/db/details → { status, database, probe, checkedAt } | 200/503 (token)
 ```
 
-Health responses expose no credentials or connection strings.
+Public health responses expose only liveness/readiness status and do not
+depend on the session store. Detailed diagnostics are enabled only when
+`HEALTH_DIAGNOSTICS_TOKEN` is configured and require a matching bearer
+token; database error details are sanitized in either form. Neither form
+exposes credentials or connection strings.
 
 ------------------------------------------------------------------------
 
@@ -1260,7 +1317,8 @@ Testing is mandatory. Required coverage versus current:
 
 Required CI/build gates: typecheck, lint, tests, production build —
 runnable via pnpm and automated in CI (`.github/workflows/ci.yml` runs
-typecheck, lint, test, build). **No new tests may be created outside an
+typecheck, lint, test, build, a production dependency audit, and a
+secret-history scan). **No new tests may be created outside an
 explicit testing task.**
 
 ------------------------------------------------------------------------
@@ -1294,7 +1352,7 @@ campusos/
 │   │       │                    # campusos.css (brand layer)
 │   │       ├── App.tsx          # router + RequireAuth
 │   │       └── index.css        # font + template + brand imports
-│   └── api/                     # Hono + Cloudflare Workers
+│   └── api/                     # Hono + Vercel Functions
 │       └── src/
 │           ├── auth/            # Better Auth config, routes, middleware
 │           ├── ai/              # assistant.ts (tools + OpenRouter)
@@ -1311,7 +1369,7 @@ campusos/
 │   └── scripts/seed.ts          # deterministic demo seed
 ├── assets/                      # CampusOS brand PNGs
 ├── template/                    # TemplateMo source of truth
-├── .github/workflows/ci.yml     # CI gates (typecheck, lint, test, build)
+├── .github/workflows/ci.yml     # CI gates + security audit/secret scan
 ├── spec.md
 ├── .env.example
 ├── package.json                 # workspace scripts
@@ -1373,7 +1431,7 @@ Student-scope items:
       `RequireAuth`/`RequireRole` guards for usability)
 - [x] CSRF strict-origin verification implemented
 - [x] authentication endpoint rate limiting implemented (auth + AI)
-- [x] database schema migration-controlled (0000, 0001)
+- [x] database schema migration-controlled (0000, 0001, 0002)
 - [x] constraints/indexes exist
 - [x] secrets absent from Git
 - [x] AI cannot execute arbitrary SQL
@@ -1385,14 +1443,22 @@ Student-scope items:
 - [x] health endpoints exist
 - [x] CI gates run locally and in CI (`.github/workflows/ci.yml`)
 - [x] typecheck/lint/test/build pass (local gates)
-- [ ] secure production cookies configured for HTTPS deployment
+- [ ] secure production cookies configured and HTTPS `BETTER_AUTH_URL` verified at deployment time (runtime rejects HTTP in production)
 - [ ] responsive behavior validated at all six viewport classes
-- [ ] Worker/API production deploy completed
-- [ ] production DB reachable from deployed Worker
+- [ ] Vercel API production deploy completed
+- [ ] production DB reachable from deployed Vercel Functions
 - [ ] full unit/integration/API test suite per section 20
 - [ ] free-tier constraints documented as an operating envelope
       (README Operating Envelope exists; provider quota details pending)
 - [ ] development seed refreshed to the philosophy in section 11.3
+- [ ] bounded `rate_limit_counter` cleanup implemented and assigned
+      operational ownership/schedule
+- [ ] architecture owner approval recorded for Vercel runtime and shared
+      database-backed rate limiting
+- [ ] migration `0002_breezy_the_enforcers` applied before production rate
+      limiting
+- [ ] live Vercel trusted-header, secure-cookie, and shared rate-limit
+      behavior verified after deployment
 
 ------------------------------------------------------------------------
 
@@ -1538,13 +1604,18 @@ specification change before implementation. The locked UI/UX surface
 Minor implementation details may evolve if they preserve the
 requirements in this document.
 
+Change record: the deployment runtime is recorded here as Vercel
+Functions to match the current `vercel.json` and README. This substitutes
+the original Cloudflare Workers runtime and remains subject to explicit
+owner approval before production deployment.
+
 ------------------------------------------------------------------------
 
 # 32. Technology baseline --- LOCKED
 
 ``` text
 Frontend:        React + TypeScript + Vite
-API runtime:     Cloudflare Workers
+API runtime:     Vercel Functions (Node.js)
 API framework:   Hono
 Database:        PostgreSQL on Neon
 DB access:       Drizzle ORM + Neon serverless driver
@@ -1563,10 +1634,10 @@ specification change.
 
 # 33. Infrastructure assumptions
 
-The initial deployment is constrained by provider free tiers (Cloudflare
-Workers Free, Cloudflare static hosting, Neon Free PostgreSQL, OpenRouter
-free model access). These quotas are infrastructure constraints that may
-change independently of CampusOS. Do not hard-code provider quotas into
+The initial deployment is constrained by provider free tiers (Vercel
+static hosting and Functions, Neon Free PostgreSQL, OpenRouter free model
+access). These quotas are infrastructure constraints that may change
+independently of CampusOS. Do not hard-code provider quotas into
 business logic; fail gracefully when a quota is reached; keep the
 architecture upgradeable to paid capacity without rewriting the product.
 
@@ -1629,7 +1700,7 @@ Never commit real values.
                                  /submissions)
 /api/v1/ops         (spec sketch: /circulars, /fees, /audit)
 /api/v1/ai          (spec sketch: /ai)
-/health, /health/db
+/health, /health/db, /health/db/details
 ```
 
 Individual endpoint payloads are defined by the implementation, zod

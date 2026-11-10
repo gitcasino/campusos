@@ -9,6 +9,19 @@ type AuthVariables = {
   user?: User;
   session?: Session;
   requestId: string;
+  db?: Database;
+};
+
+type HeaderWriter = {
+  header: (_name: string, _value: string, _options?: { append?: boolean }) => void;
+};
+
+export const forwardAuthCookies = (c: HeaderWriter, headers: Headers) => {
+  const headerish = headers as unknown as { getSetCookie?: () => string[] };
+  const cookies = typeof headerish.getSetCookie === 'function' ? headerish.getSetCookie() : [];
+  for (const cookie of cookies) {
+    if (cookie) c.header('Set-Cookie', cookie, { append: true });
+  }
 };
 
 export const authMiddleware = (auth: Auth) =>
@@ -42,29 +55,45 @@ export const requireAuth = createMiddleware<{ Variables: AuthVariables }>(async 
     );
   }
 
-  // Admin-disabled accounts lose access immediately, even if a cached
-  // session cookie is still present. The database handle is only mounted by
-  // the production app (tests exercise these middlewares without one).
-  const db = (c as unknown as { get: (_k: string) => unknown }).get('db') as Database | undefined;
-  if (db) {
-    try {
-      const { isUserDisabled } = await import('../repositories/accounts');
-      if (await isUserDisabled(db, user.id)) {
-        return c.json(
-          {
-            error: {
-              code: 'ACCOUNT_DISABLED',
-              message: 'This account has been disabled. Contact an administrator.',
-              requestId: c.get('requestId'),
-            },
+  const db = c.get('db');
+  if (!db) {
+    return c.json(
+      {
+        error: {
+          code: 'AUTH_UNAVAILABLE',
+          message: 'Authentication temporarily unavailable',
+          requestId: c.get('requestId'),
+        },
+      },
+      503
+    );
+  }
+
+  try {
+    const { isUserDisabled } = await import('../repositories/accounts');
+    if (await isUserDisabled(db, user.id)) {
+      return c.json(
+        {
+          error: {
+            code: 'ACCOUNT_DISABLED',
+            message: 'This account has been disabled. Contact an administrator.',
+            requestId: c.get('requestId'),
           },
-          403
-        );
-      }
-    } catch {
-      // Lookup unavailable — the route's own data access will surface any
-      // deeper failure; login already blocks disabled accounts.
+        },
+        403
+      );
     }
+  } catch {
+    return c.json(
+      {
+        error: {
+          code: 'AUTH_UNAVAILABLE',
+          message: 'Authentication temporarily unavailable',
+          requestId: c.get('requestId'),
+        },
+      },
+      503
+    );
   }
 
   await next();

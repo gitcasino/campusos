@@ -6,10 +6,21 @@ import { secureHeaders } from 'hono/secure-headers';
 import { HTTPException } from 'hono/http-exception';
 import { sql } from 'drizzle-orm';
 import { createAuth } from './auth/config';
+import { forwardAuthCookies } from './auth/middleware';
 import { createAuthRoutes } from './auth/routes';
 import { createDbClient, type Database } from './db/client';
+import {
+  cleanupExpiredRateLimitCounters,
+  RATE_LIMIT_CLEANUP_BATCH_SIZE,
+} from './repositories/rateLimit';
 import { AppError } from './lib/errors';
 import { logError, logWarn, errorSummary } from './lib/log';
+import {
+  constantTimeEqual,
+  corsOrigins,
+  isProductionRuntime,
+  runtimeOrigins,
+} from './lib/security';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { createPeopleRoutes } from './routes/people';
 import { createAcademicRoutes, createScheduleRoutes } from './routes/academic';
@@ -36,7 +47,21 @@ export type Env = {
   OPENROUTER_MODEL?: string;
   CORS_ORIGIN: string;
   APP_ENV: string;
+  HEALTH_DIAGNOSTICS_TOKEN?: string;
+  CRON_SECRET?: string;
+  VERCEL_ENV?: string;
+  VERCEL?: string;
 };
+
+const HEALTH_PATHS = new Set([
+  '/health',
+  '/health/db',
+  '/health/db/details',
+]);
+
+const RATE_LIMIT_CLEANUP_PATH = '/api/v1/internal/rate-limit-cleanup';
+const RATE_LIMIT_CLEANUP_MAX_BATCHES = 10;
+const NO_AUTH_PATHS = new Set([...HEALTH_PATHS, RATE_LIMIT_CLEANUP_PATH]);
 
 // Initialize auth and db per request using runtime environment variables.
 app.use('*', async (c, next) => {
@@ -45,24 +70,55 @@ app.use('*', async (c, next) => {
 
   const runtimeEnv = env<Env>(c);
 
-  const auth = createAuth(
-    runtimeEnv.DATABASE_URL,
-    runtimeEnv.BETTER_AUTH_SECRET,
-    runtimeEnv.BETTER_AUTH_URL,
-    [runtimeEnv.CORS_ORIGIN, runtimeEnv.BETTER_AUTH_URL]
-  );
-
-  c.set('auth', auth);
-
   c.set('db', createDbClient(runtimeEnv.DATABASE_URL));
 
-  const sessionData = await auth.api.getSession({
-    headers: c.req.raw.headers,
-  });
+  if (!NO_AUTH_PATHS.has(c.req.path)) {
+    const isProduction = isProductionRuntime(runtimeEnv);
 
-  if (sessionData?.session && sessionData?.user) {
-    c.set('user', sessionData.user);
-    c.set('session', sessionData.session);
+    let auth: ReturnType<typeof createAuth>;
+    try {
+      auth = createAuth(
+        runtimeEnv.DATABASE_URL,
+        runtimeEnv.BETTER_AUTH_SECRET,
+        runtimeEnv.BETTER_AUTH_URL,
+        runtimeOrigins(runtimeEnv, isProduction),
+        isProduction
+      );
+    } catch (err) {
+      logError('auth.config_invalid', {
+        requestId,
+        ...errorSummary(err),
+      });
+
+      return c.json(
+        {
+          error: {
+            code: 'AUTH_CONFIGURATION_INVALID',
+            message: 'Authentication is temporarily unavailable',
+            requestId,
+          },
+        },
+        503
+      );
+    }
+
+    c.set('auth', auth);
+
+    const sessionResult = await auth.api.getSession({
+      headers: c.req.raw.headers,
+      returnHeaders: true,
+    });
+
+    if (sessionResult?.headers) {
+      forwardAuthCookies(c, sessionResult.headers);
+    }
+
+    const sessionData = sessionResult?.response;
+
+    if (sessionData?.session && sessionData?.user) {
+      c.set('user', sessionData.user);
+      c.set('session', sessionData.session);
+    }
   }
 
   await next();
@@ -74,8 +130,7 @@ app.use('*', secureHeaders());
 app.use('*', async (c, next) => {
   const runtimeEnv = env<Env>(c);
 
-  const corsOrigin =
-    runtimeEnv.CORS_ORIGIN || 'http://localhost:5173';
+  const corsOrigin = corsOrigins(runtimeEnv);
 
   const corsMiddlewareHandler = cors({
     origin: corsOrigin,
@@ -109,14 +164,8 @@ app.use('*', async (c, next) => {
   const origin = c.req.header('Origin');
 
   if (origin) {
-    const allowed = [
-      runtimeEnv.CORS_ORIGIN,
-      runtimeEnv.BETTER_AUTH_URL,
-    ]
-      .filter((value): value is string => Boolean(value))
-      .map((value) => value.replace(/\/$/, ''));
-
-    const normalized = origin.replace(/\/$/, '');
+    const allowed = runtimeOrigins(runtimeEnv);
+    const normalized = origin.replace(/\/+$/, '');
 
     if (!allowed.includes(normalized)) {
       return c.json(
@@ -180,9 +229,11 @@ app.use('*', async (c, next) => {
   const parsed = body as {
     success?: boolean;
     error?: {
+      name?: string;
+      message?: string;
       issues?: Array<{
-        path: Array<string | number>;
-        message: string;
+        path?: Array<string | number>;
+        message?: string;
       }>;
     };
   };
@@ -191,14 +242,16 @@ app.use('*', async (c, next) => {
     return;
   }
 
-  const issues = parsed.error?.issues;
+  const issues = validationIssues(parsed.error);
 
-  if (!issues) {
+  if (!issues || issues.length === 0) {
     return;
   }
 
   const message =
-    issues[0]?.message ?? 'Request validation failed';
+    typeof issues[0]?.message === 'string' && issues[0].message
+      ? issues[0].message
+      : 'Request validation failed';
 
   c.res = new Response(
     JSON.stringify({
@@ -206,8 +259,11 @@ app.use('*', async (c, next) => {
         code: 'VALIDATION_FAILED',
         message,
         details: issues.map((issue) => ({
-          path: issue.path.map(String).join('.'),
-          message: issue.message,
+          path: (issue.path ?? []).map(String).join('.'),
+          message:
+            typeof issue.message === 'string' && issue.message
+              ? issue.message
+              : 'Invalid input',
         })),
         requestId: c.get('requestId') || 'unknown',
       },
@@ -258,23 +314,65 @@ app.route(
   createAiRoutes()
 );
 
-// Health check.
+// Public liveness probe.
 app.get('/health', (c) => {
-  const runtimeEnv = env<Env>(c);
-
-  return c.json({
-    status: 'ok',
-    timestamp: new Date().toISOString(),
-    env: runtimeEnv.APP_ENV,
-  });
+  return c.json({ status: 'ok' });
 });
 
-// Database health check.
+// Public database readiness probe.
 app.get('/health/db', async (c) => {
   try {
-    const db = c.get('db');
+    await c.get('db').execute(sql`select 1 as ok`);
+    return c.json({ status: 'ok' });
+  } catch (err) {
+    logError('health.db_failed', {
+      requestId: c.get('requestId'),
+      ...errorSummary(err),
+    });
 
-    const result = await db.execute(
+    return c.json({ status: 'degraded' }, 503);
+  }
+});
+
+// Authorized database diagnostics.
+app.get('/health/db/details', async (c) => {
+  const runtimeEnv = env<Env>(c);
+  const expectedToken =
+    runtimeEnv.HEALTH_DIAGNOSTICS_TOKEN?.trim();
+
+  if (!expectedToken) {
+    return c.json(
+      {
+        error: {
+          code: 'NOT_FOUND',
+          message: 'The requested resource was not found',
+          requestId: c.get('requestId') || 'unknown',
+        },
+      },
+      404
+    );
+  }
+
+  const authorization = c.req.header('Authorization') ?? '';
+  const providedToken = authorization.startsWith('Bearer ')
+    ? authorization.slice('Bearer '.length)
+    : '';
+
+  if (!constantTimeEqual(providedToken, expectedToken)) {
+    return c.json(
+      {
+        error: {
+          code: 'UNAUTHENTICATED',
+          message: 'Valid diagnostics token required',
+          requestId: c.get('requestId') || 'unknown',
+        },
+      },
+      401
+    );
+  }
+
+  try {
+    const result = await c.get('db').execute(
       sql`select 1 as ok`
     );
 
@@ -301,6 +399,76 @@ app.get('/health/db', async (c) => {
         status: 'degraded',
         database: 'unreachable',
         checkedAt: new Date().toISOString(),
+      },
+      503
+    );
+  }
+});
+
+// Vercel Cron: bounded cleanup of expired rate-limit counters.
+app.get(RATE_LIMIT_CLEANUP_PATH, async (c) => {
+  const runtimeEnv = env<Env>(c);
+  const expectedToken = runtimeEnv.CRON_SECRET?.trim();
+
+  if (!expectedToken) {
+    return c.json(
+      {
+        error: {
+          code: 'NOT_FOUND',
+          message: 'The requested resource was not found',
+          requestId: c.get('requestId') || 'unknown',
+        },
+      },
+      404
+    );
+  }
+
+  const authorization = c.req.header('Authorization') ?? '';
+  const providedToken = authorization.startsWith('Bearer ')
+    ? authorization.slice('Bearer '.length)
+    : '';
+
+  if (!constantTimeEqual(providedToken, expectedToken)) {
+    return c.json(
+      {
+        error: {
+          code: 'UNAUTHENTICATED',
+          message: 'Valid cron token required',
+          requestId: c.get('requestId') || 'unknown',
+        },
+      },
+      401
+    );
+  }
+
+  try {
+    const now = new Date();
+    let deleted = 0;
+
+    for (let batch = 0; batch < RATE_LIMIT_CLEANUP_MAX_BATCHES; batch += 1) {
+      const deletedInBatch = await cleanupExpiredRateLimitCounters(
+        c.get('db'),
+        now
+      );
+      deleted += deletedInBatch;
+
+      if (deletedInBatch < RATE_LIMIT_CLEANUP_BATCH_SIZE) break;
+    }
+
+    return c.json({ deleted });
+  } catch (err) {
+    logError('rate_limit.cleanup_failed', {
+      requestId: c.get('requestId'),
+      ...errorSummary(err),
+    });
+
+    return c.json(
+      {
+        error: {
+          code: 'RATE_LIMIT_CLEANUP_FAILED',
+          message: 'Rate-limit cleanup temporarily unavailable',
+          requestId: c.get('requestId') || 'unknown',
+        },
       },
       503
     );
@@ -395,5 +563,32 @@ app.onError((err, c) => {
     500
   );
 });
+
+type ValidationIssue = {
+  path?: Array<string | number>;
+  message?: string;
+};
+
+function validationIssues(error: {
+  name?: string;
+  message?: string;
+  issues?: ValidationIssue[];
+} | undefined): ValidationIssue[] | null {
+  if (!error) return null;
+
+  if (Array.isArray(error.issues)) return error.issues;
+
+  // zod v4 serializes a ZodError as { name, message: JSON.stringify(issues) }.
+  if (error.name === 'ZodError' && typeof error.message === 'string') {
+    try {
+      const issues = JSON.parse(error.message) as unknown;
+      if (Array.isArray(issues)) return issues as ValidationIssue[];
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
 
 export default app;

@@ -1,7 +1,7 @@
 // Repository layer: user accounts, credentials, sessions, own-profile rows.
 // Data access only — business rules live in services (spec.md §15/§22).
 
-import { and, desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, sql } from 'drizzle-orm';
 import { account, course, faculty, session, student, user } from '@campusos/db';
 import type { Database } from '../db/client';
 
@@ -53,12 +53,56 @@ const sessionColumns = {
   userAgent: session.userAgent,
 };
 
+export interface AdminSessionRow extends SessionRow {
+  userId: string;
+}
+
+const adminSessionColumns = {
+  id: session.id,
+  token: session.token,
+  userId: session.userId,
+  createdAt: session.createdAt,
+  updatedAt: session.updatedAt,
+  expiresAt: session.expiresAt,
+  ipAddress: session.ipAddress,
+  userAgent: session.userAgent,
+};
+
 export async function listSessionsForUser(db: Database, userId: string): Promise<SessionRow[]> {
   return db
     .select(sessionColumns)
     .from(session)
     .where(and(eq(session.userId, userId), sql`${session.expiresAt} > now()`))
     .orderBy(desc(session.updatedAt));
+}
+
+export interface SessionPageQuery {
+  limit: number;
+  offset: number;
+}
+
+/** Bounded, user-scoped active-session page for administrative listing. */
+export async function listSessionsForUserPage(
+  db: Database,
+  userId: string,
+  query: SessionPageQuery
+): Promise<{ rows: AdminSessionRow[]; total: number }> {
+  const activeForUser = and(eq(session.userId, userId), gt(session.expiresAt, new Date()));
+
+  const rows = await db
+    .select(adminSessionColumns)
+    .from(session)
+    .where(activeForUser)
+    .orderBy(desc(session.updatedAt))
+    .limit(query.limit)
+    .offset(query.offset);
+
+  const [{ count }] = await db
+    .select({ count: sql<string>`count(*)` })
+    .from(session)
+    .where(activeForUser);
+
+  return { rows, total: Number(count) };
 }
 
 export async function findSessionForUser(db: Database, sessionId: string, userId: string): Promise<SessionRow | null> {
@@ -72,6 +116,22 @@ export async function findSessionForUser(db: Database, sessionId: string, userId
 
 export async function deleteSessionById(db: Database, sessionId: string): Promise<void> {
   await db.delete(session).where(eq(session.id, sessionId));
+}
+
+/**
+ * Atomically deletes a session only when it belongs to the target user.
+ * Returns the deleted row, or null when it was absent or owned by someone else.
+ */
+export async function deleteSessionForUser(
+  db: Database,
+  sessionId: string,
+  userId: string
+): Promise<AdminSessionRow | null> {
+  const rows = await db
+    .delete(session)
+    .where(and(eq(session.id, sessionId), eq(session.userId, userId)))
+    .returning(adminSessionColumns);
+  return rows[0] ?? null;
 }
 
 export async function deleteSessionsForUser(db: Database, userId: string): Promise<void> {

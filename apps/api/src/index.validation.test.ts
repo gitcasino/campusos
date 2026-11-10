@@ -1,18 +1,16 @@
 // Batch 5B — validation behavior through the registered application
 // (src/index.ts). Real @hono/zod-validator + the global rewriter run for
 // real; only the Better Auth and Neon boundaries are stubbed (preamble
-// below). Login/register are the only JSON-validated endpoints reachable
-// without a session, so they are the probes.
+// below). Login/register are JSON-validated endpoints reachable without a
+// session; authenticated admin routes exercise query and path validation.
 //
-// PRODUCTION FINDING (pinned, deliberately not fixed): the validation-error
-// envelope rewriter (index.ts) was written for zod v3's serialized shape
-// (`{ success: false, error: { issues: [...] } }`). Under zod v4 the
-// validator emits `{ success: false, error: { name: 'ZodError', message } }`
-// where `message` is a JSON string of the issues — so `parsed.error.issues`
-// is never present, the rewriter never rewrites, and clients receive the raw
-// ZodError body (including issue metadata such as format patterns).
+// The validation-error envelope rewriter accepts both zod v3's
+// `{ success: false, error: { issues: [...] } }` shape and zod v4's
+// serialized `{ name: 'ZodError', message: JSON.stringify(issues) }` shape.
+// Clients receive only VALIDATION_FAILED, the first issue message, safe
+// path/message details, and requestId — never a raw ZodError.
 // Malformed JSON is handled separately by the global HTTPException(400)
-// branch and returns the sanitized VALIDATION_FAILED envelope.
+// branch and returns the same sanitized VALIDATION_FAILED envelope.
 
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import app from './index';
@@ -22,6 +20,7 @@ import {
   installTestEnv,
   postJson,
   resetBoundaryStubs,
+  sessionHeaders,
   uniqueIp,
 } from './test/http';
 
@@ -59,12 +58,14 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
-type RawZodBody = {
-  success: false;
-  error: { name: string; message: string };
+type ValidationErrorBody = {
+  error: {
+    code: string;
+    message: string;
+    details?: Array<{ path: string; message: string }>;
+    requestId: string;
+  };
 };
-
-type ZodIssue = { path: Array<string | number>; message: string };
 
 /** Login request that owns a private rate-limiter bucket. */
 function login(body: unknown, headers: Record<string, string> = {}) {
@@ -74,42 +75,35 @@ function login(body: unknown, headers: Record<string, string> = {}) {
   );
 }
 
-/** Issues embedded in zod v4's serialized ZodError.message string. */
-function zodIssues(body: RawZodBody): ZodIssue[] {
-  return JSON.parse(body.error.message) as ZodIssue[];
-}
-
-describe('validation failures (actual zod v4 behavior)', () => {
-  it('returns 400 with the raw zod body carrying both issues', async () => {
+describe('sanitized validation failures (zod v4)', () => {
+  it('rewrites the serialized ZodError into VALIDATION_FAILED', async () => {
     const res = await login({ email: 'not-an-email', password: 'short' });
 
     expect(res.status).toBe(400);
     expect(res.headers.get('content-type')).toContain('application/json');
 
-    const body = (await res.json()) as RawZodBody;
-    expect(body).toEqual({
-      success: false,
-      error: { name: 'ZodError', message: expect.any(String) },
-    });
-
-    const issues = zodIssues(body).map((issue) => ({
-      path: issue.path.join('.'),
-      message: issue.message,
-    }));
-    expect(issues).toEqual([
+    const body = (await res.json()) as ValidationErrorBody;
+    expect(body.error.code).toBe('VALIDATION_FAILED');
+    expect(body.error.message).toBe('Invalid email address');
+    expect(body.error.details).toEqual([
       { path: 'email', message: 'Invalid email address' },
       { path: 'password', message: 'Password must be at least 8 characters' },
     ]);
+    expect(body.error.requestId).toMatch(UUID_V4);
+
+    const raw = JSON.stringify(body);
+    expect(raw).not.toContain('ZodError');
+    expect(raw).not.toContain('"code":"invalid_format"');
+    expect(raw).not.toContain('"origin"');
   });
 
   it('reports every missing field with its path', async () => {
     const res = await login({});
 
     expect(res.status).toBe(400);
-    const body = (await res.json()) as RawZodBody;
-    expect(body.success).toBe(false);
-    expect(body.error.name).toBe('ZodError');
-    expect(zodIssues(body).map((issue) => issue.path.join('.'))).toEqual([
+    const body = (await res.json()) as ValidationErrorBody;
+    expect(body.error.code).toBe('VALIDATION_FAILED');
+    expect(body.error.details?.map((detail) => detail.path)).toEqual([
       'email',
       'password',
     ]);
@@ -130,19 +124,35 @@ describe('validation failures (actual zod v4 behavior)', () => {
     );
 
     expect(res.status).toBe(400);
-    const body = (await res.json()) as RawZodBody;
-    expect(body.success).toBe(false);
-    expect(JSON.stringify(zodIssues(body))).toContain('role');
+    const body = (await res.json()) as ValidationErrorBody;
+    expect(body.error.code).toBe('VALIDATION_FAILED');
+    expect(JSON.stringify(body)).toContain('role');
+    expect(JSON.stringify(body)).not.toContain('ZodError');
   });
 
-  it('never emits the documented VALIDATION_FAILED contract (rewriter mismatch)', async () => {
-    const res = await login({ email: 'x', password: 'y' });
+  it('rewrites query validation failures', async () => {
+    const res = await app.request('/api/v1/auth/sessions?userId=not-a-uuid', {
+      headers: sessionHeaders({ role: 'admin' }),
+    });
 
     expect(res.status).toBe(400);
-    const raw = JSON.stringify(await res.json());
-    expect(raw).toContain('ZodError');
-    expect(raw).not.toContain('VALIDATION_FAILED');
-    expect(raw).not.toContain('requestId');
+    const body = (await res.json()) as ValidationErrorBody;
+    expect(body.error.code).toBe('VALIDATION_FAILED');
+    expect(body.error.details?.map((detail) => detail.path)).toContain('userId');
+    expect(JSON.stringify(body)).not.toContain('ZodError');
+  });
+
+  it('rewrites path-parameter validation failures', async () => {
+    const res = await app.request('/api/v1/auth/my-sessions/not-a-uuid', {
+      method: 'DELETE',
+      headers: sessionHeaders(),
+    });
+
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as ValidationErrorBody;
+    expect(body.error.code).toBe('VALIDATION_FAILED');
+    expect(body.error.details?.map((detail) => detail.path)).toContain('id');
+    expect(JSON.stringify(body)).not.toContain('ZodError');
   });
 
   it('maps malformed JSON to the sanitized 400 validation envelope', async () => {
@@ -150,7 +160,11 @@ describe('validation failures (actual zod v4 behavior)', () => {
     // it through the shared validation contract rather than the 500 path.
     const res = await app.request('/api/v1/auth/login', {
       method: 'POST',
-      headers: { Origin: ALLOWED_ORIGIN, 'content-type': 'application/json' },
+      headers: {
+        Origin: ALLOWED_ORIGIN,
+        'content-type': 'application/json',
+        'CF-Connecting-IP': uniqueIp(),
+      },
       body: '{"email":',
     });
 

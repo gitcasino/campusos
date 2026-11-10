@@ -6,11 +6,11 @@
 
 import { Hono } from 'hono';
 import { env } from 'hono/adapter';
-import { createMiddleware } from 'hono/factory';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import { requireAuth } from '../auth/middleware';
 import { runAssistant, type Role } from '../ai/assistant';
+import { createRateLimiter } from '../lib/rateLimit';
 import { logWarn } from '../lib/log';
 import type { Env } from '../index';
 import type { User, Session } from '../auth/config';
@@ -23,8 +23,6 @@ type V = {
   db: Database;
 };
 
-/** Simple per-instance, per-IP rate limiter for AI requests (free tier friendly). */
-const hits = new Map<string, { count: number; resetAt: number }>();
 const RATE_LIMIT = 20;
 const WINDOW_MS = 60 * 60 * 1000;
 
@@ -42,30 +40,12 @@ function aiFailureStatus(code: string): 403 | 502 | 503 {
 }
 
 function rateLimitAi() {
-  return createMiddleware<{ Variables: V }>(async (c, next) => {
-    const key = `ai:${c.req.header('CF-Connecting-IP') ?? 'unknown'}`;
-    const now = Date.now();
-    const entry = hits.get(key);
-
-    if (!entry || entry.resetAt < now) {
-      hits.set(key, { count: 1, resetAt: now + WINDOW_MS });
-    } else {
-      entry.count += 1;
-      if (entry.count > RATE_LIMIT) {
-        return c.json(
-          {
-            error: {
-              code: 'AI_RATE_LIMITED',
-              message: 'Too many AI requests. Please try again later.',
-              requestId: c.get('requestId'),
-            },
-          },
-          429
-        );
-      }
-    }
-
-    await next();
+  return createRateLimiter<{ Variables: V }>({
+    name: 'ai',
+    limit: RATE_LIMIT,
+    windowMs: WINDOW_MS,
+    code: 'AI_RATE_LIMITED',
+    message: 'Too many AI requests. Please try again later.',
   });
 }
 

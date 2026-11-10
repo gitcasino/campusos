@@ -115,7 +115,14 @@ const SUBMISSION_ID = '22222222-2222-4222-8222-222222222222';
 const RESULT_ID = '33333333-3333-4333-8333-333333333333';
 const NOTE_ID = '44444444-4444-4444-8444-444444444444';
 
-type RawZodBody = { success: false; error: { name: string; message: string } };
+type ValidationErrorBody = {
+  error: {
+    code: string;
+    message: string;
+    details?: Array<{ path: string; message: string }>;
+    requestId: string;
+  };
+};
 
 function request(
   method: string,
@@ -471,9 +478,8 @@ describe('POST /api/v1/learning/results', () => {
     const res = await post('/api/v1/learning/results', { ...body, maxMarks: 0 }, admin());
 
     expect(res.status).toBe(400);
-    const parsed = (await res.json()) as RawZodBody;
-    expect(parsed.success).toBe(false);
-    expect(parsed.error.name).toBe('ZodError');
+    const parsed = (await res.json()) as ValidationErrorBody;
+    expect(parsed.error.code).toBe('VALIDATION_FAILED');
     expect(learning.createResult).not.toHaveBeenCalled();
   });
 
@@ -854,8 +860,8 @@ describe('POST /api/v1/learning/notes', () => {
     const res = await post('/api/v1/learning/notes', { ...body, title: '' }, faculty());
 
     expect(res.status).toBe(400);
-    const parsed = (await res.json()) as RawZodBody;
-    expect(parsed.success).toBe(false);
+    const parsed = (await res.json()) as ValidationErrorBody;
+    expect(parsed.error.code).toBe('VALIDATION_FAILED');
     expect(JSON.stringify(parsed)).toContain('title');
     expect(learning.createNote).not.toHaveBeenCalled();
   });
@@ -1656,6 +1662,21 @@ describe('POST /api/v1/learning/submissions', () => {
     expect((await readJson<ApiErrorBody>(res)).error.message).toBe(
       'Assignment is not published'
     );
+  });
+
+  it('propagates a cohort mismatch as a non-leaking 404', async () => {
+    vi.mocked(learning.upsertOwnSubmission).mockRejectedValueOnce(notFound('Assignment'));
+
+    const res = await post('/api/v1/learning/submissions', body, student());
+
+    expect(res.status).toBe(404);
+    expect(await readJson<ApiErrorBody>(res)).toEqual({
+      error: {
+        code: 'NOT_FOUND',
+        message: 'Assignment not found',
+        requestId: expect.stringMatching(UUID_V4),
+      },
+    });
   });
 });
 

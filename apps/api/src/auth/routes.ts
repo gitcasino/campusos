@@ -5,8 +5,10 @@ import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import { hashPassword } from 'better-auth/crypto';
+import { isAPIError } from 'better-auth/api';
+import { getCookies } from 'better-auth/cookies';
 import type { Auth, Session, User } from './config';
-import { authMiddleware, requireAuth, requireRole } from './middleware';
+import { authMiddleware, forwardAuthCookies, requireAuth, requireRole } from './middleware';
 import { createRateLimiter } from '../lib/rateLimit';
 import { logInfo, logWarn, errorSummary } from '../lib/log';
 import type { Database } from '../db/client';
@@ -38,11 +40,25 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
     windowMs: RATE_WINDOW_MS,
     code: 'AUTH_RATE_LIMITED',
   });
+  // Anonymous traffic is limited per IP; authenticated changes are limited
+  // per user ID so unrelated unauthenticated requests cannot exhaust a
+  // signed-in user's bucket.
+  const passwordIpLimiter = createRateLimiter<{ Variables: AuthVariables }>({
+    name: 'auth-password-ip',
+    limit: 10,
+    windowMs: RATE_WINDOW_MS,
+    code: 'AUTH_RATE_LIMITED',
+    skipAuthenticated: true,
+  });
   const passwordLimiter = createRateLimiter<{ Variables: AuthVariables }>({
     name: 'auth-password',
     limit: 10,
     windowMs: RATE_WINDOW_MS,
     code: 'AUTH_RATE_LIMITED',
+    identify: (c) => {
+      const user = c.get('user');
+      return user ? `user:${user.id}` : null;
+    },
   });
   const resetLimiter = createRateLimiter<{ Variables: AuthVariables }>({
     name: 'auth-reset',
@@ -66,37 +82,56 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
       const auth = getAuth(c);
       const { email, password } = c.req.valid('json');
       const requestId = c.get('requestId');
-      // db is set by the main middleware in index.ts (absent only in tests).
       const db = c.get('db');
 
-      if (db) {
-        try {
-          // Disabled accounts must not authenticate (spec.md §6/§4.3).
-          const { getUserByEmail } = await import('../repositories/people');
-          const account = await getUserByEmail(db, email);
-          if (account?.disabledAt) {
-            await audit(db, {
-              actorUserId: account.id,
-              action: 'auth.failure',
-              resourceType: 'user',
-              resourceId: account.id,
+      if (!db) {
+        return c.json(
+          {
+            error: {
+              code: 'AUTH_UNAVAILABLE',
+              message: 'Authentication temporarily unavailable',
               requestId,
-              metadata: { reason: 'account_disabled', email },
-            });
-            return c.json(
-              {
-                error: {
-                  code: 'ACCOUNT_DISABLED',
-                  message: 'This account has been disabled. Contact an administrator.',
-                  requestId,
-                },
+            },
+          },
+          503
+        );
+      }
+
+      try {
+        const { getUserByEmail } = await import('../repositories/people');
+        const account = await getUserByEmail(db, email);
+        if (account?.disabledAt) {
+          await audit(db, {
+            actorUserId: account.id,
+            action: 'auth.failure',
+            resourceType: 'user',
+            resourceId: account.id,
+            requestId,
+            metadata: { reason: 'account_disabled', email },
+          });
+          return c.json(
+            {
+              error: {
+                code: 'ACCOUNT_DISABLED',
+                message: 'This account has been disabled. Contact an administrator.',
+                requestId,
               },
-              403
-            );
-          }
-        } catch (err) {
-          logWarn('login.disabled_check_failed', { requestId, ...errorSummary(err) });
+            },
+            403
+          );
         }
+      } catch (err) {
+        logWarn('login.disabled_check_failed', { requestId, ...errorSummary(err) });
+        return c.json(
+          {
+            error: {
+              code: 'AUTH_UNAVAILABLE',
+              message: 'Authentication temporarily unavailable',
+              requestId,
+            },
+          },
+          503
+        );
       }
 
       try {
@@ -132,8 +167,7 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
         logInfo('auth.login', { requestId, userId: data.user.id });
 
         return c.json({
-          user: data.user,
-          token: data.token,
+          user: toPublicUser(data.user),
         });
       } catch (err) {
         // Better Auth throws on invalid credentials; map to the stable
@@ -216,8 +250,7 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
 
         return c.json(
           {
-            user: result.response.user,
-            token: result.response.token,
+            user: toPublicUser(result.response.user),
           },
           201
         );
@@ -239,18 +272,60 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
   // POST /api/v1/auth/logout
   routes.post('/logout', requireAuth, async (c) => {
     const auth = getAuth(c);
+    const requestId = c.get('requestId');
+    const db = c.get('db');
+    const session = c.get('session') as Session;
+    const userId = c.get('user')?.id;
 
-    const result = await auth.api.signOut({
-      headers: c.req.raw.headers,
-      returnHeaders: true,
-    });
+    try {
+      const result = await auth.api.signOut({
+        headers: c.req.raw.headers,
+        returnHeaders: true,
+      });
 
-    // Clearing cookies arrives on the signOut response headers.
-    if (result?.headers) forwardAuthCookies(c, result.headers);
+      // Better Auth swallows some storage failures while still returning a
+      // success response. Verify the authoritative session row is gone before
+      // claiming server-side logout.
+      if (db) {
+        const { findSessionForUser } = await import('../repositories/accounts');
+        const stillActive = await findSessionForUser(db, session.id, session.userId);
+        if (stillActive) {
+          throw new Error('Server session still active after signOut');
+        }
+      }
 
-    return c.json({
-      message: 'Logged out successfully',
-    });
+      // Clearing cookies arrives on the signOut response headers.
+      if (result?.headers) forwardAuthCookies(c, result.headers);
+
+      logInfo('auth.logout', { requestId, userId });
+
+      return c.json({
+        message: 'Logged out successfully',
+      });
+    } catch (err) {
+      logWarn('auth.logout_failed', {
+        requestId,
+        userId,
+        ...errorSummary(err),
+      });
+
+      // The provider could not confirm server-side revocation. Clear every
+      // Better Auth cookie locally so a failed logout cannot leave a browser
+      // appearing signed in, but never claim the server session was revoked.
+      clearAuthCookies(c, auth);
+
+      return c.json(
+        {
+          error: {
+            code: 'LOGOUT_UNAVAILABLE',
+            message:
+              'Logout could not be confirmed. Local session cookies were cleared; please try again.',
+            requestId,
+          },
+        },
+        503
+      );
+    }
   });
 
   // GET /api/v1/auth/me
@@ -259,16 +334,17 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
     const session = c.get('session') as Session;
 
     return c.json({
-      user,
-      session,
+      user: toPublicUser(user),
+      session: toPublicSession(session),
     });
   });
 
   // POST /api/v1/auth/change-password
   routes.post(
     '/change-password',
-    passwordLimiter,
+    passwordIpLimiter,
     requireAuth,
+    passwordLimiter,
     zValidator('json', changePasswordSchema),
     async (c) => {
       const auth = getAuth(c);
@@ -278,10 +354,16 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
       const requestId = c.get('requestId');
 
       try {
-        await auth.api.changePassword({
-          body: { currentPassword, newPassword },
+        // Better Auth's supported rotation flow revokes every existing
+        // session and replaces the current one. The replacement token arrives
+        // only in Set-Cookie; never surface it in JSON, logs, or audit.
+        const result = await auth.api.changePassword({
+          body: { currentPassword, newPassword, revokeOtherSessions: true },
           headers: c.req.raw.headers,
+          returnHeaders: true,
         });
+
+        forwardAuthCookies(c, result.headers);
 
         await audit(db, {
           actorUserId: user.id,
@@ -295,16 +377,90 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
         return c.json({
           message: 'Password changed successfully',
         });
-      } catch {
+      } catch (err) {
+        const providerCode = providerErrorCode(err);
+
+        if (
+          providerCode === 'INVALID_PASSWORD' ||
+          providerCode === 'CREDENTIAL_ACCOUNT_NOT_FOUND'
+        ) {
+          logWarn('auth.password_change_rejected', {
+            requestId,
+            userId: user.id,
+            reason: 'invalid_current_password',
+          });
+          return c.json(
+            {
+              error: {
+                code: 'PASSWORD_CHANGE_FAILED',
+                message: 'Current password is incorrect',
+                requestId,
+              },
+            },
+            400
+          );
+        }
+
+        if (
+          providerCode === 'PASSWORD_TOO_SHORT' ||
+          providerCode === 'PASSWORD_TOO_LONG'
+        ) {
+          logWarn('auth.password_change_rejected', {
+            requestId,
+            userId: user.id,
+            reason: 'invalid_new_password',
+          });
+          return c.json(
+            {
+              error: {
+                code: 'INVALID_NEW_PASSWORD',
+                message: 'New password does not meet requirements',
+                requestId,
+              },
+            },
+            400
+          );
+        }
+
+        if (
+          providerCode === 'SESSION_EXPIRED' ||
+          providerCode === 'SESSION_NOT_FRESH'
+        ) {
+          logWarn('auth.password_change_rejected', {
+            requestId,
+            userId: user.id,
+            reason: 'session_expired',
+          });
+          return c.json(
+            {
+              error: {
+                code: 'SESSION_EXPIRED',
+                message: 'Session expired. Sign in again.',
+                requestId,
+              },
+            },
+            401
+          );
+        }
+
+        // Provider/DB outages and session-rotation failures are not credential
+        // errors. Better Auth runs the password/session rotation in a
+        // transaction, so a failure here must not be reported as success.
+        logWarn('auth.password_change_failed', {
+          requestId,
+          userId: user.id,
+          reason: providerCode ?? 'provider_unavailable',
+          ...errorSummary(err),
+        });
         return c.json(
           {
             error: {
-              code: 'PASSWORD_CHANGE_FAILED',
-              message: 'Current password is incorrect',
+              code: 'PASSWORD_CHANGE_UNAVAILABLE',
+              message: 'Password change temporarily unavailable',
               requestId,
             },
           },
-          400
+          503
         );
       }
     }
@@ -397,9 +553,8 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
 
       const hashed = await hashPassword(newPassword);
       const { upsertCredentialPassword, deleteSessionsForUser } = await import('../repositories/accounts');
-      await upsertCredentialPassword(db, userId, hashed);
-      // A reset invalidates every existing session for the account.
       await deleteSessionsForUser(db, userId);
+      await upsertCredentialPassword(db, userId, hashed);
 
       const { writeAudit } = await import('../lib/audit');
       await writeAudit(db, {
@@ -416,19 +571,61 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
     }
   );
 
-  // Admin-only: revoke user session
+  // Admin-only: revoke one exact database session for a target user.
+  // Current-session revocation is allowed: the DB row is authoritative, so
+  // with cookie caching disabled the caller's next request is unauthenticated.
   routes.post(
     '/revoke-session',
     requireAuth,
     requireRole('admin'),
     zValidator('json', revokeSessionSchema),
     async (c) => {
-      const auth = getAuth(c);
-      const { token } = c.req.valid('json');
+      const db = c.get('db');
+      const actor = c.get('user') as User;
+      const requestId = c.get('requestId');
+      const { userId, sessionId } = c.req.valid('json');
 
-      await auth.api.revokeSession({
-        body: { token },
-        headers: c.req.raw.headers,
+      if (!db) {
+        return c.json(
+          {
+            error: {
+              code: 'AUTH_UNAVAILABLE',
+              message: 'Authentication temporarily unavailable',
+              requestId,
+            },
+          },
+          503
+        );
+      }
+
+      const { deleteSessionForUser } = await import('../repositories/accounts');
+      const deleted = await deleteSessionForUser(db, sessionId, userId);
+      if (!deleted) {
+        return c.json(
+          {
+            error: {
+              code: 'NOT_FOUND',
+              message: 'Session not found',
+              requestId,
+            },
+          },
+          404
+        );
+      }
+
+      await audit(db, {
+        actorUserId: actor.id,
+        action: 'session.revoked',
+        resourceType: 'session',
+        resourceId: sessionId,
+        requestId,
+        metadata: { targetUserId: userId },
+      });
+      logInfo('auth.session_revoked', {
+        requestId,
+        actorId: actor.id,
+        targetUserId: userId,
+        sessionId,
       });
 
       return c.json({
@@ -437,24 +634,87 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
     }
   );
 
-  // Admin-only: list all sessions
+  // Admin-only: list one target user's active sessions from the database.
   routes.get(
     '/sessions',
     requireAuth,
     requireRole('admin'),
+    zValidator('query', adminSessionListQuerySchema),
     async (c) => {
-      const auth = getAuth(c);
-      const sessions = await auth.api.listSessions({
-        headers: c.req.raw.headers,
+      const db = c.get('db');
+      const requestId = c.get('requestId');
+      const { userId, page, pageSize } = c.req.valid('query');
+
+      if (!db) {
+        return c.json(
+          {
+            error: {
+              code: 'AUTH_UNAVAILABLE',
+              message: 'Authentication temporarily unavailable',
+              requestId,
+            },
+          },
+          503
+        );
+      }
+
+      const { getUserById } = await import('../repositories/people');
+      const target = await getUserById(db, userId);
+      if (!target) {
+        return c.json(
+          {
+            error: {
+              code: 'NOT_FOUND',
+              message: 'User not found',
+              requestId,
+            },
+          },
+          404
+        );
+      }
+
+      const { listSessionsForUserPage } = await import('../repositories/accounts');
+      const { rows, total } = await listSessionsForUserPage(db, userId, {
+        limit: pageSize,
+        offset: (page - 1) * pageSize,
       });
 
       return c.json({
-        sessions,
+        sessions: rows.map(toPublicSession),
+        page,
+        pageSize,
+        total,
       });
     }
   );
 
   return routes;
+}
+
+// Public response shapes: never include provider credentials (session tokens).
+function toPublicUser(user: User) {
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+    emailVerified: user.emailVerified,
+    image: user.image,
+    createdAt: user.createdAt,
+    updatedAt: user.updatedAt,
+  };
+}
+
+function toPublicSession(session: Session) {
+  return {
+    id: session.id,
+    userId: session.userId,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+    expiresAt: session.expiresAt,
+    ipAddress: session.ipAddress,
+    userAgent: session.userAgent,
+  };
 }
 
 // Audit helper: never blocks or fails the auth flow (spec.md §8).
@@ -478,21 +738,44 @@ async function audit(
   }
 }
 
-// Validation schemas (defined at bottom to avoid forward reference issues)
+function providerErrorCode(err: unknown): string | undefined {
+  if (!isAPIError(err)) return undefined;
+  const body = (err as { body?: { code?: unknown } }).body;
+  return typeof body?.code === 'string' ? body.code : undefined;
+}
 
-// Better Auth sets session cookies via response headers of its internal API
-// calls; forward them onto our own response so cookie-based clients keep
-// their session (workers runtime exposes Headers.getSetCookie).
-const forwardAuthCookies = (
-  c: { header: (name: string, value: string, options?: { append?: boolean }) => void },
-  headers: Headers
-) => {
-  const headerish = headers as unknown as { getSetCookie?: () => string[] };
-  const baker = typeof headerish.getSetCookie === 'function' ? headerish.getSetCookie() : [];
-  for (const cookie of baker) {
-    if (cookie) c.header('Set-Cookie', cookie, { append: true });
+function clearAuthCookies(c: { header: (_name: string, _value: string, _options?: { append?: boolean }) => void }, auth: Auth) {
+  let cookies: ReturnType<typeof getCookies>;
+  try {
+    cookies = getCookies(auth.options);
+  } catch {
+    return;
   }
-};
+
+  for (const cookie of [
+    cookies.sessionToken,
+    cookies.sessionData,
+    cookies.dontRememberToken,
+    cookies.accountData,
+  ]) {
+    const attributes = cookie.attributes;
+    const parts = [`${cookie.name}=`, 'Max-Age=0', `Path=${attributes.path || '/'}`];
+
+    if (attributes.httpOnly) parts.push('HttpOnly');
+    if (attributes.secure) parts.push('Secure');
+    if (attributes.sameSite) {
+      const sameSite =
+        attributes.sameSite.charAt(0).toUpperCase() +
+        attributes.sameSite.slice(1).toLowerCase();
+      parts.push(`SameSite=${sameSite}`);
+    }
+    if (attributes.domain) parts.push(`Domain=${attributes.domain}`);
+
+    c.header('Set-Cookie', parts.join('; '), { append: true });
+  }
+}
+
+// Validation schemas (defined at bottom to avoid forward reference issues)
 
 const loginSchema = z.object({
   email: z.string().email('Invalid email address'),
@@ -516,6 +799,13 @@ const resetPasswordSchema = z.object({
   newPassword: z.string().min(8, 'New password must be at least 8 characters'),
 });
 
-const revokeSessionSchema = z.object({
-  token: z.string().min(1, 'Token is required'),
+const adminSessionListQuerySchema = z.object({
+  userId: z.string().uuid('Invalid user id'),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(20),
+});
+
+const revokeSessionSchema = z.strictObject({
+  userId: z.string().uuid('Invalid user id'),
+  sessionId: z.string().uuid('Invalid session id'),
 });

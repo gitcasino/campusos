@@ -744,22 +744,18 @@ describe('GET /api/v1/academic/faculty-subjects', () => {
     );
   });
 
-  it('student lists faculty-subjects', async () => {
-    vi.mocked(academic.listFacultySubjects).mockResolvedValueOnce({
-      data: [{ id: OFFERING_ID }],
-      total: 1,
-      page: 1,
-      pageSize: 20,
-    } as never);
-
+  it('student → 403 FORBIDDEN', async () => {
     const res = await get('/api/v1/academic/faculty-subjects', student());
 
-    expect(res.status).toBe(200);
-    expect(academic.listFacultySubjects).toHaveBeenCalledWith(
-      ctxFor(),
-      expect.anything(),
-      expect.anything()
-    );
+    expect(res.status).toBe(403);
+    expect(await readJson<ApiErrorBody>(res)).toEqual({
+      error: {
+        code: 'FORBIDDEN',
+        message: 'Insufficient permissions',
+        requestId: expect.stringMatching(UUID_V4),
+      },
+    });
+    expect(academic.listFacultySubjects).not.toHaveBeenCalled();
   });
 });
 

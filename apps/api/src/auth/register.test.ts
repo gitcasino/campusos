@@ -220,7 +220,10 @@ function createRouteTestApp() {
 async function postRegister(app: ReturnType<typeof createRouteTestApp>['app'], payload: object) {
   return app.request('/register', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'CF-Connecting-IP': '203.0.113.20',
+    },
     body: JSON.stringify(payload),
   });
 }

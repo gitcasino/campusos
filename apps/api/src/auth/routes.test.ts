@@ -12,37 +12,50 @@
 // plaintext.
 //
 // Not duplicated from Batch 5B (index.security/validation tests): CSRF/CORS
-// envelopes, the raw zod-v4 validation body (VALIDATION_FAILED rewriter is
-// dead), malformed JSON → sanitized 400 validation envelope on login, and
+// envelopes, malformed JSON → sanitized 400 validation envelope on login, and
 // CSRF-rejected requests not consuming rate-limit quota.
 //
-// PRODUCTION FINDINGS pinned here (deliberately not fixed):
-//   F1. login and register JSON bodies echo the raw provider session token
-//       (routes.ts:136,220) while also forwarding the session cookie.
-//   F2. /me returns the session object including its token (routes.ts:261-264).
-//   F3. The disabled-account lookup fails open when the repository throws, on
-//       both login (routes.ts:97-99) and requireAuth (middleware.ts:64-67).
-//   F4. passwordLimiter runs before requireAuth on /change-password
-//       (routes.ts:268-271): unauthenticated traffic can exhaust the shared
-//       per-IP bucket and lock the legitimate user out (429).
-//   F5. /change-password maps every provider failure to 400
-//       PASSWORD_CHANGE_FAILED "Current password is incorrect" (routes.ts:298-310).
-//   F6. Logout has no try/catch: a provider signOut failure surfaces as the
-//       generic 500 envelope (routes.ts:240-254).
-//   F7. The app resolves the session from the provider on every request and
-//       holds no session cache of its own; Better Auth's 7-day cookieCache
-//       (config.ts:31-35) is provider-internal and not reproducible through
-//       this boundary (documented, not claimed).
+// Phase 2A fixed here:
+//   F3. The disabled-account lookup now fails closed on both login and
+//       requireAuth, and disabled sessions are blocked immediately.
+//   F7. Better Auth cookie caching is disabled, so revocation, deletion,
+//       disabled accounts and role changes are authoritative on every request.
+//
+// Phase 2B fixed here:
+//   F1. login/register return only public user fields; raw provider tokens
+//       stay in the forwarded HttpOnly cookie.
+//   F2. /me returns public user/session metadata with no session token.
+//   Admin /auth/sessions likewise redacts every listed session token.
+//
+// Phase 2D fixed here:
+//   Password changes pass revokeOtherSessions:true, so Better Auth revokes
+//   every session and rotates the current one through its supported flow.
+//   The replacement token is forwarded only as Set-Cookie and never returned,
+//   logged, or audited.
+//
+// Phase 2E fixed here:
+//   F4. Anonymous change-password traffic is limited per IP, authenticated
+//       changes are limited per user ID, so anonymous requests cannot exhaust
+//       a signed-in user's bucket.
+//   F5. Password-change failures are classified: wrong current password,
+//       invalid new password, expired session, and provider/rotation failures
+//       no longer share one misleading 400 response.
+//   F6. Logout catches provider failures, clears Better Auth cookies locally,
+//       and returns an explicit 503 instead of falsely reporting success.
 
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { APIError } from 'better-auth/api';
 import app from '../index';
 import {
   deleteSessionById,
+  deleteSessionForUser,
   deleteSessionsForUser,
   findSessionForUser,
   isUserDisabled,
   listSessionsForUser,
+  listSessionsForUserPage,
   upsertCredentialPassword,
+  type AdminSessionRow,
   type SessionRow,
 } from '../repositories/accounts';
 import { getUserByEmail, getUserById } from '../repositories/people';
@@ -52,8 +65,9 @@ import { createDbClient } from '../db/client';
 import {
   ALLOWED_ORIGIN,
   ApiErrorBody,
+  PROVIDER_CHANGED_PASSWORD_COOKIE,
+  PROVIDER_CHANGED_PASSWORD_TOKEN,
   PROVIDER_CLEAR_COOKIE,
-  PROVIDER_LISTED_SESSIONS,
   PROVIDER_LOGIN_COOKIE,
   PROVIDER_LOGIN_TOKEN,
   PROVIDER_LOGIN_USER_ID,
@@ -100,7 +114,6 @@ installTestEnv();
 // assert observability explicitly where relevant.
 const logSpy = vi.hoisted(() => vi.spyOn(console, 'log').mockImplementation(() => {}));
 const warnSpy = vi.hoisted(() => vi.spyOn(console, 'warn').mockImplementation(() => {}));
-const errorSpy = vi.hoisted(() => vi.spyOn(console, 'error').mockImplementation(() => {}));
 
 afterAll(() => {
   vi.restoreAllMocks();
@@ -118,8 +131,12 @@ beforeEach(() => {
   vi.mocked(getUserById).mockReset();
   vi.mocked(isUserDisabled).mockReset().mockResolvedValue(false);
   vi.mocked(listSessionsForUser).mockReset().mockResolvedValue([]);
+  vi.mocked(listSessionsForUserPage)
+    .mockReset()
+    .mockResolvedValue({ rows: [], total: 0 });
   vi.mocked(findSessionForUser).mockReset();
   vi.mocked(deleteSessionById).mockReset();
+  vi.mocked(deleteSessionForUser).mockReset();
   vi.mocked(deleteSessionsForUser).mockReset();
   vi.mocked(upsertCredentialPassword).mockReset();
   vi.mocked(writeAudit).mockReset();
@@ -135,7 +152,14 @@ const SESSION_B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const SESSION_C = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 const TARGET_USER_ID = '99999999-9999-4999-8999-999999999999';
 
-type RawZodBody = { success: false; error: { name: string; message: string } };
+type ValidationErrorBody = {
+  error: {
+    code: 'VALIDATION_FAILED';
+    message: string;
+    details: Array<{ path: string; message: string }>;
+    requestId: string;
+  };
+};
 
 /** Session row as returned by repositories/accounts. */
 function sessionRow(id: string, token: string): SessionRow {
@@ -217,8 +241,31 @@ function revokeSession(body: unknown, headers: Record<string, string> = {}) {
   return app.request('/api/v1/auth/revoke-session', postJson(body, headers));
 }
 
-function listSessions(headers: Record<string, string> = {}) {
-  return app.request('/api/v1/auth/sessions', { headers });
+function listSessions(
+  userId: string,
+  headers: Record<string, string> = {},
+  query: Record<string, string> = {}
+) {
+  const params = [
+    `userId=${encodeURIComponent(userId)}`,
+    ...Object.entries(query).map(
+      ([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`
+    ),
+  ].join('&');
+  return app.request(`/api/v1/auth/sessions?${params}`, { headers });
+}
+
+function adminSessionRow(
+  id: string,
+  userId: string,
+  token: string,
+  overrides: Partial<AdminSessionRow> = {}
+): AdminSessionRow {
+  return {
+    ...sessionRow(id, token),
+    userId,
+    ...overrides,
+  };
 }
 
 /** Malformed JSON body used to prove quota consumption before validation. */
@@ -235,13 +282,13 @@ function malformed(path: string, ip: string) {
 // ---------------------------------------------------------------------------
 
 describe('POST /api/v1/auth/login', () => {
-  it('authenticates, forwards the cookie, audits, and echoes the raw token (F1)', async () => {
+  it('authenticates, forwards the cookie, audits, and returns only public user fields', async () => {
     const res = await login({ email: 'student@api.test', password: 'password123' });
 
     expect(res.status).toBe(200);
     const body = await readJson<{
       user: { id: string; email: string; role: string };
-      token: string;
+      token?: string;
     }>(res);
     expect(body.user).toEqual(
       expect.objectContaining({
@@ -250,7 +297,8 @@ describe('POST /api/v1/auth/login', () => {
         role: 'student',
       })
     );
-    expect(body.token).toBe(PROVIDER_LOGIN_TOKEN); // F1: raw provider session token in the body
+    expect(body).not.toHaveProperty('token');
+    expect(JSON.stringify(body)).not.toContain(PROVIDER_LOGIN_TOKEN);
     expect(getSetCookies(res)).toEqual([PROVIDER_LOGIN_COOKIE]);
 
     expect(getUserByEmail).toHaveBeenCalledWith(getDbStub(), 'student@api.test');
@@ -365,13 +413,20 @@ describe('POST /api/v1/auth/login', () => {
     });
   });
 
-  it('fails open when the disabled-account lookup throws (F3)', async () => {
+  it('fails closed when the disabled-account lookup throws (F3)', async () => {
     vi.mocked(getUserByEmail).mockRejectedValueOnce(new Error('neon connection refused'));
 
     const res = await login({ email: 'student@api.test', password: 'password123' });
 
-    expect(res.status).toBe(200); // F3: lookup failure does not block login
-    expect(getAuthStub().api.signInEmail).toHaveBeenCalledTimes(1);
+    expect(res.status).toBe(503);
+    expect(await readJson<ApiErrorBody>(res)).toEqual({
+      error: {
+        code: 'AUTH_UNAVAILABLE',
+        message: 'Authentication temporarily unavailable',
+        requestId: expect.stringMatching(UUID_V4),
+      },
+    });
+    expect(getAuthStub().api.signInEmail).not.toHaveBeenCalled();
     expect(warnSpy).toHaveBeenCalledWith(
       expect.stringContaining('login.disabled_check_failed')
     );
@@ -401,14 +456,16 @@ describe('POST /api/v1/auth/login', () => {
     expect(getAuthStub().api.signInEmail).toHaveBeenCalledTimes(1); // never reached the provider
   });
 
-  it('authenticates without a database context (disabled check and audit skipped)', async () => {
+  it('fails closed without a database context', async () => {
     vi.mocked(createDbClient).mockReturnValueOnce(undefined as never);
 
     const res = await login({ email: 'student@api.test', password: 'password123' });
 
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(503);
+    expect((await readJson<ApiErrorBody>(res)).error.code).toBe('AUTH_UNAVAILABLE');
     expect(getUserByEmail).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled(); // audit() returns early without db
+    expect(getAuthStub().api.signInEmail).not.toHaveBeenCalled();
+    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('tolerates provider headers without getSetCookie (no cookie forwarded)', async () => {
@@ -467,7 +524,7 @@ describe('POST /api/v1/auth/register', () => {
     expect(res.status).toBe(201);
     const body = await readJson<{
       user: { id: string; email: string; name: string; role: string };
-      token: string;
+      token?: string;
     }>(res);
     expect(body.user).toEqual(
       expect.objectContaining({
@@ -477,7 +534,8 @@ describe('POST /api/v1/auth/register', () => {
         role: 'student',
       })
     );
-    expect(body.token).toBe(PROVIDER_SIGNUP_TOKEN); // F1: raw provider token in the body
+    expect(body).not.toHaveProperty('token');
+    expect(JSON.stringify(body)).not.toContain(PROVIDER_SIGNUP_TOKEN);
     expect(getSetCookies(res)).toEqual([PROVIDER_SIGNUP_COOKIE]);
 
     const auth = getAuthStub();
@@ -541,14 +599,17 @@ describe('POST /api/v1/auth/register', () => {
     expect(createStudent).not.toHaveBeenCalled();
   });
 
-  it('rejects invalid input (bad email, short password) with the raw zod body', async () => {
+  it('rejects invalid input (bad email, short password) with the sanitized envelope', async () => {
     const res = await register({ name: 'X', email: 'not-an-email', password: 'short' });
 
     expect(res.status).toBe(400);
-    const body = (await res.json()) as RawZodBody;
-    expect(body.success).toBe(false);
-    expect(body.error.name).toBe('ZodError');
-    expect(JSON.stringify(body)).toContain('email');
+    const body = (await res.json()) as ValidationErrorBody;
+    expect(body.error.code).toBe('VALIDATION_FAILED');
+    expect(body.error.details.map((detail) => detail.path)).toEqual([
+      'email',
+      'password',
+    ]);
+    expect(JSON.stringify(body)).not.toContain('ZodError');
     expect(getAuthStub().api.signUpEmail).not.toHaveBeenCalled();
   });
 
@@ -664,26 +725,55 @@ describe('POST /api/v1/auth/logout', () => {
       headers: expect.any(Headers),
       returnHeaders: true,
     });
+    expect(findSessionForUser).toHaveBeenCalledWith(
+      getDbStub(),
+      TEST_SESSION.id,
+      TEST_USER.id
+    );
   });
 
-  it('surfaces a provider signOut failure as the generic 500 (F6)', async () => {
+  it('does not claim success when the server session remains after signOut (F6)', async () => {
+    vi.mocked(findSessionForUser).mockResolvedValueOnce(
+      sessionRow(TEST_SESSION.id, TEST_SESSION.token)
+    );
+
+    const res = await logout(sessionHeaders());
+
+    expect(res.status).toBe(503);
+    expect((await readJson<ApiErrorBody>(res)).error.code).toBe('LOGOUT_UNAVAILABLE');
+    expect(getSetCookies(res).every((cookie) => cookie.includes('Max-Age=0'))).toBe(true);
+    expect(logSpy).not.toHaveBeenCalledWith(expect.stringContaining('auth.logout'));
+  });
+
+  it('clears cookies and reports a 503 when provider signOut fails (F6)', async () => {
     vi.mocked(getAuthStub().api.signOut).mockRejectedValueOnce(
       new Error('provider unavailable')
     );
 
     const res = await logout(sessionHeaders());
 
-    expect(res.status).toBe(500);
+    expect(res.status).toBe(503);
     const body = await readJson<ApiErrorBody>(res);
     expect(body).toEqual({
       error: {
-        code: 'INTERNAL_SERVER_ERROR',
-        message: 'An unexpected error occurred',
+        code: 'LOGOUT_UNAVAILABLE',
+        message:
+          'Logout could not be confirmed. Local session cookies were cleared; please try again.',
         requestId: expect.stringMatching(UUID_V4),
       },
     });
     expect(JSON.stringify(body)).not.toContain('provider unavailable');
-    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('app.unhandled_error'));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('auth.logout_failed'));
+
+    const cookies = getSetCookies(res);
+    expect(cookies).toHaveLength(4);
+    expect(cookies.every((cookie) => cookie.includes('Max-Age=0'))).toBe(true);
+    expect(
+      cookies.some((cookie) =>
+        cookie.startsWith('__Secure-better-auth.session_token=')
+      )
+    ).toBe(true);
+    expect(JSON.stringify(body)).not.toContain('Logged out successfully');
   });
 });
 
@@ -692,17 +782,24 @@ describe('POST /api/v1/auth/logout', () => {
 // ---------------------------------------------------------------------------
 
 describe('GET /api/v1/auth/me', () => {
-  it('returns the authenticated user and session context (including the session token, F2)', async () => {
+  it('returns the authenticated user and token-free session context', async () => {
     const res = await me(sessionHeaders({ role: 'faculty' }));
 
     expect(res.status).toBe(200);
     const body = await readJson<{
       user: { id: string; role: string };
-      session: { token: string };
+      session: Record<string, unknown>;
     }>(res);
     expect(body.user.id).toBe(TEST_USER.id);
     expect(body.user.role).toBe('faculty');
-    expect(body.session.token).toBe(TEST_SESSION.token); // F2 pinned
+    expect(body.session).toEqual({
+      id: TEST_SESSION.id,
+      userId: TEST_SESSION.userId,
+      createdAt: TEST_SESSION.createdAt,
+      expiresAt: TEST_SESSION.expiresAt,
+    });
+    expect(body.session).not.toHaveProperty('token');
+    expect(JSON.stringify(body)).not.toContain(TEST_SESSION.token);
     expect(isUserDisabled).toHaveBeenCalledWith(getDbStub(), TEST_USER.id);
   });
 });
@@ -712,20 +809,28 @@ describe('GET /api/v1/auth/me', () => {
 // ---------------------------------------------------------------------------
 
 describe('POST /api/v1/auth/change-password', () => {
-  it('delegates to the provider, audits the actor, and never revokes sessions itself', async () => {
+  it('revokes other sessions through the provider, rotates the current cookie, and never exposes the token', async () => {
     const res = await changePassword(
       { currentPassword: 'old-password-1', newPassword: 'new-password-123' },
       sessionHeaders()
     );
 
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ message: 'Password changed successfully' });
+    const body = await readJson<{ message: string }>(res);
+    expect(body).toEqual({ message: 'Password changed successfully' });
+    expect(JSON.stringify(body)).not.toContain(PROVIDER_CHANGED_PASSWORD_TOKEN);
+    expect(getSetCookies(res)).toEqual([PROVIDER_CHANGED_PASSWORD_COOKIE]);
 
     const auth = getAuthStub();
     expect(auth.api.changePassword).toHaveBeenCalledTimes(1);
     expect(auth.api.changePassword.mock.calls[0][0]).toEqual({
-      body: { currentPassword: 'old-password-1', newPassword: 'new-password-123' },
+      body: {
+        currentPassword: 'old-password-1',
+        newPassword: 'new-password-123',
+        revokeOtherSessions: true,
+      },
       headers: expect.any(Headers),
+      returnHeaders: true,
     });
 
     expect(writeAudit).toHaveBeenCalledWith(getDbStub(), {
@@ -735,14 +840,28 @@ describe('POST /api/v1/auth/change-password', () => {
       resourceId: TEST_USER.id,
       requestId: expect.stringMatching(UUID_V4),
     });
+    expect(JSON.stringify(vi.mocked(writeAudit).mock.calls)).not.toContain(
+      PROVIDER_CHANGED_PASSWORD_TOKEN
+    );
+    expect(logSpy).toHaveBeenCalledWith(
+      expect.stringContaining('auth.password_changed')
+    );
+    expect(JSON.stringify(logSpy.mock.calls)).not.toContain(
+      PROVIDER_CHANGED_PASSWORD_TOKEN
+    );
+    // Session revocation is owned by Better Auth's rotation flow, not ad-hoc
+    // repository deletes that could accidentally remove the current session.
     expect(listSessionsForUser).not.toHaveBeenCalled();
     expect(deleteSessionById).not.toHaveBeenCalled();
     expect(deleteSessionsForUser).not.toHaveBeenCalled();
   });
 
-  it('maps any provider failure to a fixed 400 message (F5) without leaking the cause', async () => {
+  it('maps an invalid current password to a 400 credential error (F5)', async () => {
     vi.mocked(getAuthStub().api.changePassword).mockRejectedValueOnce(
-      new Error('provider unavailable')
+      APIError.from('BAD_REQUEST', {
+        code: 'INVALID_PASSWORD',
+        message: 'Invalid password',
+      })
     );
 
     const res = await changePassword(
@@ -755,12 +874,110 @@ describe('POST /api/v1/auth/change-password', () => {
     expect(body).toEqual({
       error: {
         code: 'PASSWORD_CHANGE_FAILED',
-        message: 'Current password is incorrect', // F5: mislabels non-credential failures
+        message: 'Current password is incorrect',
+        requestId: expect.stringMatching(UUID_V4),
+      },
+    });
+    expect(getSetCookies(res)).toEqual([]);
+    expect(writeAudit).not.toHaveBeenCalled();
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('auth.password_change_rejected')
+    );
+  });
+
+  it('classifies a rejected new password separately from a bad current password (F5)', async () => {
+    vi.mocked(getAuthStub().api.changePassword).mockRejectedValueOnce(
+      APIError.from('BAD_REQUEST', {
+        code: 'PASSWORD_TOO_LONG',
+        message: 'Password too long',
+      })
+    );
+
+    const res = await changePassword(
+      { currentPassword: 'old-password-1', newPassword: 'new-password-123' },
+      sessionHeaders()
+    );
+
+    expect(res.status).toBe(400);
+    const body = await readJson<ApiErrorBody>(res);
+    expect(body.error.code).toBe('INVALID_NEW_PASSWORD');
+    expect(body.error.message).toBe('New password does not meet requirements');
+    expect(JSON.stringify(body)).not.toContain('Password too long');
+    expect(getSetCookies(res)).toEqual([]);
+    expect(writeAudit).not.toHaveBeenCalled();
+  });
+
+  it('returns 401 when the provider session is no longer valid (F5)', async () => {
+    vi.mocked(getAuthStub().api.changePassword).mockRejectedValueOnce(
+      APIError.from('UNAUTHORIZED', {
+        code: 'SESSION_EXPIRED',
+        message: 'Session expired',
+      })
+    );
+
+    const res = await changePassword(
+      { currentPassword: 'old-password-1', newPassword: 'new-password-123' },
+      sessionHeaders()
+    );
+
+    expect(res.status).toBe(401);
+    expect((await readJson<ApiErrorBody>(res)).error.code).toBe('SESSION_EXPIRED');
+    expect(getSetCookies(res)).toEqual([]);
+    expect(writeAudit).not.toHaveBeenCalled();
+  });
+
+  it('maps provider/DB outages to 503 without leaking the cause or setting cookies (F5)', async () => {
+    vi.mocked(getAuthStub().api.changePassword).mockRejectedValueOnce(
+      new Error('provider unavailable')
+    );
+
+    const res = await changePassword(
+      { currentPassword: 'old-password-1', newPassword: 'new-password-123' },
+      sessionHeaders()
+    );
+
+    expect(res.status).toBe(503);
+    const body = await readJson<ApiErrorBody>(res);
+    expect(body).toEqual({
+      error: {
+        code: 'PASSWORD_CHANGE_UNAVAILABLE',
+        message: 'Password change temporarily unavailable',
         requestId: expect.stringMatching(UUID_V4),
       },
     });
     expect(JSON.stringify(body)).not.toContain('provider unavailable');
+    expect(getSetCookies(res)).toEqual([]);
     expect(writeAudit).not.toHaveBeenCalled();
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('auth.password_change_failed')
+    );
+    expect(logSpy).not.toHaveBeenCalledWith(
+      expect.stringContaining('auth.password_changed')
+    );
+  });
+
+  it('does not report success, set cookies, or audit when session rotation fails', async () => {
+    vi.mocked(getAuthStub().api.changePassword).mockRejectedValueOnce(
+      APIError.from('INTERNAL_SERVER_ERROR', {
+        code: 'FAILED_TO_GET_SESSION',
+        message: 'Failed to get session',
+      })
+    );
+
+    const res = await changePassword(
+      { currentPassword: 'old-password-1', newPassword: 'new-password-123' },
+      sessionHeaders()
+    );
+
+    expect(res.status).toBe(503);
+    expect((await readJson<ApiErrorBody>(res)).error.code).toBe(
+      'PASSWORD_CHANGE_UNAVAILABLE'
+    );
+    expect(getSetCookies(res)).toEqual([]);
+    expect(writeAudit).not.toHaveBeenCalled();
+    expect(logSpy).not.toHaveBeenCalledWith(
+      expect.stringContaining('auth.password_changed')
+    );
   });
 
   it('rejects a short new password at the validator', async () => {
@@ -770,9 +987,10 @@ describe('POST /api/v1/auth/change-password', () => {
     );
 
     expect(res.status).toBe(400);
-    const body = (await res.json()) as RawZodBody;
-    expect(body.success).toBe(false);
-    expect(JSON.stringify(body)).toContain('newPassword');
+    const body = (await res.json()) as ValidationErrorBody;
+    expect(body.error.code).toBe('VALIDATION_FAILED');
+    expect(body.error.details.map((detail) => detail.path)).toContain('newPassword');
+    expect(JSON.stringify(body)).not.toContain('ZodError');
     expect(getAuthStub().api.changePassword).not.toHaveBeenCalled();
   });
 
@@ -800,16 +1018,40 @@ describe('POST /api/v1/auth/change-password', () => {
     expect(getAuthStub().api.changePassword).not.toHaveBeenCalled();
   });
 
-  it('shares the limiter between callers: unauthenticated traffic locks out the user (F4)', async () => {
+  it('fails closed when the database context is unavailable', async () => {
+    vi.mocked(createDbClient).mockReturnValueOnce(undefined as never);
+
+    const res = await changePassword(
+      { currentPassword: 'old-password-1', newPassword: 'new-password-123' },
+      sessionHeaders()
+    );
+
+    expect(res.status).toBe(503);
+    expect((await readJson<ApiErrorBody>(res)).error.code).toBe('AUTH_UNAVAILABLE');
+    expect(getAuthStub().api.changePassword).not.toHaveBeenCalled();
+  });
+
+  it('does not let anonymous traffic exhaust the authenticated user bucket (F4)', async () => {
     const ip = '203.0.113.12';
     const body = { currentPassword: 'old-password-1', newPassword: 'new-password-123' };
+    const user = sessionHeaders({ userId: 'f4-isolated-user' });
 
     for (let i = 0; i < 10; i += 1) {
       const unauth = await changePassword(body, {}, ip);
-      expect(unauth.status).toBe(401); // limiter consumed before requireAuth
+      expect(unauth.status).toBe(401); // anonymous IP bucket
     }
 
-    const capped = await changePassword(body, sessionHeaders(), ip);
+    // The authenticated request skips the anonymous IP bucket entirely.
+    const afterFlood = await changePassword(body, user, ip);
+    expect(afterFlood.status).toBe(200);
+
+    // Authenticated changes are keyed by user ID, across different IPs.
+    for (let i = 0; i < 9; i += 1) {
+      const allowed = await changePassword(body, user);
+      expect(allowed.status).toBe(200);
+    }
+
+    const capped = await changePassword(body, user);
     expect(capped.status).toBe(429);
     expect(await readJson<ApiErrorBody>(capped)).toEqual({
       error: {
@@ -818,10 +1060,6 @@ describe('POST /api/v1/auth/change-password', () => {
         requestId: expect.stringMatching(UUID_V4),
       },
     });
-
-    // A fresh bucket lets the real user through: the lockout is per IP.
-    const fresh = await changePassword(body, sessionHeaders());
-    expect(fresh.status).toBe(200);
   });
 });
 
@@ -905,13 +1143,13 @@ describe('GET /api/v1/auth/my-sessions', () => {
     expect(listSessionsForUser).not.toHaveBeenCalled();
   });
 
-  it('returns an empty list when the database context is unavailable', async () => {
+  it('fails closed when the database context is unavailable', async () => {
     vi.mocked(createDbClient).mockReturnValueOnce(undefined as never);
 
     const res = await mySessions(sessionHeaders());
 
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ sessions: [] });
+    expect(res.status).toBe(503);
+    expect((await readJson<ApiErrorBody>(res)).error.code).toBe('AUTH_UNAVAILABLE');
     expect(listSessionsForUser).not.toHaveBeenCalled();
   });
 });
@@ -962,9 +1200,9 @@ describe('DELETE /api/v1/auth/my-sessions/:id', () => {
     const res = await deleteSession('not-a-uuid', sessionHeaders());
 
     expect(res.status).toBe(400);
-    const body = (await res.json()) as RawZodBody;
-    expect(body.success).toBe(false);
-    expect(JSON.stringify(body)).toContain('id');
+    const body = (await res.json()) as ValidationErrorBody;
+    expect(body.error.code).toBe('VALIDATION_FAILED');
+    expect(body.error.details.map((detail) => detail.path)).toContain('id');
     expect(findSessionForUser).not.toHaveBeenCalled();
   });
 
@@ -1007,13 +1245,13 @@ describe('DELETE /api/v1/auth/my-sessions/:id', () => {
     expect((await readJson<ApiErrorBody>(res)).error.code).toBe('INTERNAL_SERVER_ERROR');
   });
 
-  it('answers 404 when the database context is unavailable', async () => {
+  it('fails closed when the database context is unavailable', async () => {
     vi.mocked(createDbClient).mockReturnValueOnce(undefined as never);
 
     const res = await deleteSession(SESSION_A, sessionHeaders());
 
-    expect(res.status).toBe(404);
-    expect((await readJson<ApiErrorBody>(res)).error.message).toBe('Session not found');
+    expect(res.status).toBe(503);
+    expect((await readJson<ApiErrorBody>(res)).error.code).toBe('AUTH_UNAVAILABLE');
     expect(findSessionForUser).not.toHaveBeenCalled();
   });
 });
@@ -1023,7 +1261,7 @@ describe('DELETE /api/v1/auth/my-sessions/:id', () => {
 // ---------------------------------------------------------------------------
 
 describe('POST /api/v1/auth/reset-password', () => {
-  it('admin reset: hashes, persists the hash, revokes sessions, and audits in order', async () => {
+  it('admin reset: revokes sessions before persisting the hash and audits last', async () => {
     vi.mocked(getUserById).mockResolvedValueOnce({
       id: TARGET_USER_ID,
       email: 'target@campus.test',
@@ -1060,12 +1298,31 @@ describe('POST /api/v1/auth/reset-password', () => {
 
     const order = (fn: { mock: { invocationCallOrder: number[] } }) =>
       fn.mock.invocationCallOrder[0];
-    expect(order(vi.mocked(upsertCredentialPassword))).toBeLessThan(
-      order(vi.mocked(deleteSessionsForUser))
-    );
     expect(order(vi.mocked(deleteSessionsForUser))).toBeLessThan(
+      order(vi.mocked(upsertCredentialPassword))
+    );
+    expect(order(vi.mocked(upsertCredentialPassword))).toBeLessThan(
       order(vi.mocked(writeAudit))
     );
+  });
+
+  it('does not persist a new password when session revocation fails', async () => {
+    vi.mocked(getUserById).mockResolvedValueOnce({
+      id: TARGET_USER_ID,
+      email: 'target@campus.test',
+    } as never);
+    vi.mocked(deleteSessionsForUser).mockRejectedValueOnce(
+      new Error('neon connection refused')
+    );
+
+    const res = await resetPassword(
+      { userId: TARGET_USER_ID, newPassword: 'brand-new-pass-9' },
+      sessionHeaders({ role: 'admin' })
+    );
+
+    expect(res.status).toBe(500);
+    expect(upsertCredentialPassword).not.toHaveBeenCalled();
+    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('returns 404 for a missing target without touching credentials', async () => {
@@ -1131,16 +1388,17 @@ describe('POST /api/v1/auth/reset-password', () => {
       sessionHeaders({ role: 'admin' })
     );
     expect(weak.status).toBe(400);
-    const weakBody = (await weak.json()) as RawZodBody;
-    expect(weakBody.success).toBe(false);
-    expect(JSON.stringify(weakBody)).toContain('newPassword');
+    const weakBody = (await weak.json()) as ValidationErrorBody;
+    expect(weakBody.error.code).toBe('VALIDATION_FAILED');
+    expect(weakBody.error.details.map((detail) => detail.path)).toContain('newPassword');
 
     const badId = await resetPassword(
       { userId: 'not-a-uuid', newPassword: 'brand-new-pass-9' },
       sessionHeaders({ role: 'admin' })
     );
     expect(badId.status).toBe(400);
-    expect(JSON.stringify(await badId.json())).toContain('userId');
+    const badIdBody = (await badId.json()) as ValidationErrorBody;
+    expect(badIdBody.error.details.map((detail) => detail.path)).toContain('userId');
 
     expect(upsertCredentialPassword).not.toHaveBeenCalled();
   });
@@ -1158,7 +1416,7 @@ describe('POST /api/v1/auth/reset-password', () => {
     expect(upsertCredentialPassword).not.toHaveBeenCalled();
   });
 
-  it('returns the database-unavailable envelope when the db context is absent', async () => {
+  it('fails closed at requireAuth when the db context is absent', async () => {
     vi.mocked(createDbClient).mockReturnValueOnce(undefined as never);
 
     const res = await resetPassword(
@@ -1166,11 +1424,11 @@ describe('POST /api/v1/auth/reset-password', () => {
       sessionHeaders({ role: 'admin' })
     );
 
-    expect(res.status).toBe(500);
+    expect(res.status).toBe(503);
     expect(await readJson<ApiErrorBody>(res)).toEqual({
       error: {
-        code: 'INTERNAL_SERVER_ERROR',
-        message: 'Database unavailable',
+        code: 'AUTH_UNAVAILABLE',
+        message: 'Authentication temporarily unavailable',
         requestId: expect.stringMatching(UUID_V4),
       },
     });
@@ -1183,23 +1441,48 @@ describe('POST /api/v1/auth/reset-password', () => {
 // ---------------------------------------------------------------------------
 
 describe('POST /api/v1/auth/revoke-session', () => {
-  it('revokes the exact provided token for admins', async () => {
+  it('revokes another user’s exact DB session by id and audits identifiers only', async () => {
+    vi.mocked(deleteSessionForUser).mockResolvedValueOnce(
+      adminSessionRow(SESSION_A, TARGET_USER_ID, 'victim-session-token', {
+        ipAddress: '198.51.100.7',
+        userAgent: 'vitest',
+      })
+    );
+
     const res = await revokeSession(
-      { token: 'victim-session-token' },
+      { userId: TARGET_USER_ID, sessionId: SESSION_A },
       sessionHeaders({ role: 'admin' })
     );
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ message: 'Session revoked successfully' });
-    expect(getAuthStub().api.revokeSession).toHaveBeenCalledTimes(1);
-    expect(getAuthStub().api.revokeSession.mock.calls[0][0]).toEqual({
-      body: { token: 'victim-session-token' },
-      headers: expect.any(Headers),
+    expect(deleteSessionForUser).toHaveBeenCalledWith(
+      getDbStub(),
+      SESSION_A,
+      TARGET_USER_ID
+    );
+    expect(getAuthStub().api.revokeSession).not.toHaveBeenCalled();
+    expect(writeAudit).toHaveBeenCalledWith(getDbStub(), {
+      actorUserId: TEST_USER.id,
+      action: 'session.revoked',
+      resourceType: 'session',
+      resourceId: SESSION_A,
+      requestId: expect.stringMatching(UUID_V4),
+      metadata: { targetUserId: TARGET_USER_ID },
     });
+    expect(JSON.stringify(vi.mocked(writeAudit).mock.calls)).not.toContain(
+      'victim-session-token'
+    );
+    expect(logSpy).toHaveBeenCalledWith(
+      expect.stringContaining('auth.session_revoked')
+    );
   });
 
-  it('denies non-admins before the provider is contacted', async () => {
-    const res = await revokeSession({ token: 'victim-session-token' }, sessionHeaders());
+  it('denies non-admins before touching the database or audit log', async () => {
+    const res = await revokeSession(
+      { userId: TARGET_USER_ID, sessionId: SESSION_A },
+      sessionHeaders({ role: 'faculty' })
+    );
 
     expect(res.status).toBe(403);
     expect((await readJson<ApiErrorBody>(res)).error).toEqual({
@@ -1207,40 +1490,140 @@ describe('POST /api/v1/auth/revoke-session', () => {
       message: 'Insufficient permissions',
       requestId: expect.stringMatching(UUID_V4),
     });
-    expect(getAuthStub().api.revokeSession).not.toHaveBeenCalled();
+    expect(deleteSessionForUser).not.toHaveBeenCalled();
+    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('requires authentication', async () => {
-    const res = await revokeSession({ token: 'victim-session-token' });
+    const res = await revokeSession({ userId: TARGET_USER_ID, sessionId: SESSION_A });
 
     expect(res.status).toBe(401);
-    expect(getAuthStub().api.revokeSession).not.toHaveBeenCalled();
+    expect(deleteSessionForUser).not.toHaveBeenCalled();
   });
 
-  it('validates the token payload', async () => {
-    const res = await revokeSession({}, sessionHeaders({ role: 'admin' }));
+  it('rejects raw-token requests and never treats a token as a session id', async () => {
+    const res = await revokeSession(
+      { token: 'victim-session-token' },
+      sessionHeaders({ role: 'admin' })
+    );
 
     expect(res.status).toBe(400);
-    const body = (await res.json()) as RawZodBody;
-    expect(body.success).toBe(false);
-    expect(JSON.stringify(body)).toContain('token');
-    expect(getAuthStub().api.revokeSession).not.toHaveBeenCalled();
+    const body = (await res.json()) as ValidationErrorBody;
+    expect(body.error.code).toBe('VALIDATION_FAILED');
+    expect(JSON.stringify(body)).not.toContain('victim-session-token');
+    expect(deleteSessionForUser).not.toHaveBeenCalled();
   });
 
-  it('maps a provider failure to the generic 500 (no route-level try/catch)', async () => {
-    vi.mocked(getAuthStub().api.revokeSession).mockRejectedValueOnce(
-      new Error('provider unavailable')
+  it('rejects malformed user and session identifiers', async () => {
+    const badUser = await revokeSession(
+      { userId: 'not-a-uuid', sessionId: SESSION_A },
+      sessionHeaders({ role: 'admin' })
+    );
+    const badSession = await revokeSession(
+      { userId: TARGET_USER_ID, sessionId: 'not-a-uuid' },
+      sessionHeaders({ role: 'admin' })
+    );
+
+    expect(badUser.status).toBe(400);
+    expect(badSession.status).toBe(400);
+    expect(deleteSessionForUser).not.toHaveBeenCalled();
+  });
+
+  it('returns 404 for unknown, foreign, or already-revoked sessions without success or audit', async () => {
+    vi.mocked(deleteSessionForUser).mockResolvedValue(null);
+
+    const res = await revokeSession(
+      { userId: TARGET_USER_ID, sessionId: SESSION_B },
+      sessionHeaders({ role: 'admin' })
+    );
+
+    expect(res.status).toBe(404);
+    expect((await readJson<ApiErrorBody>(res)).error).toEqual({
+      code: 'NOT_FOUND',
+      message: 'Session not found',
+      requestId: expect.stringMatching(UUID_V4),
+    });
+    expect(deleteSessionForUser).toHaveBeenCalledWith(
+      getDbStub(),
+      SESSION_B,
+      TARGET_USER_ID
+    );
+    expect(writeAudit).not.toHaveBeenCalled();
+  });
+
+  it('does not revive a false-success path when only one identifier is wrong', async () => {
+    vi.mocked(deleteSessionForUser).mockResolvedValue(null);
+
+    const res = await revokeSession(
+      { userId: TARGET_USER_ID, sessionId: SESSION_A },
+      sessionHeaders({ role: 'admin' })
+    );
+
+    expect(res.status).toBe(404);
+    expect(deleteSessionForUser).toHaveBeenCalledWith(
+      getDbStub(),
+      SESSION_A,
+      TARGET_USER_ID
+    );
+    expect(writeAudit).not.toHaveBeenCalled();
+  });
+
+  it('reports repeated revocation consistently: first success, then 404', async () => {
+    vi.mocked(deleteSessionForUser)
+      .mockResolvedValueOnce(adminSessionRow(SESSION_A, TARGET_USER_ID, 'victim-session-token'))
+      .mockResolvedValueOnce(null);
+
+    const first = await revokeSession(
+      { userId: TARGET_USER_ID, sessionId: SESSION_A },
+      sessionHeaders({ role: 'admin' })
+    );
+    const second = await revokeSession(
+      { userId: TARGET_USER_ID, sessionId: SESSION_A },
+      sessionHeaders({ role: 'admin' })
+    );
+
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(404);
+    expect(writeAudit).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows an admin to revoke their own current session, which then stops authenticating', async () => {
+    vi.mocked(deleteSessionForUser).mockResolvedValueOnce(
+      adminSessionRow(TEST_SESSION.id, TEST_USER.id, TEST_SESSION.token)
     );
 
     const res = await revokeSession(
-      { token: 'victim-session-token' },
+      { userId: TEST_USER.id, sessionId: TEST_SESSION.id },
+      sessionHeaders({ role: 'admin' })
+    );
+
+    expect(res.status).toBe(200);
+    expect(deleteSessionForUser).toHaveBeenCalledWith(
+      getDbStub(),
+      TEST_SESSION.id,
+      TEST_USER.id
+    );
+
+    // The DB row is authoritative; a stale cookie no longer authenticates.
+    vi.mocked(getAuthStub().api.getSession).mockResolvedValue(null);
+    expect((await me(sessionHeaders({ role: 'admin' }))).status).toBe(401);
+  });
+
+  it('maps a database failure to the generic 500', async () => {
+    vi.mocked(deleteSessionForUser).mockRejectedValueOnce(
+      new Error('neon connection refused')
+    );
+
+    const res = await revokeSession(
+      { userId: TARGET_USER_ID, sessionId: SESSION_A },
       sessionHeaders({ role: 'admin' })
     );
 
     expect(res.status).toBe(500);
     const body = await readJson<ApiErrorBody>(res);
     expect(body.error.code).toBe('INTERNAL_SERVER_ERROR');
-    expect(JSON.stringify(body)).not.toContain('provider unavailable');
+    expect(JSON.stringify(body)).not.toContain('neon connection refused');
+    expect(writeAudit).not.toHaveBeenCalled();
   });
 });
 
@@ -1249,41 +1632,163 @@ describe('POST /api/v1/auth/revoke-session', () => {
 // ---------------------------------------------------------------------------
 
 describe('GET /api/v1/auth/sessions', () => {
-  it('returns the provider session listing verbatim for admins', async () => {
-    const res = await listSessions(sessionHeaders({ role: 'admin' }));
+  const publicRow = (id: string, userAgent: string | null = null) => ({
+    id,
+    userId: TARGET_USER_ID,
+    createdAt: '2026-01-02T03:04:05.000Z',
+    updatedAt: '2026-01-02T03:04:05.000Z',
+    expiresAt: '2026-01-02T03:04:05.000Z',
+    ipAddress: null,
+    userAgent,
+  });
+
+  it('lists only the requested user’s DB sessions without exposing tokens', async () => {
+    vi.mocked(getUserById).mockResolvedValueOnce({ id: TARGET_USER_ID } as never);
+    vi.mocked(listSessionsForUserPage).mockResolvedValueOnce({
+      rows: [
+        adminSessionRow(SESSION_A, TARGET_USER_ID, 'listed-session-token'),
+        adminSessionRow(SESSION_B, TARGET_USER_ID, 'another-listed-token', {
+          userAgent: 'vitest',
+        }),
+      ],
+      total: 2,
+    });
+
+    const res = await listSessions(TARGET_USER_ID, sessionHeaders({ role: 'admin' }));
 
     expect(res.status).toBe(200);
-    const body = await readJson<{ sessions: unknown[] }>(res);
-    expect(body.sessions).toEqual(PROVIDER_LISTED_SESSIONS);
-    expect(getAuthStub().api.listSessions).toHaveBeenCalledTimes(1);
-    expect(getAuthStub().api.listSessions.mock.calls[0][0]).toEqual({
-      headers: expect.any(Headers),
+    const body = await readJson<{
+      sessions: Array<Record<string, unknown>>;
+      page: number;
+      pageSize: number;
+      total: number;
+    }>(res);
+    expect(body).toEqual({
+      sessions: [publicRow(SESSION_A), publicRow(SESSION_B, 'vitest')],
+      page: 1,
+      pageSize: 20,
+      total: 2,
+    });
+    for (const session of body.sessions) expect(session).not.toHaveProperty('token');
+    expect(JSON.stringify(body)).not.toContain('listed-session-token');
+    expect(JSON.stringify(body)).not.toContain('another-listed-token');
+    expect(getUserById).toHaveBeenCalledWith(getDbStub(), TARGET_USER_ID);
+    expect(listSessionsForUserPage).toHaveBeenCalledWith(
+      getDbStub(),
+      TARGET_USER_ID,
+      { limit: 20, offset: 0 }
+    );
+  });
+
+  it('supports bounded pagination for a target user', async () => {
+    vi.mocked(getUserById).mockResolvedValueOnce({ id: TARGET_USER_ID } as never);
+    vi.mocked(listSessionsForUserPage).mockResolvedValueOnce({
+      rows: [adminSessionRow(SESSION_C, TARGET_USER_ID, 'page-two-token')],
+      total: 21,
+    });
+
+    const res = await listSessions(TARGET_USER_ID, sessionHeaders({ role: 'admin' }), {
+      page: '2',
+      pageSize: '10',
+    });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      sessions: [publicRow(SESSION_C)],
+      page: 2,
+      pageSize: 10,
+      total: 21,
+    });
+    expect(listSessionsForUserPage).toHaveBeenCalledWith(
+      getDbStub(),
+      TARGET_USER_ID,
+      { limit: 10, offset: 10 }
+    );
+  });
+
+  it('returns an empty list for an existing user with no active sessions', async () => {
+    vi.mocked(getUserById).mockResolvedValueOnce({ id: TARGET_USER_ID } as never);
+
+    const res = await listSessions(TARGET_USER_ID, sessionHeaders({ role: 'admin' }));
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      sessions: [],
+      page: 1,
+      pageSize: 20,
+      total: 0,
     });
   });
 
-  it('denies non-admins before the provider is contacted', async () => {
-    const res = await listSessions(sessionHeaders());
+  it('returns 404 for a missing target user without querying sessions', async () => {
+    vi.mocked(getUserById).mockResolvedValueOnce(null as never);
+
+    const res = await listSessions(TARGET_USER_ID, sessionHeaders({ role: 'admin' }));
+
+    expect(res.status).toBe(404);
+    expect((await readJson<ApiErrorBody>(res)).error).toEqual({
+      code: 'NOT_FOUND',
+      message: 'User not found',
+      requestId: expect.stringMatching(UUID_V4),
+    });
+    expect(listSessionsForUserPage).not.toHaveBeenCalled();
+  });
+
+  it('denies non-admins before user or session lookup', async () => {
+    const res = await listSessions(TARGET_USER_ID, sessionHeaders());
 
     expect(res.status).toBe(403);
-    expect(getAuthStub().api.listSessions).not.toHaveBeenCalled();
+    expect(getUserById).not.toHaveBeenCalled();
+    expect(listSessionsForUserPage).not.toHaveBeenCalled();
   });
 
   it('requires authentication', async () => {
-    const res = await listSessions();
+    const res = await listSessions(TARGET_USER_ID);
 
     expect(res.status).toBe(401);
-    expect(getAuthStub().api.listSessions).not.toHaveBeenCalled();
+    expect(getUserById).not.toHaveBeenCalled();
+    expect(listSessionsForUserPage).not.toHaveBeenCalled();
   });
 
-  it('maps a provider failure to the generic 500', async () => {
-    vi.mocked(getAuthStub().api.listSessions).mockRejectedValueOnce(
-      new Error('provider unavailable')
+  it('requires a valid target userId and caps pageSize', async () => {
+    const missing = await app.request('/api/v1/auth/sessions', {
+      headers: sessionHeaders({ role: 'admin' }),
+    });
+    const invalid = await listSessions('not-a-uuid', sessionHeaders({ role: 'admin' }));
+    const oversized = await listSessions(TARGET_USER_ID, sessionHeaders({ role: 'admin' }), {
+      pageSize: '101',
+    });
+
+    expect(missing.status).toBe(400);
+    expect(invalid.status).toBe(400);
+    expect(oversized.status).toBe(400);
+    expect(getUserById).not.toHaveBeenCalled();
+    expect(listSessionsForUserPage).not.toHaveBeenCalled();
+  });
+
+  it('maps a database failure to the generic 500', async () => {
+    vi.mocked(getUserById).mockResolvedValueOnce({ id: TARGET_USER_ID } as never);
+    vi.mocked(listSessionsForUserPage).mockRejectedValueOnce(
+      new Error('neon connection refused')
     );
 
-    const res = await listSessions(sessionHeaders({ role: 'admin' }));
+    const res = await listSessions(TARGET_USER_ID, sessionHeaders({ role: 'admin' }));
 
     expect(res.status).toBe(500);
-    expect((await readJson<ApiErrorBody>(res)).error.code).toBe('INTERNAL_SERVER_ERROR');
+    const body = await readJson<ApiErrorBody>(res);
+    expect(body.error.code).toBe('INTERNAL_SERVER_ERROR');
+    expect(JSON.stringify(body)).not.toContain('neon connection refused');
+  });
+
+  it('fails closed when the database context is unavailable', async () => {
+    vi.mocked(createDbClient).mockReturnValueOnce(undefined as never);
+
+    const res = await listSessions(TARGET_USER_ID, sessionHeaders({ role: 'admin' }));
+
+    expect(res.status).toBe(503);
+    expect((await readJson<ApiErrorBody>(res)).error.code).toBe('AUTH_UNAVAILABLE');
+    expect(getUserById).not.toHaveBeenCalled();
+    expect(listSessionsForUserPage).not.toHaveBeenCalled();
   });
 });
 
@@ -1308,20 +1813,28 @@ describe('disabled-account enforcement (requireAuth)', () => {
     });
   });
 
-  it('fails open when the disabled lookup throws (F3)', async () => {
+  it('fails closed when the disabled lookup throws (F3)', async () => {
     vi.mocked(isUserDisabled).mockRejectedValueOnce(new Error('neon connection refused'));
 
     const res = await me(sessionHeaders());
 
-    expect(res.status).toBe(200); // F3: authenticated access is granted on lookup failure
+    expect(res.status).toBe(503);
+    expect(await readJson<ApiErrorBody>(res)).toEqual({
+      error: {
+        code: 'AUTH_UNAVAILABLE',
+        message: 'Authentication temporarily unavailable',
+        requestId: expect.stringMatching(UUID_V4),
+      },
+    });
   });
 
-  it('skips the disabled lookup when the database context is unavailable', async () => {
+  it('fails closed when the database context is unavailable', async () => {
     vi.mocked(createDbClient).mockReturnValueOnce(undefined as never);
 
     const res = await me(sessionHeaders());
 
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(503);
+    expect((await readJson<ApiErrorBody>(res)).error.code).toBe('AUTH_UNAVAILABLE');
     expect(isUserDisabled).not.toHaveBeenCalled();
   });
 
@@ -1333,5 +1846,40 @@ describe('disabled-account enforcement (requireAuth)', () => {
 
     vi.mocked(isUserDisabled).mockResolvedValue(false);
     expect((await me(sessionHeaders())).status).toBe(200);
+  });
+});
+
+describe('session revocation and current authorization', () => {
+  it('rejects a session immediately once the provider no longer recognizes it', async () => {
+    expect((await me(sessionHeaders())).status).toBe(200);
+
+    vi.mocked(getAuthStub().api.getSession).mockResolvedValue(null);
+
+    const res = await me(sessionHeaders());
+
+    expect(res.status).toBe(401);
+    expect((await readJson<ApiErrorBody>(res)).error.code).toBe('UNAUTHENTICATED');
+  });
+
+  it('returns the current provider role on every request', async () => {
+    const before = await me(sessionHeaders({ role: 'student' }));
+    expect((await readJson<{ user: { role: string } }>(before)).user.role).toBe('student');
+
+    const after = await me(sessionHeaders({ role: 'admin' }));
+    expect((await readJson<{ user: { role: string } }>(after)).user.role).toBe('admin');
+  });
+
+  it('denies an admin-only route immediately after demotion', async () => {
+    vi.mocked(getUserById).mockResolvedValueOnce({ id: TARGET_USER_ID } as never);
+    expect(
+      (await listSessions(TARGET_USER_ID, sessionHeaders({ role: 'admin' }))).status
+    ).toBe(200);
+
+    const demoted = await listSessions(TARGET_USER_ID, sessionHeaders({ role: 'student' }));
+
+    expect(demoted.status).toBe(403);
+    expect((await readJson<ApiErrorBody>(demoted)).error.code).toBe('FORBIDDEN');
+    expect(getUserById).toHaveBeenCalledTimes(1);
+    expect(listSessionsForUserPage).toHaveBeenCalledTimes(1);
   });
 });

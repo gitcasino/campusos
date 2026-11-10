@@ -137,7 +137,7 @@ export function createAcademicRoutes() {
   });
 
   // Faculty-subject assignments --------------------------------------------
-  routes.get('/faculty-subjects', async (c) => {
+  routes.get('/faculty-subjects', requireRole('admin', 'faculty'), async (c) => {
     const ctx = ctxFor(c);
     const query = queryFor(c);
     const filter: { facultyId?: string; subjectId?: string } = {
@@ -217,7 +217,7 @@ export function createScheduleRoutes() {
     } else if (user.role === 'faculty') {
       const facultyId = await scopeLib.facultyIdForUser(ctx.db, user.id);
       if (!facultyId) return c.json({ data: [], total: 0, page: 1, pageSize: query.pageSize });
-      filter = { ...filter, facultyId: c.req.query('facultyId') === undefined ? facultyId : filter.facultyId };
+      filter = { ...filter, facultyId };
     }
 
     return c.json(await schedule.listTimetable(ctx, query, filter));

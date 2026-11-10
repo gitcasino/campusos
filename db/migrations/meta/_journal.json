@@ -15,6 +15,13 @@
       "when": 1793064388441,
       "tag": "0001_cooing_shockwave",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1794212574894,
+      "tag": "0002_breezy_the_enforcers",
+      "breakpoints": true
     }
   ]
 }

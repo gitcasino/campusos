@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Seed result references use studentKey, not credentials"
+paths = ['''^db/scripts/seed\.ts$''']
+regexTarget = "line"
+regexes = ['''studentKey: '[a-z]+', subject: '[a-z0-9]+', type: '(exam|quiz)',''']

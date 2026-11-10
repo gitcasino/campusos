@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { faculty, student, user } from '@campusos/db';
 import {
   deleteSessionById,
+  deleteSessionForUser,
   deleteSessionsForUser,
   deleteUserById,
   findSessionForUser,
@@ -14,6 +15,7 @@ import {
   insertUserWithCredential,
   isUserDisabled,
   listSessionsForUser,
+  listSessionsForUserPage,
   setUserDisabled,
   updateFacultyProfileFields,
   updateStudentProfileFields,
@@ -142,6 +144,61 @@ describe('listSessionsForUser', () => {
   });
 });
 
+describe('listSessionsForUserPage', () => {
+  it('returns one bounded page of active sessions plus the total count', async () => {
+    const created = new Date('2026-01-01T00:00:00.000Z');
+    const updated = new Date('2026-02-01T00:00:00.000Z');
+    const expires = new Date('2026-12-31T00:00:00.000Z');
+    const { db, queries } = createRecordingDb([
+      [oneRow('s3', 'tok-3', 'u1', created, updated, expires, null, null)],
+      [oneRow('7')],
+    ]);
+
+    const result = await listSessionsForUserPage(db, 'u1', { limit: 10, offset: 20 });
+
+    expect(result).toEqual({
+      rows: [
+        {
+          id: 's3',
+          token: 'tok-3',
+          userId: 'u1',
+          createdAt: created,
+          updatedAt: updated,
+          expiresAt: expires,
+          ipAddress: null,
+          userAgent: null,
+        },
+      ],
+      total: 7,
+    });
+    expect(queries).toHaveLength(2);
+    expect(queries[0].sql).toContain('from "session"');
+    expect(queries[0].sql).toContain('where ("session"."user_id" = $1 and "session"."expires_at" > $2)');
+    expect(queries[0].sql).toContain('order by "session"."updated_at" desc');
+    expect(queries[0].sql).toContain('limit $3');
+    expect(queries[0].sql).toContain('offset $4');
+    expect(queries[0].params).toEqual([
+      'u1',
+      expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+      10,
+      20,
+    ]);
+    expect(queries[1].sql).toContain('count(*)');
+    expect(queries[1].sql).toContain('where ("session"."user_id" = $1 and "session"."expires_at" > $2)');
+    expect(queries[1].params).toEqual([
+      'u1',
+      expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+    ]);
+  });
+
+  it('returns an empty page when the target user has no active sessions', async () => {
+    const { db } = createRecordingDb([[], [oneRow('0')]]);
+    await expect(
+      listSessionsForUserPage(db, 'u1', { limit: 20, offset: 0 })
+    ).resolves.toEqual({ rows: [], total: 0 });
+  });
+});
+
 describe('findSessionForUser', () => {
   it('returns the session scoped to both session id and user id', async () => {
     const expires = new Date('2026-12-31T00:00:00.000Z');
@@ -176,6 +233,39 @@ describe('deleteSessionById', () => {
     expect(queries).toHaveLength(1);
     expect(queries[0].sql).toContain('delete from "session" where "session"."id" = $1');
     expect(queries[0].params).toEqual(['s1']);
+  });
+});
+
+describe('deleteSessionForUser', () => {
+  it('deletes by session id and user id and returns the deleted row', async () => {
+    const expires = new Date('2026-12-31T00:00:00.000Z');
+    const { db, queries } = createRecordingDb([
+      [oneRow('s1', 'tok-1', 'u1', createdAt, updatedAt, expires, '127.0.0.1', 'vitest')],
+    ]);
+
+    const deleted = await deleteSessionForUser(db, 's1', 'u1');
+
+    expect(deleted).toEqual({
+      id: 's1',
+      token: 'tok-1',
+      userId: 'u1',
+      createdAt,
+      updatedAt,
+      expiresAt: expires,
+      ipAddress: '127.0.0.1',
+      userAgent: 'vitest',
+    });
+    expect(queries).toHaveLength(1);
+    expect(queries[0].sql).toContain('delete from "session"');
+    expect(queries[0].sql).toContain('where ("session"."id" = $1 and "session"."user_id" = $2)');
+    expect(queries[0].sql).toContain('returning "id", "token", "user_id", "created_at", "updated_at", "expires_at", "ip_address", "user_agent"');
+    expect(queries[0].params).toEqual(['s1', 'u1']);
+  });
+
+  it('returns null when no session matches both the id and user id', async () => {
+    const { db, queries } = createRecordingDb([[]]);
+    await expect(deleteSessionForUser(db, 's1', 'other')).resolves.toBeNull();
+    expect(queries[0].params).toEqual(['s1', 'other']);
   });
 });
 
