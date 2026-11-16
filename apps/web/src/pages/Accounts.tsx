@@ -100,7 +100,7 @@ export function AccountsPage() {
   }
 
   return (
-    <main className="main-content" id="mainContent">
+    <div className="page-content" id="mainContent">
       <PageHeader
         title="Accounts"
         subtitle="User accounts and their roles. Every change here is an authorized, audited server action."
@@ -272,6 +272,6 @@ export function AccountsPage() {
           </button>
         </div>
       </Modal>
-    </main>
+    </div>
   );
 }

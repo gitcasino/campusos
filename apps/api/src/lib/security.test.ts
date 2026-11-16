@@ -70,9 +70,11 @@ describe('runtime origins', () => {
     expect(corsOrigins({ APP_ENV: 'production' })).toEqual([]);
   });
 
-  it('keeps the localhost development fallback outside production', () => {
+  it('keeps every supported localhost development origin outside production', () => {
     expect(corsOrigins({ APP_ENV: 'development' })).toEqual([
       'http://localhost:5173',
+      'http://localhost:5174',
+      'http://localhost:4173',
     ]);
   });
 });
@@ -84,6 +86,7 @@ describe('auth trusted origins', () => {
     ).toEqual([
       'https://app.example',
       'http://localhost:5173',
+      'http://localhost:5174',
       'http://localhost:4173',
     ]);
   });

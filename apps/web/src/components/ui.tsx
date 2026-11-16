@@ -1,6 +1,5 @@
 // Shared CRUD/list-building blocks used by the domain pages.
-// Built exclusively from template-faithful classes (glass-card, table-card,
-// btn-primary etc.) plus the CampusOS feature layer in campusos.css.
+// Built from the shared CampusOS surface-card, table, form and button classes.
 
 import type { ReactNode } from 'react';
 import { ApiError } from '../api/client';
@@ -30,11 +29,36 @@ export interface Column<T> {
   render: (row: T) => ReactNode;
 }
 
-export function TableCard<T>({ title, columns, rows, empty }: { title: string; columns: Array<Column<T>>; rows: T[]; empty?: string }) {
+export function TableCard<T>({
+  title,
+  subtitle,
+  icon,
+  iconTone = 'primary',
+  action,
+  columns,
+  rows,
+  empty,
+}: {
+  title: string;
+  subtitle?: string;
+  icon?: ReactNode;
+  iconTone?: 'primary' | 'secondary';
+  action?: ReactNode;
+  columns: Array<Column<T>>;
+  rows: T[];
+  empty?: string;
+}) {
   return (
-    <div className="glass-card table-card">
+    <div className="surface-card table-card">
       <div className="card-header">
-        <h2 className="card-title">{title}</h2>
+        <div className="card-header-lead">
+          {icon ? <span className={`card-header-icon ${iconTone}`}>{icon}</span> : null}
+          <div>
+            <h2 className="card-title">{title}</h2>
+            {subtitle ? <p className="card-subtitle">{subtitle}</p> : null}
+          </div>
+        </div>
+        {action ? <div className="card-header-action">{action}</div> : null}
       </div>
       <div className="table-wrapper">
         <table>
@@ -200,7 +224,7 @@ export function Modal({ title, open, onClose, children }: { title: string; open:
   if (!open) return null;
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="glass-card modal-card" role="dialog" aria-modal="true" aria-label={title} onClick={(event) => event.stopPropagation()}>
+      <div className="surface-card modal-card" role="dialog" aria-modal="true" aria-label={title} onClick={(event) => event.stopPropagation()}>
         <div className="modal-header">
           <h2 className="modal-title">{title}</h2>
           <button type="button" className="modal-close" onClick={onClose} aria-label="Close dialog">

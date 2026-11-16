@@ -95,7 +95,7 @@ export function TimetablePage() {
   }
 
   return (
-    <main className="main-content" id="mainContent">
+    <div className="page-content" id="mainContent">
       <PageHeader
         title="Timetable"
         subtitle={isAdmin ? 'Weekly class schedule. Overlapping cohort, faculty or room bookings are rejected by the scheduler.' : 'Your published weekly class schedule.'}
@@ -166,6 +166,6 @@ export function TimetablePage() {
           submitLabel={modal?.mode === 'edit' ? 'Save changes' : 'Create slot'}
         />
       </Modal>
-    </main>
+    </div>
   );
 }

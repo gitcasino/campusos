@@ -118,7 +118,7 @@ export function StudentsPage({ managed }: StudentsProps) {
   }
 
   return (
-    <main className="main-content" id="mainContent">
+    <div className="page-content" id="mainContent">
       <PageHeader
         title="Students"
         subtitle={isAdmin ? 'Create, edit and archive student records. Archival keeps academic history intact.' : 'Student roster view.'}
@@ -209,6 +209,6 @@ export function StudentsPage({ managed }: StudentsProps) {
           submitLabel={modal?.mode === 'edit' ? 'Save changes' : 'Create student'}
         />
       </Modal>
-    </main>
+    </div>
   );
 }

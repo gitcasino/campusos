@@ -88,7 +88,7 @@ export function NotesPage() {
   }
 
   return (
-    <main className="main-content" id="mainContent">
+    <div className="page-content" id="mainContent">
       <PageHeader
         title="Notes"
         subtitle={isManager ? 'Study material starts as a draft; publishing shares it with the cohort.' : 'Published study material for your cohort.'}
@@ -178,6 +178,6 @@ export function NotesPage() {
           />
         ) : null}
       </Modal>
-    </main>
+    </div>
   );
 }

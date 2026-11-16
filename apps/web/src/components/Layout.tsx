@@ -214,11 +214,8 @@ const ROUTE_META: Record<string, RouteMeta> = {
 const FALLBACK_META: RouteMeta = { title: 'Dashboard Overview' };
 
 /**
- * Template dashboard shell (template/index.html):
- * fixed glass sidebar + .main-content offset by --sidebar-width, animated
- * background with floating orbs, mobile menu toggle and site footer.
- * The navbar content is declared per-route so inner pages get the same
- * page-title/breadcrumb composition as the template.
+ * Application shell: a fixed white sidebar, a sticky utility bar and a
+ * white-dominant content canvas. The navbar context is declared per route.
  */
 export function Layout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -243,27 +240,56 @@ export function Layout() {
     return () => document.removeEventListener('click', handleClickOutside);
   }, []);
 
+  // Drawer behavior only: lock the page behind it, close on Escape, and
+  // release the lock if the viewport grows back to the desktop shell.
+  useEffect(() => {
+    document.body.classList.toggle('menu-open', sidebarOpen);
+    const desktop = window.matchMedia('(min-width: 1081px)');
+    function handleChange(event: MediaQueryListEvent) {
+      if (event.matches) setSidebarOpen(false);
+    }
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') setSidebarOpen(false);
+    }
+    desktop.addEventListener('change', handleChange);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.body.classList.remove('menu-open');
+      desktop.removeEventListener('change', handleChange);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [sidebarOpen]);
+
   return (
     <>
-      {/* Animated Background (template/index.html) */}
-      <div className="background" />
-      <div className="orb orb-1" />
-      <div className="orb orb-2" />
-      <div className="orb orb-3" />
-
       <div className="dashboard">
         <Sidebar isOpen={sidebarOpen} onClose={() => setSidebarOpen(false)} />
 
         <main className="main-content">
           <Navbar title={meta.title} breadcrumb={meta.breadcrumb} searchPlaceholder={meta.searchPlaceholder} />
           <Outlet />
+          <footer className="site-footer">
+            <p>Copyright © 2026 CampusOS · College Management System</p>
+          </footer>
         </main>
       </div>
 
+      {sidebarOpen ? (
+        <button
+          type="button"
+          className="sidebar-backdrop"
+          aria-label="Close navigation menu"
+          onClick={() => setSidebarOpen(false)}
+        />
+      ) : null}
+
       {/* Mobile Menu Toggle */}
       <button
+        type="button"
         className="mobile-menu-toggle"
-        aria-label="Open navigation menu"
+        aria-label={sidebarOpen ? 'Close navigation menu' : 'Open navigation menu'}
+        aria-expanded={sidebarOpen}
+        aria-controls="sidebar"
         onClick={() => setSidebarOpen((open) => !open)}
       >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
@@ -272,11 +298,6 @@ export function Layout() {
           <line x1="3" y1="18" x2="21" y2="18" />
         </svg>
       </button>
-
-      {/* Footer */}
-      <footer className="site-footer">
-        <p>Copyright © 2026 CampusOS · College Management System</p>
-      </footer>
     </>
   );
 }

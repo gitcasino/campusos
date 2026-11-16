@@ -299,7 +299,7 @@ function AssistantChat({ user }: { user: ChatUser | null }) {
       : ['Which students owe fees?', 'Search student Aarav', 'What programs do we run?', 'Summarize outstanding fees'];
 
   return (
-    <div className="glass-card chat-card">
+    <div className="surface-card chat-card">
       <div className="chat-log" ref={logRef} onScroll={handleLogScroll}>
         {turns.length === 0 ? (
           <div className="chat-empty">
@@ -352,13 +352,13 @@ export function AssistantPage() {
   const { user } = useAuth();
 
   return (
-    <main className="main-content" id="mainContent">
+    <div className="page-content" id="mainContent">
       <PageHeader
         title="Campus Assistant"
         subtitle="A casual, context-aware companion — grounded strictly in CampusOS data you are authorized to see. It can chat about anything, but college facts come only from your records."
       />
       {/* Keyed by account: switching users remounts and reloads stored turns. */}
       <AssistantChat key={user?.id ?? 'anon'} user={user} />
-    </main>
+    </div>
   );
 }

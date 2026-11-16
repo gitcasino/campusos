@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { ThemeToggle } from './ThemeToggle';
+import { Link, useNavigate } from 'react-router-dom';
 import { get } from '../api/client';
 import type { SearchRow } from '../api/types';
 
@@ -12,8 +11,8 @@ interface NavbarProps {
 }
 
 /**
- * Top navbar: page title (optionally wrapped in a .page-header breadcrumb),
- * search box and the theme toggle.
+ * Top utility bar: workspace context/breadcrumb, global search, and the
+ * circulars notification shortcut.
  *
  * The search box is wired to GET /api/v1/ops/search (role-scoped results,
  * debounced) with a keyboard-navigable result popover.
@@ -103,9 +102,9 @@ export function Navbar({ title, breadcrumb, searchPlaceholder = 'Search anything
 
   return (
     <nav className="navbar">
-      <div className="page-header">
-        <h1 className="page-title">{title}</h1>
-        {breadcrumb && <div className="page-breadcrumb">{breadcrumb}</div>}
+      <div className="navbar-context">
+        <span className="navbar-eyebrow">CampusOS Workspace</span>
+        {breadcrumb ? <div className="page-breadcrumb">{breadcrumb}</div> : <span className="navbar-section">{title}</span>}
       </div>
 
       <div className="navbar-right">
@@ -149,8 +148,8 @@ export function Navbar({ title, breadcrumb, searchPlaceholder = 'Search anything
                     role="option"
                     aria-selected={index === activeIndex}
                     onMouseDown={(event) => {
-                      // mousedown beats the outside-click blur; the row
-                      // still needs to navigate.
+                      // mousedown beats the outside-click handler; the
+                      // row still needs to navigate.
                       event.preventDefault();
                       goTo(result);
                     }}
@@ -164,7 +163,15 @@ export function Navbar({ title, breadcrumb, searchPlaceholder = 'Search anything
             </ul>
           ) : null}
         </div>
-        <ThemeToggle variant="navbar" />
+
+        <div className="navbar-actions">
+          <Link className="navbar-action" to="/circulars" aria-label="View circulars" title="Circulars">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+              <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+            </svg>
+          </Link>
+        </div>
       </div>
     </nav>
   );

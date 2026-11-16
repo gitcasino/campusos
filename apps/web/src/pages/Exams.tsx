@@ -83,7 +83,7 @@ export function ExamsPage() {
   }
 
   return (
-    <main className="main-content" id="mainContent">
+    <div className="page-content" id="mainContent">
       <PageHeader
         title="Exams"
         subtitle={isAdmin ? 'Draft exam entries first; publishing makes them visible to the affected cohort.' : 'Your published exam schedule.'}
@@ -155,6 +155,6 @@ export function ExamsPage() {
           submitLabel={modal?.mode === 'edit' ? 'Save changes' : 'Create exam (draft)'}
         />
       </Modal>
-    </main>
+    </div>
   );
 }

@@ -77,7 +77,7 @@ export function OfferingsPage({ tab }: { tab: OfferingsTab }) {
   }
 
   return (
-    <main className="main-content" id="mainContent">
+    <div className="page-content" id="mainContent">
       <PageHeader
         title={isOfferings ? 'Subject Offerings' : 'Faculty–Subject Assignments'}
         subtitle={isOfferings ? 'Which subject runs for which program and semester. The basis of timetables, results and notes scope.' : 'Which faculty member teaches which subject. Gates faculty-only features.'}
@@ -150,7 +150,7 @@ export function OfferingsPage({ tab }: { tab: OfferingsTab }) {
           submitLabel={isOfferings ? 'Create offering' : 'Create assignment'}
         />
       </Modal>
-    </main>
+    </div>
   );
 }
 

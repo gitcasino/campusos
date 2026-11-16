@@ -118,7 +118,7 @@ export function CatalogPage({ tab }: { tab: CatalogTab }) {
   ];
 
   return (
-    <main className="main-content" id="mainContent">
+    <div className="page-content" id="mainContent">
       <PageHeader
         title={title}
         subtitle={isAdmin ? 'Programs and subjects are archived rather than deleted so historical references stay valid.' : 'Catalog view.'}
@@ -155,7 +155,7 @@ export function CatalogPage({ tab }: { tab: CatalogTab }) {
           submitLabel={modal?.mode === 'edit' ? 'Save changes' : 'Create'}
         />
       </Modal>
-    </main>
+    </div>
   );
 }
 

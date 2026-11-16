@@ -6,7 +6,11 @@ export type SecurityEnv = {
   VERCEL?: string;
 };
 
-const LOCAL_DEV_ORIGINS = ['http://localhost:5173', 'http://localhost:4173'];
+const LOCAL_DEV_ORIGINS = [
+  'http://localhost:5173',
+  'http://localhost:5174',
+  'http://localhost:4173',
+];
 const LOOPBACK_HOSTNAMES = new Set([
   'localhost',
   '127.0.0.1',
@@ -86,8 +90,11 @@ export function corsOrigins(
   isProduction = isProductionRuntime(env)
 ): string[] {
   const configured = runtimeOrigins(env, isProduction);
-  if (configured.length > 0) return configured;
-  return isProduction ? [] : ['http://localhost:5173'];
+  if (isProduction) return configured;
+  return normalizeOrigins(
+    [...configured, ...LOCAL_DEV_ORIGINS],
+    isProduction
+  );
 }
 
 export function authTrustedOrigins(

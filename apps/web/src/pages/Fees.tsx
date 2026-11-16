@@ -99,7 +99,7 @@ export function FeesPage() {
   }
 
   return (
-    <main className="main-content" id="mainContent">
+    <div className="page-content" id="mainContent">
       <PageHeader
         title="Fees"
         subtitle={
@@ -191,7 +191,7 @@ export function FeesPage() {
           />
         ) : null}
       </Modal>
-    </main>
+    </div>
   );
 }
 

@@ -1,11 +1,7 @@
 /*
- * CampusOS global stylesheet entry.
- * 1) template.css  — the TemplateMo 607 Glass Admin stylesheet (visual source
- *    of truth), ported verbatim with CampusOS brand color values.
- * 2) campusos.css  — CampusOS brand layer (logo assets, sample-data chips,
- *    auth feedback states, accessibility).
+ * CampusOS global stylesheet entry — one light-only design system.
+ * Burgundy is the primary accent, deep slate-blue the secondary.
  */
 
 @import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=Space+Mono:wght@400;700&display=swap');
-@import './styles/template.css';
-@import './styles/campusos.css';
+@import './styles/app.css';

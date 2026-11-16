@@ -77,7 +77,7 @@ export function FacultyPage() {
   }
 
   return (
-    <main className="main-content" id="mainContent">
+    <div className="page-content" id="mainContent">
       <PageHeader
         title="Faculty"
         subtitle={isAdmin ? 'Create and maintain faculty profiles. Each profile must be linked to a user account.' : 'Teaching staff directory.'}
@@ -149,7 +149,7 @@ export function FacultyPage() {
           submitLabel={modal?.mode === 'edit' ? 'Save changes' : 'Create faculty profile'}
         />
       </Modal>
-    </main>
+    </div>
   );
 }
 

@@ -9,7 +9,7 @@ export function AuditPage() {
   const audit = useResource<AuditEvent>('/api/v1/ops/audit');
 
   return (
-    <main className="main-content" id="mainContent">
+    <div className="page-content" id="mainContent">
       <PageHeader title="Audit" subtitle="Chronological record of who did what. Entry writes never block the action itself." />
 
       <LoadingBar show={audit.loading} />
@@ -22,7 +22,7 @@ export function AuditPage() {
           { header: 'Time', render: (r) => new Date(r.createdAt).toLocaleString() },
           { header: 'Actor', render: (r) => r.actorName ?? r.actorUserId ?? 'system' },
           { header: 'Action', render: (r) => <span className="code-cell">{r.action}</span> },
-          { header: 'Resource', render: (r) => `${r.resourceType}:${r.resourceId.slice(0, 8)}…` },
+          { header: 'Resource', render: (r) => (r.resourceId ? `${r.resourceType}:${r.resourceId.slice(0, 8)}…` : r.resourceType) },
           {
             header: 'Metadata',
             render: (r) => (
@@ -35,6 +35,6 @@ export function AuditPage() {
       />
 
       <Pagination page={audit.page} pageSize={audit.pageSize} total={audit.total} onPage={audit.setPage} onPageSize={audit.setPageSize} />
-    </main>
+    </div>
   );
 }

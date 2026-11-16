@@ -90,7 +90,7 @@ export function CircularsPage() {
   }
 
   return (
-    <main className="main-content" id="mainContent">
+    <div className="page-content" id="mainContent">
       <PageHeader
         title="Circulars"
         subtitle={isAdmin ? 'Notices run draft → publish → archive; expired ones stop appearing automatically.' : 'Current notices from the administration.'}
@@ -175,6 +175,6 @@ export function CircularsPage() {
           />
         ) : null}
       </Modal>
-    </main>
+    </div>
   );
 }

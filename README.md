@@ -1,6 +1,6 @@
 # CampusOS
 
-[![License](https://img.shields.io/badge/license-proprietary-lightgrey)](./LICENSE.md)
+[![License](https://img.shields.io/badge/license-proprietary-lightgrey)](./LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![React](https://img.shields.io/badge/React-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![Vite](https://img.shields.io/badge/Vite-646CFF?logo=vite&logoColor=white)](https://vite.dev/)
@@ -11,37 +11,70 @@
 
 ## Introduction
 
-CampusOS is a student-focused college management system. The current product is **student-facing**: students register, log in, and manage their academic life from one place. Admin and faculty tooling exists only to maintain the data students see.
+CampusOS is a full-stack college management system for administrators, faculty,
+and students. Each role signs in to a shared application with a role-specific
+dashboard, navigation, and permissions. Students can manage their own academic
+records and submissions; faculty can manage teaching content and grades for
+assigned subjects; administrators can manage institutional data, accounts,
+reports, and the audit trail.
 
-Full requirements live in [spec.md](./spec.md).
+All records are stored in PostgreSQL, authorization is enforced by the API, and
+the frontend never receives database or provider credentials. The engineering
+requirements and current system contract live in [spec.md](./spec.md).
 
 ## Features
 
-- **Registration and login** — student sign-up with email/password sessions
-- **Dashboard** — fees, recent results, and campus activity at a glance
-- **Timetable** — weekly class schedule for the student's cohort
-- **Exams** — published date sheet and venues
-- **Results** — published marks with grades per subject
-- **Notes** — subject study material published by faculty
-- **Assignments** — coursework with due dates
-- **Submissions** — submit work, receive marks and feedback, get returned items
-- **Fees** — fee records with amounts, due dates, and payment status
-- **Circulars** — campus notices
-- **Profile management** — view and update personal details
-- **Session management** — active sessions list with per-session revocation
-- **Navbar search** — global search across the student's content
-- **AI assistant** *(optional)* — grounded Q&A via OpenRouter when configured
+### Shared
+
+- **Authentication** — email/password login, logout, 7-day server-side
+  sessions, password changes, and per-session revocation
+- **Role-aware dashboards** — institutional metrics for admins, teaching scope
+  and pending work for faculty, fees and results for students
+- **Global search** — role-scoped results for students, faculty, programs,
+  subjects, assignments, notes, and circulars
+- **Profile and settings** — personal details, password, and active sessions
+- **Campus Assistant** *(optional)* — read-only, role-scoped answers grounded in
+  authorized CampusOS data
+- **Responsive interface** — desktop, tablet, and mobile layouts
+
+### Students
+
+- Self-registration, with a student profile created automatically
+- Personal timetable, published exam schedule, results, notes, assignments,
+  submissions, circulars, and fee ledger
+- Assignment submission with server-enforced due dates, marks, and feedback
+- Program, semester, registration number, and enrollment details
+
+### Faculty
+
+- Student and faculty directories
+- Notes, assignments, and results limited to assigned subjects
+- Submission review and grading for assigned subjects
+- Today's classes, pending grading, draft results, and upcoming deadlines
+
+### Administrators
+
+- Student, faculty, and account lifecycle management
+- Role assignment, password resets, account disabling/enabling, and deletion
+- Programs, subjects, subject offerings, and faculty-subject assignments
+- Timetable and exam scheduling with conflict detection and publication states
+- Circular publishing, fee ledger management, institutional reports, and audit
+  history
+- All privileged changes are audited
 
 ## Tech Stack
 
 | Layer | Technology |
 |---|---|
-| Frontend | React, TypeScript, Vite |
-| Hosting | Vercel (Vite frontend + Hono API services) |
-| Local API dev | Wrangler (Cloudflare Workers runtime) |
-| Data | Drizzle ORM + Neon PostgreSQL |
-| Auth | Better Auth |
-| AI (optional) | OpenRouter |
+| Frontend | React 18, TypeScript, Vite, React Router |
+| API | Hono, TypeScript, Zod |
+| Local API runtime | Wrangler / Cloudflare Workers |
+| Production API | Vercel Functions |
+| Database | PostgreSQL on Neon |
+| ORM | Drizzle ORM + Neon serverless driver |
+| Authentication | Better Auth with database-backed sessions |
+| AI (optional) | OpenRouter with native tool calling |
+| Testing | Vitest |
 | Tooling | pnpm workspaces |
 
 ## Project Structure
@@ -49,61 +82,60 @@ Full requirements live in [spec.md](./spec.md).
 ```text
 campusos/
 ├── apps/
-│   ├── web/          # React + Vite frontend (Vercel service: frontend)
-│   └── api/          # Hono API (Vercel service: backend)
-├── db/               # Drizzle schema, migrations, seed
-├── vercel.json       # Vercel Services routing (frontend + backend)
-├── spec.md           # Software Requirements Specification
-├── LICENSE.md        # Proprietary license
+│   ├── web/          # React + Vite frontend
+│   └── api/          # Hono API (Vercel Functions / local Wrangler)
+├── db/               # Drizzle schema, migrations, and development seed
+├── assets/           # CampusOS brand assets
+├── .github/          # CI and secret-scanning workflow
+├── vercel.json       # Vercel services, routing, headers, and cron
+├── spec.md           # Software requirements specification
+├── LICENSE           # Proprietary license
 └── .env.example      # Environment template
 ```
 
 ## Prerequisites
 
-- **Node.js** 20 or newer (`engines.node >= 20`)
-- **pnpm** 9 (pinned via `packageManager`)
+- **Node.js** 20 or newer
+- **pnpm** 9 (pinned in `package.json`)
 - **Git**
-- A **PostgreSQL** database (Neon recommended — free tier works)
+- A **PostgreSQL** database reachable over the Neon serverless driver
+  (Neon recommended)
 
 ## Quick Start
 
-Clone the repository:
+Clone the repository and install dependencies:
 
 ```bash
 git clone https://github.com/gitcasino/campusos.git
 cd campusos
-```
-
-Install dependencies:
-
-```bash
 pnpm install
 ```
 
-Create your environment file (see [Environment configuration](#environment-configuration)):
+Create the environment file and fill in the required values:
 
 ```bash
 cp .env.example .env
 ```
 
-Fill in `.env` with your database URL and secrets, then prepare the database:
+Prepare the database:
 
 ```bash
 pnpm db:migrate
 pnpm db:seed
 ```
 
-Start the app:
+Start the API in one terminal and the web app in another:
+
+```bash
+pnpm dev:api
+```
 
 ```bash
 pnpm dev
 ```
 
-```bash
-pnpm --filter api dev
-```
-
-Open http://localhost:5173 and log in with a seeded account (see [Database setup](#database-setup)).
+Open http://localhost:5173 and sign in with a seeded demo account. Vite proxies
+`/api` to the local API at http://localhost:8787.
 
 ## Environment Configuration
 
@@ -115,17 +147,18 @@ cp .env.example .env
 
 | Variable | Required | Description |
 |---|---|---|
-| `DATABASE_URL` | Yes | PostgreSQL connection string (Neon) |
-| `DATABASE_URL_UNPOOLED` | No | Direct endpoint for drizzle-kit migrations |
-| `BETTER_AUTH_SECRET` | Yes | Session secret, 32+ characters |
-| `BETTER_AUTH_URL` | Yes | Frontend URL, e.g. `http://localhost:5173`; production requires HTTPS |
+| `DATABASE_URL` | Yes | PostgreSQL/Neon connection string used by the running API |
+| `DATABASE_URL_UNPOOLED` | No | Direct endpoint used by drizzle-kit when set; otherwise `DATABASE_URL` is used |
+| `BETTER_AUTH_SECRET` | Yes | Session secret, at least 32 characters |
+| `BETTER_AUTH_URL` | Yes | Public application URL; must be HTTPS in production |
 | `CORS_ORIGIN` | Yes | Allowed frontend origin |
 | `APP_ENV` | Yes | `development` or `production` |
+| `CRON_SECRET` | Production | Bearer secret for the Vercel Cron rate-limit cleanup endpoint |
 | `HEALTH_DIAGNOSTICS_TOKEN` | No | Bearer token enabling `/health/db/details`; unset disables detailed diagnostics |
-| `OPENROUTER_API_KEY` | No | Enables the optional AI assistant |
-| `OPENROUTER_MODEL` | No | e.g. `google/gemini-2.5-flash-lite` (must support native tool calling) |
+| `OPENROUTER_API_KEY` | No | Enables the AI assistant |
+| `OPENROUTER_MODEL` | No | OpenRouter model that supports native tool calling |
 
-Never commit real secrets — `.env` is git-ignored.
+Never commit real secrets. `.env` is git-ignored.
 
 ## Database Setup
 
@@ -135,21 +168,24 @@ Apply migrations:
 pnpm db:migrate
 ```
 
-Seed deterministic development data (idempotent — safe to run repeatedly; a no-op once seeded):
+Seed deterministic development data:
 
 ```bash
 pnpm db:seed
 ```
 
-Re-seed from scratch with a destructive reset:
+The seed is idempotent and safe to re-run. To rebuild the development dataset
+from scratch:
 
 ```bash
 SEED_RESET=1 pnpm db:seed
 ```
 
-**Warning:** `SEED_RESET=1` truncates all application tables and re-seeds. It is **development-only** and is refused when `APP_ENV=production`. Never run it against production data.
+**Warning:** `SEED_RESET=1` truncates application tables and re-seeds them. Both
+normal and reset seeding are refused when `APP_ENV` or `NODE_ENV` is
+`production`. Never run it against production data.
 
-Seeded demo accounts (development only), password `CampusDemo#2026`:
+Seeded demo accounts, all using password `CampusDemo#2026`:
 
 | Role | Email |
 |---|---|
@@ -163,29 +199,21 @@ Inspect the database with Drizzle Studio:
 pnpm db:studio
 ```
 
-When schema changes, generate a migration first:
+After changing the schema, generate and apply a migration:
 
 ```bash
 pnpm db:generate
+pnpm db:migrate
 ```
 
 ## Development
 
-The web app and API run in separate terminals.
-
-Terminal 1 — frontend at http://localhost:5173:
+Run the frontend and API in separate terminals:
 
 ```bash
-pnpm dev
+pnpm dev       # Vite at http://localhost:5173
+pnpm dev:api   # Hono under Wrangler at http://localhost:8787
 ```
-
-Terminal 2 — API at http://localhost:8787:
-
-```bash
-pnpm --filter api dev
-```
-
-Vite proxies `/api` to the API server, so the browser only needs the web URL.
 
 Quality checks:
 
@@ -196,44 +224,60 @@ pnpm test
 pnpm build
 ```
 
+The API and web app both use Vitest. CI runs typecheck, lint, tests, the web
+build, a production dependency audit, and a Gitleaks history scan.
+
 ## Production / Deployment
 
 Architecture:
 
 ```text
 React + Vite
-→ Vercel (frontend service, SPA)
+→ Vercel frontend service (SPA)
 → Vercel Functions + Hono (backend service)
 → Neon PostgreSQL
 ```
 
-- **Routing**: the root [`vercel.json`](./vercel.json) defines two Vercel Services — `frontend` (`apps/web`) and `backend` (`apps/api`) — and routes `/api/*` and `/health*` to the backend, everything else to the frontend SPA.
-- **API build**: Vercel's zero-config Hono detection compiles `apps/api/src/index.ts`; there is intentionally no API build script. Local API development uses `pnpm dev:api` (Wrangler).
-- **Database**: Neon — pooled URL at runtime, unpooled URL for migrations. Apply `db/migrations/0002_breezy_the_enforcers.sql` before deploying rate-limiting changes.
-- **Rate limiting**: production uses the shared Neon `rate_limit_counter` table (no extra provider or environment variable) so all serverless instances enforce one bucket. Client identity comes only from the topology-owned header: `X-Vercel-Forwarded-For` on Vercel or `CF-Connecting-IP` under local Wrangler. `X-Real-IP` and client-supplied `X-Forwarded-For` are ignored; a request without a trusted identity fails closed with `RATE_LIMIT_UNAVAILABLE`.
-- **Counter retention**: Vercel Cron calls the secret-protected `/api/v1/internal/rate-limit-cleanup` endpoint daily. Each run removes expired counters in bounded batches of `1000` (up to `10` batches per run) using the existing `rate_limit_counter_reset_at_idx` index. A cleanup failure does not disable rate limiting or affect authentication correctness.
-
-```sql
-DELETE FROM "rate_limit_counter"
-WHERE "key" IN (
-  SELECT "key"
-  FROM "rate_limit_counter"
-  WHERE "reset_at" <= now()
-  ORDER BY "reset_at" ASC
-  LIMIT 1000
-)
-RETURNING "key";
-```
-
-- **Environment**: set `DATABASE_URL`, `DATABASE_URL_UNPOOLED`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `CORS_ORIGIN`, `APP_ENV=production`, `CRON_SECRET`, and optionally `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` in the Vercel project environment. `BETTER_AUTH_URL` must be an HTTPS URL in production; the API rejects HTTP at runtime. Never commit secrets.
-- **Auth**: Better Auth sessions handled server-side; trusted origins come from `CORS_ORIGIN` and `BETTER_AUTH_URL`. Localhost origins are trusted only outside production; production HTTPS is enforced for `BETTER_AUTH_URL`.
-- **Health**: `/health` is a minimal liveness probe and `/health/db` a minimal readiness probe. Detailed database diagnostics are enabled only when `HEALTH_DIAGNOSTICS_TOKEN` is set and require `Authorization: Bearer <token>` at `/health/db/details`.
-- **Headers**: the Vercel `frontend` service enforces CSP, HSTS, framing, MIME, referrer, permissions and cross-origin policies. The CSP permits only same-origin scripts/connections plus the configured Google Fonts origins.
-- **AI**: optional OpenRouter key; the product works without it (the assistant returns a controlled `AI_UNAVAILABLE` state).
-- **CI**: `.github/workflows/ci.yml` runs typecheck, lint, tests, the web build, a production dependency audit, and a Gitleaks history scan on pushes and pull requests.
-- **Pre-deploy**: apply `db/migrations/0002_breezy_the_enforcers.sql`; set an HTTPS `BETTER_AUTH_URL`; after deployment, confirm `/health` and `/health/db`, and verify Vercel supplies `X-Vercel-Forwarded-For` to rate-limited endpoints. The API ignores `X-Real-IP` and client-supplied `X-Forwarded-For`, and fails closed without a trusted client identity. Set `HEALTH_DIAGNOSTICS_TOKEN` only if operator diagnostics are needed.
-- **Pre-deploy follow-up**: set `CRON_SECRET`, deploy the Vercel Cron entry, and confirm the scheduled cleanup runs. The endpoint returns `404` when `CRON_SECRET` is unset and requires `Authorization: Bearer <CRON_SECRET>`.
+- **Routing** — [`vercel.json`](./vercel.json) defines two Vercel services:
+  `frontend` (`apps/web`) and `backend` (`apps/api`). `/api/*` and `/health*`
+  route to the backend; all other paths serve the frontend SPA.
+- **API build** — Vercel's zero-config Hono detection compiles
+  `apps/api/src/index.ts`; there is intentionally no API build script. Local
+  API development uses Wrangler through `pnpm dev:api`.
+- **Database** — use the pooled Neon URL for the API and the direct/unpooled URL
+  for migrations. Apply all migrations (`0000` through `0002`) before deploying
+  the current code.
+- **Environment** — set `DATABASE_URL`, `DATABASE_URL_UNPOOLED`,
+  `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `CORS_ORIGIN`,
+  `APP_ENV=production`, and `CRON_SECRET` in the Vercel project. Optionally set
+  `OPENROUTER_API_KEY` and `OPENROUTER_MODEL` to enable the assistant. The API
+  rejects a non-HTTPS `BETTER_AUTH_URL` in production.
+- **Rate limiting** — sensitive auth endpoints and the AI assistant use shared
+  PostgreSQL counters, so all serverless instances enforce the same bucket.
+  Client identity comes only from `X-Vercel-Forwarded-For` on Vercel or
+  `CF-Connecting-IP` under local Wrangler. Missing trusted identity or an
+  unavailable counter store fails closed with `RATE_LIMIT_UNAVAILABLE`.
+- **Cleanup** — a daily Vercel Cron calls
+  `/api/v1/internal/rate-limit-cleanup` with
+  `Authorization: Bearer <CRON_SECRET>`. It removes expired counters in bounded
+  batches without affecting request handling. The endpoint returns `404` when
+  `CRON_SECRET` is unset.
+- **Health** — `/health` is a liveness probe and `/health/db` is a readiness
+  probe. `/health/db/details` requires
+  `Authorization: Bearer <HEALTH_DIAGNOSTICS_TOKEN>` and is disabled when the
+  token is unset.
+- **Headers** — the Vercel frontend service enforces CSP, HSTS, framing, MIME,
+  referrer, permissions, and cross-origin policies. The CSP permits only
+  same-origin scripts/connections plus the configured Google Fonts origins.
+- **AI** — optional. Without an OpenRouter key the core application remains
+  fully functional and the assistant returns a controlled `AI_UNAVAILABLE`
+  state.
+- **Post-deploy checks** — confirm `/health` and `/health/db`; verify Vercel
+  supplies `X-Vercel-Forwarded-For` to rate-limited endpoints; confirm the
+  scheduled cleanup runs; and test login, a role-restricted page, and one
+  privileged mutation.
 
 ## License
 
-CampusOS is proprietary software, © 2026 Rahul Krishna R. All rights reserved. See [LICENSE.md](./LICENSE.md).
+CampusOS is proprietary software, © 2026 Rahul Krishna R. All rights reserved.
+See [LICENSE](./LICENSE).

@@ -20,11 +20,6 @@ const indexHtml = readFileSync(
   'utf8'
 );
 
-const themeScript = readFileSync(
-  new URL('../public/theme-init.js', import.meta.url),
-  'utf8'
-);
-
 const frontendHeaders = Object.fromEntries(
   (
     vercelConfig.services.frontend.headers?.flatMap(
@@ -87,7 +82,7 @@ describe('deployed frontend security headers', () => {
     );
   });
 
-  it('keeps the theme bootstrap external so CSP needs no inline hash', () => {
+  it('keeps scripts external and ships no theme bootstrap', () => {
     const inlineScripts = [
       ...indexHtml.matchAll(
         /<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g
@@ -95,8 +90,8 @@ describe('deployed frontend security headers', () => {
     ].filter((match) => match[1].trim().length > 0);
 
     expect(inlineScripts).toEqual([]);
-    expect(indexHtml).toContain('<script src="/theme-init.js"></script>');
-    expect(themeScript).toContain("localStorage.getItem('theme')");
-    expect(themeScript).toContain("setAttribute(\n    'data-theme'");
+    expect(indexHtml).not.toContain('theme-init.js');
+    expect(indexHtml).not.toContain('data-theme');
+    expect(indexHtml).toContain('<script type="module" src="/src/main.tsx"></script>');
   });
 });

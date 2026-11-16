@@ -15,14 +15,14 @@ export function ReportsPage() {
   );
 
   return (
-    <main className="main-content" id="mainContent">
+    <div className="page-content" id="mainContent">
       <PageHeader title="Reports" subtitle="Aggregated, live institutional data — students per program, fee ledger totals, published results." />
 
       <LoadingBar show={reportsLoading} />
       {reportsError ? <ErrorBanner message={reportsError} onDismiss={reportsRefresh} /> : null}
 
       <div className="stats-grid">
-        <div className="glass-card stat-card">
+        <div className="surface-card stat-card">
           <div className="stat-card-inner">
             <div className="stat-info">
               <h3>Fee records tracked</h3>
@@ -30,7 +30,7 @@ export function ReportsPage() {
             </div>
           </div>
         </div>
-        <div className="glass-card stat-card">
+        <div className="surface-card stat-card">
           <div className="stat-card-inner">
             <div className="stat-info">
               <h3>Total billed</h3>
@@ -38,7 +38,7 @@ export function ReportsPage() {
             </div>
           </div>
         </div>
-        <div className="glass-card stat-card">
+        <div className="surface-card stat-card">
           <div className="stat-card-inner">
             <div className="stat-info">
               <h3>Total collected</h3>
@@ -79,6 +79,6 @@ export function ReportsPage() {
           { header: 'Published entries', render: (r) => String(r.publishedCount) },
         ]}
       />
-    </main>
+    </div>
   );
 }

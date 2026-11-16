@@ -164,7 +164,7 @@ app.use('*', async (c, next) => {
   const origin = c.req.header('Origin');
 
   if (origin) {
-    const allowed = runtimeOrigins(runtimeEnv);
+    const allowed = corsOrigins(runtimeEnv);
     const normalized = origin.replace(/\/+$/, '');
 
     if (!allowed.includes(normalized)) {

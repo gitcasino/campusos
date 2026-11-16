@@ -5,7 +5,10 @@
 import { useAuth } from '../hooks/useAuth';
 import { useEndpoint } from '../hooks/useResource';
 import { Link } from 'react-router-dom';
+import type { ReactNode } from 'react';
 import type { AdminDashboard, FacultyDashboard, StudentDashboard } from '../api/types';
+import { DashboardIcon } from '../components/DashboardIcon';
+import type { DashboardIconName } from '../components/DashboardIcon';
 import { LoadingBar, StatusBadge, TableCard } from '../components/ui';
 
 export function Dashboard() {
@@ -24,7 +27,7 @@ export function Dashboard() {
   };
 
   return (
-    <>
+    <div className="page-content" id="mainContent">
       <LoadingBar show={dashboardLoading} />
 
       <div className="page-header">
@@ -50,23 +53,76 @@ export function Dashboard() {
       ) : (
         <StudentView data={data as StudentDashboard | undefined} />
       )}
-    </>
+    </div>
   );
 }
-function MetricCard({ label, value, iconClass }: { label: string; value: number | undefined; iconClass: 'cyan' | 'magenta' | 'purple' | 'success' }) {
+
+function MetricCard({
+  label,
+  value,
+  icon,
+  tone,
+}: {
+  label: string;
+  value: number | undefined;
+  icon: DashboardIconName;
+  tone: 'primary' | 'secondary';
+}) {
   return (
-    <div className="glass-card glass-card-3d stat-card">
+    <div className="surface-card stat-card">
       <div className="stat-card-inner">
         <div className="stat-info">
           <h3>{label}</h3>
           <div className="stat-value">{value === undefined ? '—' : value.toLocaleString()}</div>
         </div>
-        <div className={`stat-icon ${iconClass}`}>
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
-          </svg>
+        <div className={`stat-icon ${tone}`}>
+          <DashboardIcon name={icon} />
         </div>
       </div>
+    </div>
+  );
+}
+
+function DashboardCardHeader({
+  title,
+  subtitle,
+  icon,
+  tone = 'primary',
+  action,
+}: {
+  title: string;
+  subtitle: string;
+  icon: DashboardIconName;
+  tone?: 'primary' | 'secondary';
+  action?: ReactNode;
+}) {
+  return (
+    <div className="card-header">
+      <div className="card-header-lead">
+        <span className={`card-header-icon ${tone}`}>
+          <DashboardIcon name={icon} />
+        </span>
+        <div>
+          <h2 className="card-title">{title}</h2>
+          <p className="card-subtitle">{subtitle}</p>
+        </div>
+      </div>
+      {action ? <div className="card-header-action">{action}</div> : null}
+    </div>
+  );
+}
+
+function MarksVisual({ obtained, max }: { obtained: number | string; max: number | string }) {
+  const score = Number(obtained);
+  const total = Number(max);
+  const percentage = total > 0 && Number.isFinite(score) ? Math.max(0, Math.min(100, (score / total) * 100)) : 0;
+
+  return (
+    <div className="score-cell">
+      <span>{String(obtained)} / {String(max)}</span>
+      <span className="score-bar" aria-hidden="true">
+        <span className="score-bar-fill" style={{ width: `${percentage}%` }} />
+      </span>
     </div>
   );
 }
@@ -75,27 +131,27 @@ function AdminView({ data }: { data: AdminDashboard | undefined }) {
   return (
     <>
       <section className="stats-grid" aria-label="Campus statistics">
-        <MetricCard label="Active Students" value={data?.metrics.activeStudents} iconClass="cyan" />
-        <MetricCard label="Faculty Members" value={data?.metrics.activeFaculty} iconClass="magenta" />
-        <MetricCard label="Active Programs" value={data?.metrics.programs} iconClass="purple" />
-        <MetricCard label="Active Subjects" value={data?.metrics.activeSubjects} iconClass="success" />
+        <MetricCard label="Active Students" value={data?.metrics.activeStudents} icon="students" tone="primary" />
+        <MetricCard label="Faculty Members" value={data?.metrics.activeFaculty} icon="faculty" tone="secondary" />
+        <MetricCard label="Active Programs" value={data?.metrics.programs} icon="programs" tone="primary" />
+        <MetricCard label="Active Subjects" value={data?.metrics.activeSubjects} icon="subjects" tone="secondary" />
       </section>
 
       <section className="stats-grid" aria-label="Academic and finance statistics">
-        <MetricCard label="Outstanding Fee Records" value={data?.metrics.outstandingFees} iconClass="magenta" />
-        <MetricCard label="Overdue Records" value={data?.metrics.overdueFees} iconClass="purple" />
-        <MetricCard label="Upcoming Published Exams" value={data?.metrics.upcomingExams} iconClass="cyan" />
-        <MetricCard label="Open Assignments" value={data?.metrics.activeAssignments} iconClass="success" />
+        <MetricCard label="Outstanding Fee Records" value={data?.metrics.outstandingFees} icon="billed" tone="secondary" />
+        <MetricCard label="Overdue Records" value={data?.metrics.overdueFees} icon="overdue" tone="primary" />
+        <MetricCard label="Upcoming Published Exams" value={data?.metrics.upcomingExams} icon="exams" tone="secondary" />
+        <MetricCard label="Open Assignments" value={data?.metrics.activeAssignments} icon="assignments" tone="primary" />
       </section>
 
       <section className="content-grid">
-        <div className="glass-card activity-card">
-          <div className="card-header">
-            <div>
-              <h2 className="card-title">Latest Circulars</h2>
-              <p className="card-subtitle">Most recent published notices</p>
-            </div>
-          </div>
+        <div className="surface-card activity-card">
+          <DashboardCardHeader
+            title="Latest Circulars"
+            subtitle="Most recent published notices"
+            icon="circulars"
+            action={<Link className="card-link" to="/circulars">View all</Link>}
+          />
           <div className="activity-list">
             {(data?.recentCirculars ?? []).map((c) => (
               <div className="activity-item" key={c.id}>
@@ -115,6 +171,10 @@ function AdminView({ data }: { data: AdminDashboard | undefined }) {
 
         <TableCard<AdminDashboard['recentAudit'][number]>
           title="Recent audit trail"
+          subtitle="Latest system activity"
+          icon={<DashboardIcon name="audit" />}
+          iconTone="secondary"
+          action={<Link className="card-link" to="/audit">Audit trail</Link>}
           rows={data?.recentAudit ?? []}
           columns={[
             { header: 'Time', render: (r) => new Date(r.createdAt).toLocaleString() },
@@ -136,15 +196,19 @@ function FacultyView({ data }: { data: FacultyDashboard | undefined }) {
   return (
     <>
       <section className="stats-grid" aria-label="Teaching scope statistics">
-        <MetricCard label="Assigned Subjects" value={data?.subjectCount ?? 0} iconClass="cyan" />
-        <MetricCard label="Classes Today" value={classes.length} iconClass="purple" />
-        <MetricCard label="Pending Grading" value={data?.pendingGrading ?? 0} iconClass="magenta" />
-        <MetricCard label="Draft Results" value={data?.draftResults ?? 0} iconClass="success" />
+        <MetricCard label="Assigned Subjects" value={data?.subjectCount ?? 0} icon="subjects" tone="primary" />
+        <MetricCard label="Classes Today" value={classes.length} icon="classes" tone="secondary" />
+        <MetricCard label="Pending Grading" value={data?.pendingGrading ?? 0} icon="grading" tone="primary" />
+        <MetricCard label="Draft Results" value={data?.draftResults ?? 0} icon="draft" tone="secondary" />
       </section>
 
       <section className="content-grid">
         <TableCard<(typeof classes)[number]>
           title="Today's classes"
+          subtitle="Your teaching schedule for today"
+          icon={<DashboardIcon name="classes" />}
+          iconTone="secondary"
+          action={<Link className="card-link" to="/timetable">Timetable</Link>}
           rows={classes}
           empty={data ? 'No classes scheduled today.' : 'Loading…'}
           columns={[
@@ -157,6 +221,9 @@ function FacultyView({ data }: { data: FacultyDashboard | undefined }) {
 
         <TableCard<(typeof upcoming)[number]>
           title="Upcoming assignments"
+          subtitle="Deadlines across your assigned subjects"
+          icon={<DashboardIcon name="assignments" />}
+          action={<Link className="card-link" to="/assignments">Assignments</Link>}
           rows={upcoming}
           empty={data ? 'Nothing due soon for your subjects.' : 'Loading…'}
           columns={[
@@ -167,13 +234,13 @@ function FacultyView({ data }: { data: FacultyDashboard | undefined }) {
           ]}
         />
 
-        <div className="glass-card activity-card">
-          <div className="card-header">
-            <div>
-              <h2 className="card-title">Latest Circulars</h2>
-              <p className="card-subtitle">Most recent published notices</p>
-            </div>
-          </div>
+        <div className="surface-card activity-card">
+          <DashboardCardHeader
+            title="Latest Circulars"
+            subtitle="Most recent published notices"
+            icon="circulars"
+            action={<Link className="card-link" to="/circulars">View all</Link>}
+          />
           <div className="activity-list">
             {circulars.map((c) => (
               <div className="activity-item" key={c.id}>
@@ -190,24 +257,64 @@ function FacultyView({ data }: { data: FacultyDashboard | undefined }) {
             ) : null}
           </div>
         </div>
-      </section>
 
-      <section className="stats-grid" aria-label="Teaching actions">
-        <div className="glass-card stat-card">
-          <div className="stat-card-inner">
-            <div className="stat-info">
-              <h3>Manage your courses</h3>
-              <p className="page-subtitle">
-                You can publish notes, collect submissions and enter results only for your assigned subjects
-                {subjects.length > 0 ? `: ${subjects.map((s) => s.subjectCode).join(', ')}` : ''}.
-                {data?.message ? ` ${data.message}` : ''}
-              </p>
-              <div className="row-actions" style={{ marginTop: 'var(--space-3)' }}>
-                <Link className="card-btn" to="/notes">Notes</Link>
-                <Link className="card-btn" to="/assignments">Assignments</Link>
-                <Link className="card-btn" to="/results">Results</Link>
-                <Link className="card-btn" to="/timetable">Timetable</Link>
+        <div className="surface-card manage-card" aria-label="Teaching actions">
+          <DashboardCardHeader
+            title="Manage your courses"
+            subtitle="Publish notes, collect submissions and enter results for your assigned subjects"
+            icon="course"
+          />
+          <div className="manage-card-body">
+            {subjects.length > 0 ? (
+              <div className="subject-chip-list">
+                {subjects.map((subject) => (
+                  <span className="subject-chip" key={subject.subjectId} title={subject.subjectName}>
+                    <DashboardIcon name="subjects" />
+                    {subject.subjectCode}
+                  </span>
+                ))}
               </div>
+            ) : (
+              <p className="card-note">No subjects are assigned to your account yet.</p>
+            )}
+            {data?.message ? <p className="card-note">{data.message}</p> : null}
+            <div className="course-action-grid">
+              <Link className="course-action" to="/notes">
+                <span className="course-action-icon primary">
+                  <DashboardIcon name="draft" />
+                </span>
+                <span>
+                  <strong>Notes</strong>
+                  <small>Publish study material</small>
+                </span>
+              </Link>
+              <Link className="course-action" to="/assignments">
+                <span className="course-action-icon secondary">
+                  <DashboardIcon name="assignments" />
+                </span>
+                <span>
+                  <strong>Assignments</strong>
+                  <small>Create and collect work</small>
+                </span>
+              </Link>
+              <Link className="course-action" to="/results">
+                <span className="course-action-icon secondary">
+                  <DashboardIcon name="grading" />
+                </span>
+                <span>
+                  <strong>Results</strong>
+                  <small>Enter and publish marks</small>
+                </span>
+              </Link>
+              <Link className="course-action" to="/timetable">
+                <span className="course-action-icon primary">
+                  <DashboardIcon name="classes" />
+                </span>
+                <span>
+                  <strong>Timetable</strong>
+                  <small>Review your schedule</small>
+                </span>
+              </Link>
             </div>
           </div>
         </div>
@@ -227,15 +334,18 @@ function StudentView({ data }: { data: StudentDashboard | undefined }) {
   return (
     <>
       <section className="stats-grid" aria-label="Student statistics">
-        <MetricCard label="Total Billed" value={Math.round(data?.totalDue ?? 0)} iconClass="purple" />
-        <MetricCard label="Total Paid" value={Math.round(data?.totalPaid ?? 0)} iconClass="success" />
-        <MetricCard label="Outstanding Now" value={Math.round(outstanding)} iconClass="magenta" />
-        <MetricCard label="Published Results" value={results.length} iconClass="cyan" />
+        <MetricCard label="Total Billed" value={Math.round(data?.totalDue ?? 0)} icon="billed" tone="primary" />
+        <MetricCard label="Total Paid" value={Math.round(data?.totalPaid ?? 0)} icon="paid" tone="secondary" />
+        <MetricCard label="Outstanding Now" value={Math.round(outstanding)} icon="outstanding" tone="primary" />
+        <MetricCard label="Published Results" value={results.length} icon="results" tone="secondary" />
       </section>
 
       <section className="content-grid">
         <TableCard<(typeof fees)[number]>
           title="Fee ledger"
+          subtitle="Charges, payments and receipt status"
+          icon={<DashboardIcon name="billed" />}
+          action={<Link className="card-link" to="/fees">View fees</Link>}
           rows={fees}
           empty={data ? 'No fee records yet.' : 'Loading…'}
           columns={[
@@ -248,12 +358,16 @@ function StudentView({ data }: { data: StudentDashboard | undefined }) {
 
         <TableCard<(typeof results)[number]>
           title="Recent published results"
+          subtitle="Published marks and grades"
+          icon={<DashboardIcon name="results" />}
+          iconTone="secondary"
+          action={<Link className="card-link" to="/results">All results</Link>}
           rows={results}
           empty={data ? 'No published results yet.' : 'Loading…'}
           columns={[
             { header: 'Subject', render: (r) => r.subjectCode ?? r.subjectId },
             { header: 'Type', render: (r) => r.assessmentType },
-            { header: 'Marks', render: (r) => `${String(r.marksObtained)} / ${String(r.maxMarks)}` },
+            { header: 'Marks', render: (r) => <MarksVisual obtained={r.marksObtained} max={r.maxMarks} /> },
             { header: 'Grade', render: (r) => r.grade ?? '—' },
           ]}
         />

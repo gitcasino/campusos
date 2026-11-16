@@ -59,7 +59,7 @@ export function SubmissionsPage() {
   }
 
   return (
-    <main className="main-content" id="mainContent">
+    <div className="page-content" id="mainContent">
       <PageHeader
         title="Submissions"
         subtitle={
@@ -158,6 +158,6 @@ export function SubmissionsPage() {
           </div>
         ) : null}
       </Modal>
-    </main>
+    </div>
   );
 }

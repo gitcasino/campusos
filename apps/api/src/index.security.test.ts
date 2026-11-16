@@ -119,6 +119,12 @@ describe('CSRF — origin × sec-fetch-site matrix on unsafe methods', () => {
       message: '',
     },
     {
+      name: 'supported localhost:5174 fallback → allowed',
+      origin: 'http://localhost:5174',
+      status: 401,
+      message: '',
+    },
+    {
       name: 'allowed origin with trailing slash → allowed (normalized)',
       origin: `${ALLOWED_ORIGIN}/`,
       status: 401,
@@ -303,6 +309,18 @@ describe('CORS', () => {
     expect(res.headers.get('Access-Control-Allow-Credentials')).toBe('true');
     expect(res.headers.get('Access-Control-Expose-Headers')).toBe('Content-Length');
     expect(res.headers.get('Vary')).toContain('Origin');
+  });
+
+  it('grants the localhost:5174 dev fallback outside production', async () => {
+    const res = await app.request('/health', {
+      headers: { Origin: 'http://localhost:5174' },
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Access-Control-Allow-Origin')).toBe(
+      'http://localhost:5174'
+    );
+    expect(res.headers.get('Access-Control-Allow-Credentials')).toBe('true');
   });
 
   it('adds credentials even without an origin, but no allow-origin', async () => {

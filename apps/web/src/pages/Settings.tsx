@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import { useAuth } from '../hooks/useAuth';
 import { useEndpoint } from '../hooks/useResource';
 import { del, patch } from '../api/client';
+import { PageHeader } from '../components/ui';
 
 /*
  * Settings page — single full-width Profile card (template settings.html
@@ -411,7 +412,12 @@ export function Settings() {
   }
 
   return (
-    <div className="glass-card">
+    <div className="page-content" id="mainContent">
+      <PageHeader
+        title="Profile & Settings"
+        subtitle="Manage your CampusOS identity, security and active sessions."
+      />
+      <div className="surface-card settings-card">
       <div className="settings-tab-content active">
         <div className="profile-header">
           <div className="profile-avatar-large" aria-hidden="true">{avatarInitial}</div>
@@ -495,7 +501,7 @@ export function Settings() {
               </div>
             </div>
             {profileStatus ? (
-              <p className="sample-note" role="status" style={{ color: profileStatus === 'Profile saved.' ? 'var(--success)' : '#ff6b6b' }}>
+              <p className="sample-note" role="status" style={{ color: profileStatus === 'Profile saved.' ? 'var(--success)' : 'var(--danger)' }}>
                 {profileStatus}
               </p>
             ) : null}
@@ -567,7 +573,7 @@ export function Settings() {
                   />
                 </div>
               </div>
-              {passwordStatus && <p className="sample-note" role="status" style={{ color: passwordStatus.includes('successfully') ? 'var(--success)' : '#ff6b6b' }}>{passwordStatus}</p>}
+              {passwordStatus && <p className="sample-note" role="status" style={{ color: passwordStatus.includes('successfully') ? 'var(--success)' : 'var(--danger)' }}>{passwordStatus}</p>}
               <div className="btn-group">
                 <button type="submit" className="btn btn-primary" style={{ width: 'auto' }}>Update Password</button>
                 <button type="button" className="btn btn-secondary" style={{ width: 'auto' }} onClick={handlePasswordCancel}>Cancel</button>
@@ -582,7 +588,7 @@ export function Settings() {
             ) : (
               <>
                 {sessionError && (
-                  <p className="sample-note" role="status" style={{ color: '#ff6b6b' }}>{sessionError}</p>
+                  <p className="sample-note" role="status" style={{ color: 'var(--danger)' }}>{sessionError}</p>
                 )}
                 {sessions.map((session) => (
                   <div className="settings-row" key={session.id}>
@@ -627,6 +633,7 @@ export function Settings() {
               Cancel
             </button>
           </div>
+      </div>
       </div>
     </div>
   );

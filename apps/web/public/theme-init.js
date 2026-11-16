@@ -1,6 +1,0 @@
-(function () {
-  document.documentElement.setAttribute(
-    'data-theme',
-    localStorage.getItem('theme') === 'light' ? 'light' : 'dark'
-  );
-})();

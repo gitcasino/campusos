@@ -107,7 +107,7 @@ export function ResultsPage() {
   }
 
   return (
-    <main className="main-content" id="mainContent">
+    <div className="page-content" id="mainContent">
       <PageHeader
         title="Results"
         subtitle={
@@ -185,6 +185,6 @@ export function ResultsPage() {
           submitLabel={modal?.mode === 'edit' ? 'Save changes' : 'Create draft result'}
         />
       </Modal>
-    </main>
+    </div>
   );
 }

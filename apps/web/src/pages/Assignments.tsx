@@ -123,7 +123,7 @@ export function AssignmentsPage() {
   }
 
   return (
-    <main className="main-content" id="mainContent">
+    <div className="page-content" id="mainContent">
       <PageHeader
         title="Assignments"
         subtitle={isManager ? 'Assignments are cohort-scoped; publishing makes them due-visible to students.' : 'Published assignments for your cohort. Submissions open until the due date.'}
@@ -226,6 +226,6 @@ export function AssignmentsPage() {
           </div>
         </div>
       </Modal>
-    </main>
+    </div>
   );
 }

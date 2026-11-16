@@ -4,6 +4,7 @@
 import { NavLink, Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
 import type { ReactNode } from 'react';
+import brandBanner from '../../../../assets/campusos_brand.png';
 
 interface SidebarProps {
   isOpen: boolean;
@@ -214,6 +215,11 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
     .join('')
     .slice(0, 2)
     .toUpperCase();
+  const visibleSections = NAV_SECTIONS.map((section) => ({
+    ...section,
+    entries: section.entries.filter((entry) => entry.roles.includes(role)),
+  })).filter((section) => section.entries.length > 0);
+  const isDenseNav = visibleSections.reduce((count, section) => count + section.entries.length, 0) > 14;
 
   async function handleLogout() {
     onClose();
@@ -225,20 +231,26 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
   }
 
   return (
-    <aside className={`sidebar${isOpen ? ' open' : ''}`} id="sidebar" aria-label="Main navigation">
-      <Link to="/" className="sidebar-header sidebar-brand" onClick={onClose} aria-label="CampusOS dashboard">
-        <img src="/campusos_brand.png" alt="CampusOS" />
-      </Link>
+    <aside className={`sidebar${isOpen ? ' open' : ''}${isDenseNav ? ' sidebar--dense' : ''}`} id="sidebar" aria-label="Main navigation">
+      <div className="sidebar-header">
+        <Link to="/" className="sidebar-brand" onClick={onClose} aria-label="CampusOS dashboard">
+          <img src={brandBanner} alt="CampusOS" />
+        </Link>
+        <button type="button" className="sidebar-close" onClick={onClose} aria-label="Close navigation menu">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
 
       <ul className="nav-menu">
-        {NAV_SECTIONS.map((section) => {
-          const entries = section.entries.filter((e) => e.roles.includes(role));
-          if (entries.length === 0) return null;
+        {visibleSections.map((section) => {
           return (
             <li className="nav-section" key={section.title}>
               <span className="nav-section-title">{section.title}</span>
               <ul>
-                {entries.map((entry) => (
+                {section.entries.map((entry) => (
                   <li className="nav-item" key={entry.to}>
                     <NavLink
                       to={entry.to}
