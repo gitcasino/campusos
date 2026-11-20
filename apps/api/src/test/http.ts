@@ -40,10 +40,11 @@
 // (TEST_SESSION_HEADER / VALID_SESSION_VALUE). `x-test-role: admin|faculty|student`
 // optionally overrides the role on that session — build headers with
 // `sessionHeaders({ role })`. Batch 5C additionally stubs the provider
-// methods the real auth handlers call — signInEmail, signUpEmail, signOut,
-// changePassword, revokeSession — with happy-path defaults (see the
-// PROVIDER_* constants below) so route tests can assert exact provider
-// arguments and override failures per test with
+// methods the real auth handlers call — signInEmail, signOut, changePassword,
+// revokeSession — with happy-path defaults (see the PROVIDER_* constants
+// below). signUpEmail remains stubbed only so disabled-signup tests can prove
+// public probes never reach it. Route tests assert exact provider arguments
+// and override failures per test with
 // `getAuthStub().api.<method>.mockRejectedValueOnce(...)` etc. The
 // changePassword default returns a rotated session cookie so the route's
 // Set-Cookie forwarding is exercised without exposing the token in JSON.
@@ -59,8 +60,8 @@
 //
 // Rate-limit isolation: route-level limiters key on trusted proxy headers
 // (CF-Connecting-IP locally), so any test that intentionally reaches a
-// limited endpoint (login/register) must pass a fresh `uniqueIp()` header
-// to own a private bucket.
+// limited endpoint (login) must pass a fresh `uniqueIp()` header to own a
+// private bucket.
 
 import { vi } from 'vitest';
 

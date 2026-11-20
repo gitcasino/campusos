@@ -1,7 +1,7 @@
-// Repository layer: students, faculty, admin user accounts.
+// Repository layer: student and faculty profiles plus user lookups.
 // Pure data access — no HTTP or business rules (spec.md section 15).
 
-import { and, asc, desc, eq, ilike, or, sql } from 'drizzle-orm';
+import { and, asc, eq, ilike, or, sql } from 'drizzle-orm';
 import { student, faculty, user, course } from '@campusos/db';
 import type { Database } from '../db/client';
 import { type ListQuery, offsetFor } from '../lib/pagination';
@@ -78,14 +78,6 @@ export async function getStudentByUserId(db: Database, userId: string) {
   return rows[0] ?? null;
 }
 
-export async function insertStudent(
-  db: Database,
-  values: typeof student.$inferInsert
-): Promise<StudentRow> {
-  const [row] = await db.insert(student).values(values).returning();
-  return row;
-}
-
 export async function updateStudent(
   db: Database,
   id: string,
@@ -126,14 +118,6 @@ export async function getFacultyById(db: Database, id: string): Promise<FacultyR
   return rows[0] ?? null;
 }
 
-export async function insertFaculty(
-  db: Database,
-  values: typeof faculty.$inferInsert
-): Promise<FacultyRow> {
-  const [row] = await db.insert(faculty).values(values).returning();
-  return row;
-}
-
 export async function updateFaculty(
   db: Database,
   id: string,
@@ -143,54 +127,7 @@ export async function updateFaculty(
   return row ?? null;
 }
 
-// Admin user accounts -------------------------------------------------------
-
-export interface AdminUserRow {
-  id: string;
-  name: string;
-  email: string;
-  role: 'admin' | 'faculty' | 'student';
-  emailVerified: boolean;
-  disabledAt: Date | null;
-  createdAt: Date;
-  hasStudentProfile: boolean;
-  hasFacultyProfile: boolean;
-}
-
-export async function listAdminUsers(
-  db: Database,
-  query: ListQuery,
-  opts: { role?: 'admin' | 'faculty' | 'student' } = {}
-): Promise<{ rows: AdminUserRow[]; total: number }> {
-  const conditions = [];
-  if (opts.role) conditions.push(eq(user.role, opts.role));
-  if (query.q) {
-    const term = `%${query.q}%`;
-    conditions.push(or(ilike(user.name, term), ilike(user.email, term))!);
-  }
-  const where = conditions.length ? and(...conditions) : undefined;
-
-  const rows = await db
-    .select({
-      id: user.id,
-      name: user.name,
-      email: user.email,
-      role: user.role,
-      emailVerified: user.emailVerified,
-      disabledAt: user.disabledAt,
-      createdAt: user.createdAt,
-      hasStudentProfile: sql<boolean>`exists (select 1 from "student" s where s.user_id = ${user.id})`,
-      hasFacultyProfile: sql<boolean>`exists (select 1 from "faculty" f where f.user_id = ${user.id})`,
-    })
-    .from(user)
-    .where(where)
-    .orderBy(desc(user.createdAt), asc(user.email))
-    .limit(query.pageSize)
-    .offset(offsetFor(query));
-
-  const [{ count }] = await db.select({ count: sql<string>`count(*)` }).from(user).where(where);
-  return { rows, total: Number(count) };
-}
+// User lookups for authentication and owned profiles -------------------------
 
 export async function getUserById(db: Database, id: string) {
   const rows = await db.select().from(user).where(eq(user.id, id)).limit(1);
@@ -200,23 +137,4 @@ export async function getUserById(db: Database, id: string) {
 export async function getUserByEmail(db: Database, email: string) {
   const rows = await db.select().from(user).where(eq(user.email, email)).limit(1);
   return rows[0] ?? null;
-}
-
-export async function updateUserRole(
-  db: Database,
-  id: string,
-  role: 'admin' | 'faculty' | 'student'
-): Promise<AdminUserRow | null> {
-  const [row] = await db.update(user).set({ role }).where(eq(user.id, id)).returning({
-    id: user.id,
-    name: user.name,
-    email: user.email,
-    role: user.role,
-    emailVerified: user.emailVerified,
-    disabledAt: user.disabledAt,
-    createdAt: user.createdAt,
-  });
-  return row
-    ? { ...row, hasStudentProfile: false, hasFacultyProfile: false }
-    : null;
 }

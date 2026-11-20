@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { hashPassword } from 'better-auth/crypto';
 
 const store = vi.hoisted(() => ({
   user: [] as unknown[],
@@ -31,6 +32,40 @@ const cookieHeaders = (headers: Headers) =>
       .join('; '),
   });
 
+async function provisionUser({
+  name,
+  email,
+  password,
+  role = 'student',
+}: {
+  name: string;
+  email: string;
+  password: string;
+  role?: 'admin' | 'faculty' | 'student';
+}) {
+  const id = crypto.randomUUID();
+  const now = new Date();
+  store.user.push({
+    id,
+    name,
+    email,
+    emailVerified: false,
+    role,
+    createdAt: now,
+    updatedAt: now,
+  });
+  store.account.push({
+    id: crypto.randomUUID(),
+    accountId: id,
+    providerId: 'credential',
+    userId: id,
+    password: await hashPassword(password),
+    createdAt: now,
+    updatedAt: now,
+  });
+  return id;
+}
+
 describe('auth configuration', () => {
   beforeEach(() => {
     store.user.length = 0;
@@ -43,6 +78,41 @@ describe('auth configuration', () => {
     const auth = createAuth(TEST_DB_URL, TEST_SECRET, TEST_URL);
 
     expect(auth.options.session?.cookieCache?.enabled).toBe(false);
+  });
+
+  it('disables Better Auth email/password sign-up at the provider level', async () => {
+    const auth = createAuth(TEST_DB_URL, TEST_SECRET, TEST_URL);
+
+    expect(auth.options.emailAndPassword?.disableSignUp).toBe(true);
+    await expect(
+      auth.api.signUpEmail({
+        body: {
+          name: 'Public Signup',
+          email: 'public-signup@campusos.test',
+          password: 's3cure-password',
+        },
+        headers: new Headers(),
+      })
+    ).rejects.toThrow();
+    expect(store.user).toHaveLength(0);
+    expect(store.account).toHaveLength(0);
+  });
+
+  it('still signs in a developer-provisioned account while sign-up is disabled', async () => {
+    const auth = createAuth(TEST_DB_URL, TEST_SECRET, TEST_URL);
+    const email = 'provisioned@campusos.test';
+    const password = 's3cure-password';
+    await provisionUser({ name: 'Provisioned User', email, password, role: 'faculty' });
+
+    const signIn = await auth.api.signInEmail({
+      body: { email, password },
+      headers: new Headers(),
+      returnHeaders: true,
+    });
+
+    expect(signIn.response.user.email).toBe(email);
+    expect(signIn.response.user.role).toBe('faculty');
+    expect(await auth.api.getSession({ headers: cookieHeaders(signIn.headers) })).not.toBeNull();
   });
 
   it('trusts localhost origins outside production', () => {
@@ -108,9 +178,13 @@ describe('auth configuration', () => {
       true
     );
 
-    const signUp = await auth.api.signUpEmail({
+    await provisionUser({
+      name: 'Secure Cookie Test',
+      email: 'secure-cookie@campusos.test',
+      password: 's3cure-password',
+    });
+    const signIn = await auth.api.signInEmail({
       body: {
-        name: 'Secure Cookie Test',
         email: 'secure-cookie@campusos.test',
         password: 's3cure-password',
       },
@@ -118,7 +192,7 @@ describe('auth configuration', () => {
       returnHeaders: true,
     });
 
-    const sessionCookie = setCookies(signUp.headers).find((cookie) =>
+    const sessionCookie = setCookies(signIn.headers).find((cookie) =>
       cookie.startsWith('__Secure-better-auth.session_token=')
     );
     expect(sessionCookie).toBeDefined();
@@ -132,12 +206,13 @@ describe('auth configuration', () => {
     const oldPassword = 's3cure-password';
     const newPassword = 'n3w-s3cure-password';
 
-    const signUp = await auth.api.signUpEmail({
-      body: { name: 'Password Change Test', email, password: oldPassword },
+    await provisionUser({ name: 'Password Change Test', email, password: oldPassword });
+    const firstLogin = await auth.api.signInEmail({
+      body: { email, password: oldPassword },
       headers: new Headers(),
       returnHeaders: true,
     });
-    const firstDevice = cookieHeaders(signUp.headers);
+    const firstDevice = cookieHeaders(firstLogin.headers);
     expect(await auth.api.getSession({ headers: firstDevice })).not.toBeNull();
 
     const signIn = await auth.api.signInEmail({
@@ -188,12 +263,13 @@ describe('auth configuration', () => {
     const oldPassword = 's3cure-password';
     const newPassword = 'n3w-s3cure-password';
 
-    const signUp = await auth.api.signUpEmail({
-      body: { name: 'Wrong Password Test', email, password: oldPassword },
+    await provisionUser({ name: 'Wrong Password Test', email, password: oldPassword });
+    const firstLogin = await auth.api.signInEmail({
+      body: { email, password: oldPassword },
       headers: new Headers(),
       returnHeaders: true,
     });
-    const firstDevice = cookieHeaders(signUp.headers);
+    const firstDevice = cookieHeaders(firstLogin.headers);
 
     const signIn = await auth.api.signInEmail({
       body: { email, password: oldPassword },
@@ -234,9 +310,13 @@ describe('auth configuration', () => {
   it('does not return a revoked session from a stale cookie', async () => {
     const auth = createAuth(TEST_DB_URL, TEST_SECRET, TEST_URL);
     const headers = new Headers();
-    const signUp = await auth.api.signUpEmail({
+    await provisionUser({
+      name: 'Revocation Test',
+      email: 'revocation@campusos.test',
+      password: 's3cure-password',
+    });
+    const signIn = await auth.api.signInEmail({
       body: {
-        name: 'Revocation Test',
         email: 'revocation@campusos.test',
         password: 's3cure-password',
       },
@@ -244,17 +324,17 @@ describe('auth configuration', () => {
       returnHeaders: true,
     });
 
-    const issuedCookies = setCookies(signUp.headers);
+    const issuedCookies = setCookies(signIn.headers);
     expect(issuedCookies.some((cookie) => cookie.includes('session_data'))).toBe(false);
 
-    const authenticatedHeaders = cookieHeaders(signUp.headers);
+    const authenticatedHeaders = cookieHeaders(signIn.headers);
 
     expect(
       await auth.api.getSession({ headers: authenticatedHeaders })
     ).not.toBeNull();
 
-    const token = signUp.response.token;
-    if (!token) throw new Error('sign-up did not return a session token');
+    const token = signIn.response.token;
+    if (!token) throw new Error('sign-in did not return a session token');
 
     await auth.api.revokeSession({
       body: { token },

@@ -16,7 +16,6 @@ interface AuthContextType {
   isLoading: boolean;
   isAuthenticated: boolean;
   login: (email: string, password: string) => Promise<void>;
-  register: (name: string, email: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
 }
 
@@ -87,25 +86,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(data.user);
   };
 
-  const register = async (name: string, email: string, password: string) => {
-    const response = await fetch('/api/v1/auth/register', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-      body: JSON.stringify({ name, email, password }),
-    });
-
-    const payload = await readJsonPayload(response);
-
-    if (!response.ok || !payload) {
-      const error = (payload as { error?: { message?: string } } | null)?.error;
-      throw new Error(error?.message || 'Service unavailable. Please try again.');
-    }
-
-    const data = payload as { user: User };
-    setUser(data.user);
-  };
-
   const logout = async () => {
     await fetch('/api/v1/auth/logout', {
       method: 'POST',
@@ -115,7 +95,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, isLoading, isAuthenticated: !!user, login, register, logout }}>
+    <AuthContext.Provider value={{ user, isLoading, isAuthenticated: !!user, login, logout }}>
       {children}
     </AuthContext.Provider>
   );

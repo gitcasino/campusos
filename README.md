@@ -15,8 +15,8 @@ CampusOS is a full-stack college management system for administrators, faculty,
 and students. Each role signs in to a shared application with a role-specific
 dashboard, navigation, and permissions. Students can manage their own academic
 records and submissions; faculty can manage teaching content and grades for
-assigned subjects; administrators can manage institutional data, accounts,
-reports, and the audit trail.
+assigned subjects; administrators can manage institutional data, reports, and
+the audit trail.
 
 All records are stored in PostgreSQL, authorization is enforced by the API, and
 the frontend never receives database or provider credentials. The engineering
@@ -39,7 +39,7 @@ requirements and current system contract live in [spec.md](./spec.md).
 
 ### Students
 
-- Self-registration, with a student profile created automatically
+- Manually provisioned account with a matching student profile; no public signup
 - Personal timetable, published exam schedule, results, notes, assignments,
   submissions, circulars, and fee ledger
 - Assignment submission with server-enforced due dates, marks, and feedback
@@ -54,8 +54,7 @@ requirements and current system contract live in [spec.md](./spec.md).
 
 ### Administrators
 
-- Student, faculty, and account lifecycle management
-- Role assignment, password resets, account disabling/enabling, and deletion
+- Student and faculty record management (edit and archive students)
 - Programs, subjects, subject offerings, and faculty-subject assignments
 - Timetable and exam scheduling with conflict detection and publication states
 - Circular publishing, fee ledger management, institutional reports, and audit
@@ -117,7 +116,9 @@ Create the environment file and fill in the required values:
 cp .env.example .env
 ```
 
-Prepare the database:
+Prepare the database. Accounts, credentials, and matching student/faculty
+profiles must be inserted manually into PostgreSQL before seeding academic demo
+data:
 
 ```bash
 pnpm db:migrate
@@ -134,8 +135,8 @@ pnpm dev:api
 pnpm dev
 ```
 
-Open http://localhost:5173 and sign in with a seeded demo account. Vite proxies
-`/api` to the local API at http://localhost:8787.
+Open http://localhost:5173 and sign in with a manually provisioned account.
+Vite proxies `/api` to the local API at http://localhost:8787.
 
 ## Environment Configuration
 
@@ -168,30 +169,26 @@ Apply migrations:
 pnpm db:migrate
 ```
 
-Seed deterministic development data:
+Seed deterministic academic development data:
 
 ```bash
 pnpm db:seed
 ```
 
-The seed is idempotent and safe to re-run. To rebuild the development dataset
-from scratch:
+The seed does not create users, credentials, or student/faculty profiles.
+Provision those manually in PostgreSQL first, using the deterministic IDs
+produced by the seed's `uid()`, `profileStudentId()`, and `profileFacultyId()`
+helpers so academic rows can reference them. The seed is idempotent and safe to
+re-run. To rebuild the academic dataset from scratch:
 
 ```bash
 SEED_RESET=1 pnpm db:seed
 ```
 
-**Warning:** `SEED_RESET=1` truncates application tables and re-seeds them. Both
-normal and reset seeding are refused when `APP_ENV` or `NODE_ENV` is
-`production`. Never run it against production data.
-
-Seeded demo accounts, all using password `CampusDemo#2026`:
-
-| Role | Email |
-|---|---|
-| Student | `aarav.sharma@campusdemo.edu` |
-| Faculty | `rajat.kulkarni@campusdemo.edu` |
-| Admin | `admin@campusdemo.edu` |
+**Warning:** `SEED_RESET=1` truncates seeded academic tables only; identity,
+credential, and profile tables are never truncated. Both normal and reset
+seeding are refused when `APP_ENV` or `NODE_ENV` is `production`. Never run it
+against production data.
 
 Inspect the database with Drizzle Studio:
 

@@ -8,9 +8,11 @@ import { describe, expect, it } from 'vitest';
 import { circular, feeRecord } from '@campusos/db';
 import type { ListQuery } from '../lib/pagination';
 import {
+  archiveCircular,
   dashboardMetrics,
   deleteCircular,
   deleteFeeRecord,
+  findFeeByBusinessKey,
   getCircularById,
   getFeeById,
   insertCircular,
@@ -141,34 +143,48 @@ describe('insertCircular', () => {
 });
 
 describe('updateCircular', () => {
-  it('updates the given fields and returns the row', async () => {
-    const { db, queries } = createRecordingDb([[circularRow({ state: 'archived' })]]);
+  it('updates under the circular lock and returns the row', async () => {
+    const { db, queries } = createRecordingDb([[], [circularRow({ state: 'archived' })]]);
     const row = await updateCircular(db, 'cir1', { state: 'archived' });
     expect(row?.state).toBe('archived');
-    expect(queries[0].sql).toContain(
+    expect(queries).toHaveLength(2);
+    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[1].sql).toContain(
       'update "circular" set "state" = $1, "updated_at" = $2 where "circular"."id" = $3'
     );
-    expect(queries[0].params[0]).toBe('archived');
-    expect(queries[0].params[2]).toBe('cir1');
+    expect(queries[1].params[0]).toBe('archived');
+    expect(queries[1].params[2]).toBe('cir1');
   });
 
   it('returns null when the update matches no circular', async () => {
-    const { db, queries } = createRecordingDb([[]]);
+    const { db, queries } = createRecordingDb([[], []]);
     await expect(updateCircular(db, 'missing', { state: 'draft' })).resolves.toBeNull();
-    expect(queries).toHaveLength(1);
-    expect(queries[0].sql).toContain('update "circular" set "state" = $1, "updated_at" = $2 where "circular"."id" = $3');
-    expect(queries[0].params[0]).toBe('draft');
-    expect(String(queries[0].params[1])).toMatch(isoDate);
-    expect(queries[0].params[2]).toBe('missing');
+    expect(queries).toHaveLength(2);
+    expect(queries[1].sql).toContain('update "circular" set "state" = $1, "updated_at" = $2 where "circular"."id" = $3');
+    expect(queries[1].params[0]).toBe('draft');
+    expect(String(queries[1].params[1])).toMatch(isoDate);
+    expect(queries[1].params[2]).toBe('missing');
   });
 });
 
 describe('deleteCircular', () => {
-  it('emits only the delete statement', async () => {
-    const { db, queries } = createRecordingDb([[]]);
-    await deleteCircular(db, 'cir1');
-    expect(queries[0].sql).toContain('delete from "circular" where "circular"."id" = $1');
-    expect(queries[0].params).toEqual(['cir1']);
+  it('deletes only drafts under the circular lock', async () => {
+    const { db, queries } = createRecordingDb([[], [circularRow({ state: 'draft' })]]);
+    await expect(deleteCircular(db, 'cir1')).resolves.toMatchObject({ id: 'cir1' });
+    expect(queries).toHaveLength(2);
+    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[1].sql).toContain('delete from "circular"');
+    expect(queries[1].sql).toContain('"circular"."state" = \'draft\'');
+    expect(queries[1].params).toEqual(['cir1']);
+  });
+});
+
+describe('archiveCircular', () => {
+  it('archives non-draft circulars under the circular lock', async () => {
+    const { db, queries } = createRecordingDb([[], [circularRow({ state: 'archived' })]]);
+    await expect(archiveCircular(db, 'cir1')).resolves.toMatchObject({ state: 'archived' });
+    expect(queries[1].sql).toContain('update "circular" set "state" = $1');
+    expect(queries[1].sql).toContain('"circular"."state" <> \'draft\'');
   });
 });
 
@@ -235,6 +251,22 @@ describe('getFeeById', () => {
     expect(queries).toHaveLength(1);
     expect(queries[0].sql).toContain('where "fee_record"."id" = $1 limit $2');
     expect(queries[0].params).toEqual(['missing', 1]);
+  });
+});
+
+describe('findFeeByBusinessKey', () => {
+  it('matches the immutable student/fee type/term identity', async () => {
+    const { db, queries } = createRecordingDb([[feeRow()]]);
+    const row = await findFeeByBusinessKey(db, {
+      studentId: 'st1',
+      feeType: 'tuition',
+      academicTerm: '2026S',
+    });
+    expect(row).toMatchObject({ id: 'f1' });
+    expect(queries[0].sql).toContain(
+      'where ("fee_record"."student_id" = $1 and "fee_record"."fee_type" = $2 and "fee_record"."academic_term" = $3) limit $4'
+    );
+    expect(queries[0].params).toEqual(['st1', 'tuition', '2026S', 1]);
   });
 });
 

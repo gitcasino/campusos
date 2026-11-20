@@ -11,6 +11,24 @@ export const listQuerySchema = z.object({
 
 export type ListQuery = z.infer<typeof listQuerySchema>;
 
+/** The part of a request the list-query parser reads. */
+export interface QueryReader {
+  req: { query: (_key: string) => string | undefined };
+}
+
+/**
+ * Parses the list query of a request. Invalid values fall back to the
+ * defaults instead of failing the request.
+ */
+export function listQueryFromRequest(c: QueryReader): ListQuery {
+  const parsed = listQuerySchema.safeParse({
+    page: c.req.query('page'),
+    pageSize: c.req.query('pageSize'),
+    q: c.req.query('q'),
+  });
+  return parsed.success ? parsed.data : listQuerySchema.parse({});
+}
+
 export function offsetFor(query: ListQuery): number {
   return (query.page - 1) * query.pageSize;
 }

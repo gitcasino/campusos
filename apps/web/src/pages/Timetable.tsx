@@ -4,7 +4,7 @@
 import { useState } from 'react';
 import { useAuth } from '../hooks/useAuth';
 import { useResource } from '../hooks/useResource';
-import { del, patch, post } from '../api/client';
+import { del, errorMessage, patch, post } from '../api/client';
 import type { Course, Subject, TimetableEntry } from '../api/types';
 import {
   ErrorBanner,
@@ -13,7 +13,6 @@ import {
   PageHeader,
   RecordForm,
   TableCard,
-  errorMessage,
   type FieldDef,
 } from '../components/ui';
 import type { FacultyMember } from './Offerings';

@@ -6,47 +6,18 @@ import { z } from 'zod';
 import { requireAuth, requireRole } from '../auth/middleware';
 import * as learning from '../services/learning';
 import * as learningRepo from '../repositories/learning';
-import * as academicRepo from '../repositories/academic';
-import * as peopleRepo from '../repositories/people';
 import * as scopeLib from '../lib/scope';
-import { listQuerySchema } from '../lib/pagination';
-import type { AuthCtx } from '../services/people';
+import { listQueryFromRequest } from '../lib/pagination';
+import { authCtxFor, type RouteVariables } from '../lib/auth-context';
+import { publicationStateSchema, semesterSchema, uuidSchema as uuid } from '../lib/validation';
+import { badRequest, notFound } from '../lib/errors';
 import type { Env } from '../index';
-import type { User, Session } from '../auth/config';
-import type { Database } from '../db/client';
-
-type V = {
-  user?: User;
-  session?: Session;
-  requestId: string;
-  db: Database;
-};
-
-const uuid = z.string().uuid('Invalid id');
-
-function ctxFor(c: { get: (k: string) => unknown }): AuthCtx {
-  return {
-    db: c.get('db') as Database,
-    actorUserId: (c.get('user') as { id: string } | undefined)?.id ?? null,
-    requestId: c.get('requestId') as string,
-    role: ((c.get('user') as { role?: string } | undefined)?.role as AuthCtx['role']) ?? null,
-  };
-}
-
-function queryFor(c: { req: { query: (k: string) => string | undefined } }) {
-  const parsed = listQuerySchema.safeParse({
-    page: c.req.query('page'),
-    pageSize: c.req.query('pageSize'),
-    q: c.req.query('q'),
-  });
-  return parsed.success ? parsed.data : listQuerySchema.parse({});
-}
 
 export function createLearningRoutes() {
-  const routes = new Hono<{ Bindings: Env; Variables: V }>();
+  const routes = new Hono<{ Bindings: Env; Variables: RouteVariables }>();
   routes.use('*', requireAuth);
 
-  const pubState = z.enum(['draft', 'published', 'archived']);
+  const pubState = publicationStateSchema;
 
   // ------------------------------------------------------------------
   // Results
@@ -62,8 +33,8 @@ export function createLearningRoutes() {
   });
 
   routes.get('/results', async (c) => {
-    const ctx = ctxFor(c);
-    const query = queryFor(c);
+    const ctx = authCtxFor(c);
+    const query = listQueryFromRequest(c);
     const user = c.get('user')!;
 
     if (user.role === 'admin') {
@@ -106,36 +77,25 @@ export function createLearningRoutes() {
   });
 
   routes.post('/results', requireRole('admin', 'faculty'), zValidator('json', resultSchema), async (c) => {
-    const ctx = ctxFor(c);
-    const user = c.get('user')!;
+    const ctx = authCtxFor(c);
     const input = c.req.valid('json');
-    if (user.role === 'faculty') {
-      const facultyId = await scopeLib.requireFacultyIdForUser(ctx.db, user.id);
-      await scopeLib.assertFacultyAssigned(ctx.db, facultyId, input.subjectId);
-    }
+    // The subject assignment of the acting faculty member is enforced by the
+    // service, like for the other learning canvasses.
     const created = await learning.createResult(ctx, input);
     return c.json({ result: created }, 201);
   });
 
   routes.patch('/results/:id', requireRole('admin', 'faculty'), zValidator('json', resultSchema.partial().extend({ publicationState: pubState.optional() })), zValidator('param', z.object({ id: uuid })), async (c) => {
-    const ctx = ctxFor(c);
-    const user = c.get('user')!;
+    const ctx = authCtxFor(c);
     const patch = c.req.valid('json');
-    if (user.role === 'faculty') {
-      // Faculty may modify only results for their assigned subjects.
-      const existing = await learningRepo.getResultById(ctx.db, c.req.valid('param').id);
-      if (!existing) {
-        return c.json({ error: { code: 'NOT_FOUND', message: 'Result not found', requestId: c.get('requestId') } }, 404);
-      }
-      const facultyId = await scopeLib.requireFacultyIdForUser(ctx.db, user.id);
-      await scopeLib.assertFacultyAssigned(ctx.db, facultyId, existing.subjectId);
-    }
+    // The subject assignment of the acting faculty member is enforced by the
+    // service, like for the other learning canvasses.
     const updated = await learning.updateResult(ctx, c.req.valid('param').id, patch);
     return c.json({ result: updated });
   });
 
   routes.delete('/results/:id', requireRole('admin'), zValidator('param', z.object({ id: uuid })), async (c) => {
-    await learning.deleteResult(ctxFor(c), c.req.valid('param').id);
+    await learning.deleteResult(authCtxFor(c), c.req.valid('param').id);
     return c.json({ message: 'Result deleted' });
   });
 
@@ -147,13 +107,13 @@ export function createLearningRoutes() {
     content: z.string().min(1).max(20000),
     subjectId: uuid,
     courseId: uuid,
-    semester: z.number().int().min(1).max(20),
+    semester: semesterSchema,
     publicationState: pubState.optional(),
   });
 
   routes.get('/notes', async (c) => {
-    const ctx = ctxFor(c);
-    const query = queryFor(c);
+    const ctx = authCtxFor(c);
+    const query = listQueryFromRequest(c);
     const user = c.get('user')!;
 
     const filter: {
@@ -171,19 +131,17 @@ export function createLearningRoutes() {
     // pagination totals stay truthful).
     if (user.role === 'faculty') {
       const facultyId = await scopeLib.requireFacultyIdForUser(ctx.db, user.id);
-      filter.subjectIds = await academicRepo.subjectIdsForFaculty(ctx.db, facultyId);
+      filter.subjectIds = await scopeLib.subjectIdsForFaculty(ctx.db, facultyId);
       filter.courseId = c.req.query('courseId') || undefined;
       filter.semester = c.req.query('semester') ? Number(c.req.query('semester')) : undefined;
     } else if (user.role === 'student') {
-      const studentProfile = await scopeLib.studentIdForUser(ctx.db, user.id);
-      if (!studentProfile) return c.json({ data: [], total: 0, page: 1, pageSize: query.pageSize });
-      const own = await peopleRepo.getStudentById(ctx.db, studentProfile);
-      if (!own?.student.programId || !own.student.currentSemester) {
+      const cohort = await scopeLib.studentCohortForUser(ctx.db, user.id);
+      if (!cohort) {
         return c.json({ data: [], total: 0, page: 1, pageSize: query.pageSize });
       }
       filter.publicationState = 'published';
-      filter.courseId = own.student.programId;
-      filter.semester = own.student.currentSemester;
+      filter.courseId = cohort.programId;
+      filter.semester = cohort.currentSemester;
     } else {
       filter.courseId = c.req.query('courseId') || undefined;
       filter.semester = c.req.query('semester') ? Number(c.req.query('semester')) : undefined;
@@ -195,21 +153,21 @@ export function createLearningRoutes() {
   });
 
   routes.post('/notes', requireRole('faculty', 'admin'), zValidator('json', noteSchema), async (c) => {
-    const ctx = ctxFor(c);
+    const ctx = authCtxFor(c);
     const user = c.get('user')!;
     const created = await learning.createNote(ctx, user.id, c.req.valid('json'));
     return c.json({ note: created }, 201);
   });
 
   routes.patch('/notes/:id', requireRole('faculty', 'admin'), zValidator('json', noteSchema.partial()), zValidator('param', z.object({ id: uuid })), async (c) => {
-    const ctx = ctxFor(c);
+    const ctx = authCtxFor(c);
     const user = c.get('user')!;
     const updated = await learning.updateNote(ctx, user.id, c.req.valid('param').id, c.req.valid('json'));
     return c.json({ note: updated });
   });
 
   routes.delete('/notes/:id', requireRole('faculty', 'admin'), zValidator('param', z.object({ id: uuid })), async (c) => {
-    const ctx = ctxFor(c);
+    const ctx = authCtxFor(c);
     const user = c.get('user')!;
     await learning.deleteNote(ctx, user.id, c.req.valid('param').id);
     return c.json({ message: 'Note deleted' });
@@ -223,7 +181,7 @@ export function createLearningRoutes() {
     description: z.string().min(1).max(5000),
     subjectId: uuid,
     courseId: uuid,
-    semester: z.number().int().min(1).max(20),
+    semester: semesterSchema,
     issueDate: z.string().date(),
     dueDate: z.string().date(),
     maxMarks: z.number().positive(),
@@ -231,8 +189,8 @@ export function createLearningRoutes() {
   });
 
   routes.get('/assignments', async (c) => {
-    const ctx = ctxFor(c);
-    const query = queryFor(c);
+    const ctx = authCtxFor(c);
+    const query = listQueryFromRequest(c);
     const user = c.get('user')!;
 
     const filter: {
@@ -248,21 +206,19 @@ export function createLearningRoutes() {
 
     if (user.role === 'faculty') {
       const facultyId = await scopeLib.requireFacultyIdForUser(ctx.db, user.id);
-      filter.subjectIds = await academicRepo.subjectIdsForFaculty(ctx.db, facultyId);
+      filter.subjectIds = await scopeLib.subjectIdsForFaculty(ctx.db, facultyId);
       filter.courseId = c.req.query('courseId') || undefined;
       filter.semester = c.req.query('semester') ? Number(c.req.query('semester')) : undefined;
     } else if (user.role === 'student') {
       // Students see published assignments for their cohort only — applied
       // in SQL so page sizes and totals remain correct.
-      const studentProfile = await scopeLib.studentIdForUser(ctx.db, user.id);
-      if (!studentProfile) return c.json({ data: [], total: 0, page: 1, pageSize: query.pageSize });
-      const own = await peopleRepo.getStudentById(ctx.db, studentProfile);
-      if (!own?.student.programId || !own.student.currentSemester) {
+      const cohort = await scopeLib.studentCohortForUser(ctx.db, user.id);
+      if (!cohort) {
         return c.json({ data: [], total: 0, page: 1, pageSize: query.pageSize });
       }
       filter.publicationState = 'published';
-      filter.courseId = own.student.programId;
-      filter.semester = own.student.currentSemester;
+      filter.courseId = cohort.programId;
+      filter.semester = cohort.currentSemester;
     } else {
       filter.courseId = c.req.query('courseId') || undefined;
       filter.semester = c.req.query('semester') ? Number(c.req.query('semester')) : undefined;
@@ -273,7 +229,7 @@ export function createLearningRoutes() {
   });
 
   routes.post('/assignments', requireRole('faculty', 'admin'), zValidator('json', assignmentSchema), async (c) => {
-    const ctx = ctxFor(c);
+    const ctx = authCtxFor(c);
     const user = c.get('user')!;
     // Admin bypasses the faculty-subject assertion inside the service.
     const created = await learning.createAssignment(ctx, user.id, c.req.valid('json'));
@@ -281,14 +237,14 @@ export function createLearningRoutes() {
   });
 
   routes.patch('/assignments/:id', requireRole('faculty', 'admin'), zValidator('json', assignmentSchema.partial()), zValidator('param', z.object({ id: uuid })), async (c) => {
-    const ctx = ctxFor(c);
+    const ctx = authCtxFor(c);
     const user = c.get('user')!;
     const updated = await learning.updateAssignment(ctx, user.id, c.req.valid('param').id, c.req.valid('json'));
     return c.json({ assignment: updated });
   });
 
   routes.delete('/assignments/:id', requireRole('faculty', 'admin'), zValidator('param', z.object({ id: uuid })), async (c) => {
-    const ctx = ctxFor(c);
+    const ctx = authCtxFor(c);
     const user = c.get('user')!;
     await learning.deleteAssignment(ctx, user.id, c.req.valid('param').id);
     return c.json({ message: 'Assignment deleted' });
@@ -298,8 +254,8 @@ export function createLearningRoutes() {
   // Submissions
   // ------------------------------------------------------------------
   routes.get('/submissions', async (c) => {
-    const ctx = ctxFor(c);
-    const query = queryFor(c);
+    const ctx = authCtxFor(c);
+    const query = listQueryFromRequest(c);
     const user = c.get('user')!;
 
     if (user.role === 'admin') {
@@ -314,11 +270,11 @@ export function createLearningRoutes() {
       // Faculty see submissions for their assignments only.
       const assignmentId = c.req.query('assignmentId');
       if (!assignmentId) {
-        return c.json({ error: { code: 'MISSING_ASSIGNMENT', message: 'assignmentId query parameter is required', requestId: c.get('requestId') } }, 400);
+        throw badRequest('MISSING_ASSIGNMENT', 'assignmentId query parameter is required');
       }
       const assignment = await learningRepo.getAssignmentById(ctx.db, assignmentId);
       if (!assignment) {
-        return c.json({ error: { code: 'NOT_FOUND', message: 'Assignment not found', requestId: c.get('requestId') } }, 404);
+        throw notFound('Assignment');
       }
       const facultyId = await scopeLib.requireFacultyIdForUser(ctx.db, user.id);
       await scopeLib.assertFacultyAssigned(ctx.db, facultyId, assignment.subjectId);
@@ -344,7 +300,7 @@ export function createLearningRoutes() {
     requireRole('student'),
     zValidator('json', z.object({ assignmentId: uuid, content: z.string().min(1).max(20000) })),
     async (c) => {
-      const ctx = ctxFor(c);
+      const ctx = authCtxFor(c);
       const user = c.get('user')!;
       const { assignmentId, content } = c.req.valid('json');
       const row = await learning.upsertOwnSubmission(ctx, user.id, assignmentId, { content });
@@ -353,11 +309,11 @@ export function createLearningRoutes() {
   );
 
   routes.get('/submissions/:id', async (c) => {
-    const ctx = ctxFor(c);
+    const ctx = authCtxFor(c);
     const user = c.get('user')!;
-    const parsed = z.string().uuid('Invalid id').safeParse(c.req.param('id'));
+    const parsed = uuid.safeParse(c.req.param('id'));
     if (!parsed.success) {
-      return c.json({ error: { code: 'VALIDATION_ERROR', message: 'Invalid id', requestId: c.get('requestId') } }, 400);
+      throw badRequest('VALIDATION_ERROR', 'Invalid id');
     }
     const id = parsed.data;
 
@@ -369,11 +325,11 @@ export function createLearningRoutes() {
     if (user.role === 'faculty') {
       const submission = await learningRepo.getSubmissionById(ctx.db, id);
       if (!submission) {
-        return c.json({ error: { code: 'NOT_FOUND', message: 'Submission not found', requestId: c.get('requestId') } }, 404);
+        throw notFound('Submission');
       }
       const assignment = await learningRepo.getAssignmentById(ctx.db, submission.assignmentId);
       if (!assignment) {
-        return c.json({ error: { code: 'NOT_FOUND', message: 'Assignment not found', requestId: c.get('requestId') } }, 404);
+        throw notFound('Assignment');
       }
       const facultyId = await scopeLib.requireFacultyIdForUser(ctx.db, user.id);
       await scopeLib.assertFacultyAssigned(ctx.db, facultyId, assignment.subjectId);
@@ -382,7 +338,7 @@ export function createLearningRoutes() {
 
     const submission = await learningRepo.getSubmissionById(ctx.db, id);
     if (!submission) {
-      return c.json({ error: { code: 'NOT_FOUND', message: 'Submission not found', requestId: c.get('requestId') } }, 404);
+      throw notFound('Submission');
     }
     return c.json({ submission });
   });
@@ -399,7 +355,7 @@ export function createLearningRoutes() {
     zValidator('json', gradeSchema),
     zValidator('param', z.object({ id: uuid })),
     async (c) => {
-      const ctx = ctxFor(c);
+      const ctx = authCtxFor(c);
       const user = c.get('user')!;
       const { marks, feedback, return: isReturn } = c.req.valid('json');
       const row = await learning.gradeSubmission(ctx, user.id, c.req.valid('param').id, { marks, feedback, return: isReturn });

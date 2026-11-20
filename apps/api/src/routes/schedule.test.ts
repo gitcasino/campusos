@@ -20,7 +20,6 @@ import app from '../index';
 import * as schedule from '../services/schedule';
 import * as scheduleRepo from '../repositories/schedule';
 import * as academicRepo from '../repositories/academic';
-import * as peopleRepo from '../repositories/people';
 import * as scopeLib from '../lib/scope';
 import { isUserDisabled } from '../repositories/accounts';
 import { business, notFound } from '../lib/errors';
@@ -53,7 +52,6 @@ vi.mock('../db/client', async () => {
 vi.mock('../services/schedule');
 vi.mock('../repositories/schedule');
 vi.mock('../repositories/academic');
-vi.mock('../repositories/people');
 vi.mock('../lib/scope');
 vi.mock('../repositories/accounts');
 
@@ -88,12 +86,11 @@ beforeEach(() => {
   vi.mocked(schedule.publishExamEntry).mockReset();
   vi.mocked(schedule.deleteExamEntry).mockReset();
   vi.mocked(scheduleRepo.listTimetableEntries).mockReset();
-  vi.mocked(scheduleRepo.listExamEntries).mockReset();
+  vi.mocked(schedule.listExamEntries).mockReset();
   vi.mocked(scheduleRepo.getTimetableEntryById).mockReset();
   vi.mocked(scheduleRepo.getExamEntryById).mockReset();
   vi.mocked(academicRepo.getCourseById).mockReset();
   vi.mocked(academicRepo.listOfferings).mockReset();
-  vi.mocked(peopleRepo.getStudentById).mockReset();
 });
 
 // ---------------------------------------------------------------------------
@@ -106,7 +103,6 @@ const FACULTY_ID = 'cccccccc-cccc-4ccc-8ccc-ccccccccccdd';
 const OTHER_FACULTY_ID = '99999999-9999-4999-8999-999999999999';
 const TIMETABLE_ID = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 const EXAM_ID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
-const STUDENT_ID = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
 
 function request(
   method: string,
@@ -129,11 +125,12 @@ const patch = (path: string, body: unknown, headers: Record<string, string> = {}
 const del = (path: string, headers: Record<string, string> = {}) =>
   request('DELETE', path, undefined, headers);
 
-function ctxFor() {
+function ctxFor(role: 'admin' | 'faculty' | 'student') {
   return {
     db: getDbStub(),
     actorUserId: TEST_USER.id,
     requestId: expect.stringMatching(UUID_V4),
+    role,
   };
 }
 
@@ -226,7 +223,7 @@ describe('GET /api/v1/schedule/timetable', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual(result);
     expect(schedule.listTimetable).toHaveBeenCalledWith(
-      ctxFor(),
+      ctxFor('admin'),
       { page: 1, pageSize: 20, q: undefined },
       allFilters
     );
@@ -243,7 +240,7 @@ describe('GET /api/v1/schedule/timetable', () => {
 
     expect(res.status).toBe(200);
     expect(schedule.listTimetable).toHaveBeenCalledWith(
-      ctxFor(),
+      ctxFor('admin'),
       { page: 2, pageSize: 10, q: 'room' },
       {
         courseId: COURSE_ID,
@@ -270,7 +267,7 @@ describe('GET /api/v1/schedule/timetable', () => {
     expect(res.status).toBe(200);
     expect(scopeLib.facultyIdForUser).toHaveBeenCalledWith(getDbStub(), TEST_USER.id);
     expect(schedule.listTimetable).toHaveBeenCalledWith(
-      ctxFor(),
+      ctxFor('faculty'),
       { page: 1, pageSize: 20, q: undefined },
       { ...allFilters, facultyId: FACULTY_ID }
     );
@@ -289,7 +286,7 @@ describe('GET /api/v1/schedule/timetable', () => {
 
     expect(res.status).toBe(200);
     expect(schedule.listTimetable).toHaveBeenCalledWith(
-      ctxFor(),
+      ctxFor('faculty'),
       { page: 1, pageSize: 20, q: undefined },
       { ...allFilters, facultyId: FACULTY_ID }
     );
@@ -306,8 +303,10 @@ describe('GET /api/v1/schedule/timetable', () => {
   });
 
   it('student lists own cohort timetable', async () => {
-    vi.mocked(scopeLib.studentIdForUser).mockResolvedValueOnce(STUDENT_ID);
-    vi.mocked(peopleRepo.getStudentById).mockResolvedValueOnce({ student: { programId: 'course-1', currentSemester: 1 } } as never);
+    vi.mocked(scopeLib.studentCohortForUser).mockResolvedValueOnce({
+      programId: 'course-1',
+      currentSemester: 1,
+    });
     vi.mocked(schedule.listTimetable).mockResolvedValueOnce({
       data: [{ id: TIMETABLE_ID }],
       total: 1,
@@ -318,29 +317,26 @@ describe('GET /api/v1/schedule/timetable', () => {
     const res = await get('/api/v1/schedule/timetable', student());
 
     expect(res.status).toBe(200);
-    expect(scopeLib.studentIdForUser).toHaveBeenCalledWith(getDbStub(), TEST_USER.id);
-    expect(peopleRepo.getStudentById).toHaveBeenCalledWith(getDbStub(), STUDENT_ID);
+    expect(scopeLib.studentCohortForUser).toHaveBeenCalledWith(getDbStub(), TEST_USER.id);
     expect(schedule.listTimetable).toHaveBeenCalledWith(
-      ctxFor(),
+      ctxFor('student'),
       { page: 1, pageSize: 20, q: undefined },
       { ...allFilters, courseId: 'course-1', semester: 1 }
     );
   });
 
   it('student without profile gets empty list', async () => {
-    vi.mocked(scopeLib.studentIdForUser).mockResolvedValueOnce(null);
+    vi.mocked(scopeLib.studentCohortForUser).mockResolvedValueOnce(null);
 
     const res = await get('/api/v1/schedule/timetable', student());
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ data: [], total: 0, page: 1, pageSize: 20 });
-    expect(peopleRepo.getStudentById).not.toHaveBeenCalled();
     expect(schedule.listTimetable).not.toHaveBeenCalled();
   });
 
   it('student with incomplete profile gets empty list', async () => {
-    vi.mocked(scopeLib.studentIdForUser).mockResolvedValueOnce(STUDENT_ID);
-    vi.mocked(peopleRepo.getStudentById).mockResolvedValueOnce({ student: { programId: null, currentSemester: null } } as never);
+    vi.mocked(scopeLib.studentCohortForUser).mockResolvedValueOnce(null);
 
     const res = await get('/api/v1/schedule/timetable', student());
 
@@ -375,7 +371,7 @@ describe('POST /api/v1/schedule/timetable', () => {
 
     expect(res.status).toBe(201);
     expect(await res.json()).toEqual({ entry: created });
-    expect(schedule.createTimetableEntry).toHaveBeenCalledWith(ctxFor(), body);
+    expect(schedule.createTimetableEntry).toHaveBeenCalledWith(ctxFor('admin'), body);
   });
 
   it('rejects invalid input', async () => {
@@ -399,7 +395,7 @@ describe('POST /api/v1/schedule/timetable', () => {
         message: 'Subject is not offered for this program/semester',
       },
     });
-    expect(schedule.createTimetableEntry).toHaveBeenCalledWith(ctxFor(), body);
+    expect(schedule.createTimetableEntry).toHaveBeenCalledWith(ctxFor('admin'), body);
   });
 
   it('faculty not assigned → 422', async () => {
@@ -411,7 +407,7 @@ describe('POST /api/v1/schedule/timetable', () => {
 
     expect(res.status).toBe(422);
     expect((await readJson<ApiErrorBody>(res)).error.code).toBe('FACULTY_NOT_ASSIGNED');
-    expect(schedule.createTimetableEntry).toHaveBeenCalledWith(ctxFor(), body);
+    expect(schedule.createTimetableEntry).toHaveBeenCalledWith(ctxFor('admin'), body);
   });
 
   it('time conflict → 422 with conflict details', async () => {
@@ -432,7 +428,7 @@ describe('POST /api/v1/schedule/timetable', () => {
         details: { conflicts },
       },
     });
-    expect(schedule.createTimetableEntry).toHaveBeenCalledWith(ctxFor(), body);
+    expect(schedule.createTimetableEntry).toHaveBeenCalledWith(ctxFor('admin'), body);
   });
 });
 
@@ -449,7 +445,7 @@ describe('PATCH /api/v1/schedule/timetable/:id', () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ entry: updated });
-    expect(schedule.updateTimetableEntry).toHaveBeenCalledWith(ctxFor(), TIMETABLE_ID, { room: 'Room 202' });
+    expect(schedule.updateTimetableEntry).toHaveBeenCalledWith(ctxFor('admin'), TIMETABLE_ID, { room: 'Room 202' });
   });
 
   it('rejects a malformed id', async () => {
@@ -481,7 +477,7 @@ describe('DELETE /api/v1/schedule/timetable/:id', () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ message: 'Timetable entry removed' });
-    expect(schedule.deleteTimetableEntry).toHaveBeenCalledWith(ctxFor(), TIMETABLE_ID);
+    expect(schedule.deleteTimetableEntry).toHaveBeenCalledWith(ctxFor('admin'), TIMETABLE_ID);
   });
 
   it('rejects a malformed id', async () => {
@@ -512,15 +508,20 @@ describe('GET /api/v1/schedule/exams', () => {
     courseId: undefined,
     semester: undefined,
   };
-  const row = {
-    entry: { id: EXAM_ID },
-    courseCode: 'CS101',
-    subjectCode: 'CS101',
-    subjectName: 'Introduction to Computer Science',
-  };
-
   it('admin lists all exams', async () => {
-    vi.mocked(scheduleRepo.listExamEntries).mockResolvedValueOnce({ rows: [row], total: 1 } as never);
+    vi.mocked(schedule.listExamEntries).mockResolvedValueOnce({
+      data: [
+        {
+          id: EXAM_ID,
+          courseCode: 'CS101',
+          subjectCode: 'CS101',
+          subjectName: 'Introduction to Computer Science',
+        },
+      ],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+    } as never);
 
     const res = await get('/api/v1/schedule/exams', admin());
 
@@ -538,15 +539,20 @@ describe('GET /api/v1/schedule/exams', () => {
       page: 1,
       pageSize: 20,
     });
-    expect(scheduleRepo.listExamEntries).toHaveBeenCalledWith(
-      getDbStub(),
+    expect(schedule.listExamEntries).toHaveBeenCalledWith(
+      ctxFor('admin'),
       { page: 1, pageSize: 20, q: undefined },
       allFilters
     );
   });
 
   it('admin parses all exam filters', async () => {
-    vi.mocked(scheduleRepo.listExamEntries).mockResolvedValueOnce({ rows: [row], total: 1 } as never);
+    vi.mocked(schedule.listExamEntries).mockResolvedValueOnce({
+      data: [],
+      total: 0,
+      page: 2,
+      pageSize: 10,
+    } as never);
 
     const res = await get(
       `/api/v1/schedule/exams?subjectId=${SUBJECT_ID}&courseId=${COURSE_ID}&semester=3&academicTerm=2026-S1&page=2&pageSize=10&q=math`,
@@ -554,8 +560,8 @@ describe('GET /api/v1/schedule/exams', () => {
     );
 
     expect(res.status).toBe(200);
-    expect(scheduleRepo.listExamEntries).toHaveBeenCalledWith(
-      getDbStub(),
+    expect(schedule.listExamEntries).toHaveBeenCalledWith(
+      ctxFor('admin'),
       { page: 2, pageSize: 10, q: 'math' },
       {
         subjectId: SUBJECT_ID,
@@ -567,41 +573,46 @@ describe('GET /api/v1/schedule/exams', () => {
   });
 
   it('student lists published own cohort exams', async () => {
-    vi.mocked(scopeLib.studentIdForUser).mockResolvedValueOnce(STUDENT_ID);
-    vi.mocked(peopleRepo.getStudentById).mockResolvedValueOnce({ student: { programId: 'course-1', currentSemester: 1 } } as never);
-    vi.mocked(scheduleRepo.listExamEntries).mockResolvedValueOnce({ rows: [row], total: 1 } as never);
+    vi.mocked(scopeLib.studentCohortForUser).mockResolvedValueOnce({
+      programId: 'course-1',
+      currentSemester: 1,
+    });
+    vi.mocked(schedule.listExamEntries).mockResolvedValueOnce({
+      data: [],
+      total: 0,
+      page: 1,
+      pageSize: 20,
+    } as never);
 
     const res = await get('/api/v1/schedule/exams', student());
 
     expect(res.status).toBe(200);
-    expect(scopeLib.studentIdForUser).toHaveBeenCalledWith(getDbStub(), TEST_USER.id);
-    expect(peopleRepo.getStudentById).toHaveBeenCalledWith(getDbStub(), STUDENT_ID);
-    expect(scheduleRepo.listExamEntries).toHaveBeenCalledWith(
-      getDbStub(),
+    expect(scopeLib.studentCohortForUser).toHaveBeenCalledWith(getDbStub(), TEST_USER.id);
+    expect(schedule.listExamEntries).toHaveBeenCalledWith(
+      ctxFor('student'),
       { page: 1, pageSize: 20, q: undefined },
       { publicationState: 'published', courseId: 'course-1', semester: 1 }
     );
   });
 
   it('student without profile gets empty list', async () => {
-    vi.mocked(scopeLib.studentIdForUser).mockResolvedValueOnce(null);
+    vi.mocked(scopeLib.studentCohortForUser).mockResolvedValueOnce(null);
 
     const res = await get('/api/v1/schedule/exams', student());
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ data: [], total: 0, page: 1, pageSize: 20 });
-    expect(scheduleRepo.listExamEntries).not.toHaveBeenCalled();
+    expect(schedule.listExamEntries).not.toHaveBeenCalled();
   });
 
   it('student with incomplete profile gets empty list', async () => {
-    vi.mocked(scopeLib.studentIdForUser).mockResolvedValueOnce(STUDENT_ID);
-    vi.mocked(peopleRepo.getStudentById).mockResolvedValueOnce({ student: { programId: null, currentSemester: null } } as never);
+    vi.mocked(scopeLib.studentCohortForUser).mockResolvedValueOnce(null);
 
     const res = await get('/api/v1/schedule/exams', student());
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ data: [], total: 0, page: 1, pageSize: 20 });
-    expect(scheduleRepo.listExamEntries).not.toHaveBeenCalled();
+    expect(schedule.listExamEntries).not.toHaveBeenCalled();
   });
 });
 
@@ -629,7 +640,7 @@ describe('POST /api/v1/schedule/exams', () => {
 
     expect(res.status).toBe(201);
     expect(await res.json()).toEqual({ exam: created });
-    expect(schedule.createExamEntry).toHaveBeenCalledWith(ctxFor(), body);
+    expect(schedule.createExamEntry).toHaveBeenCalledWith(ctxFor('admin'), body);
   });
 
   it('rejects invalid input', async () => {
@@ -648,7 +659,7 @@ describe('POST /api/v1/schedule/exams', () => {
 
     expect(res.status).toBe(422);
     expect((await readJson<ApiErrorBody>(res)).error.code).toBe('SUBJECT_NOT_OFFERED');
-    expect(schedule.createExamEntry).toHaveBeenCalledWith(ctxFor(), body);
+    expect(schedule.createExamEntry).toHaveBeenCalledWith(ctxFor('admin'), body);
   });
 
   it('time conflict → 422', async () => {
@@ -660,7 +671,7 @@ describe('POST /api/v1/schedule/exams', () => {
 
     expect(res.status).toBe(422);
     expect((await readJson<ApiErrorBody>(res)).error.code).toBe('EXAM_CONFLICT');
-    expect(schedule.createExamEntry).toHaveBeenCalledWith(ctxFor(), body);
+    expect(schedule.createExamEntry).toHaveBeenCalledWith(ctxFor('admin'), body);
   });
 });
 
@@ -677,7 +688,7 @@ describe('PATCH /api/v1/schedule/exams/:id', () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ exam: updated });
-    expect(schedule.updateExamEntry).toHaveBeenCalledWith(ctxFor(), EXAM_ID, { venue: 'Room 202' });
+    expect(schedule.updateExamEntry).toHaveBeenCalledWith(ctxFor('admin'), EXAM_ID, { venue: 'Room 202' });
   });
 
   it('rejects a malformed id', async () => {
@@ -710,7 +721,7 @@ describe('PATCH /api/v1/schedule/exams/:id/publish', () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ exam: updated });
-    expect(schedule.publishExamEntry).toHaveBeenCalledWith(ctxFor(), EXAM_ID, 'published');
+    expect(schedule.publishExamEntry).toHaveBeenCalledWith(ctxFor('admin'), EXAM_ID, 'published');
   });
 
   it.each(['draft', 'archived'] as const)('admin sets publication state to %s', async (state) => {
@@ -721,7 +732,7 @@ describe('PATCH /api/v1/schedule/exams/:id/publish', () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ exam: updated });
-    expect(schedule.publishExamEntry).toHaveBeenCalledWith(ctxFor(), EXAM_ID, state);
+    expect(schedule.publishExamEntry).toHaveBeenCalledWith(ctxFor('admin'), EXAM_ID, state);
   });
 
   it('rejects an invalid publication state', async () => {
@@ -745,7 +756,7 @@ describe('PATCH /api/v1/schedule/exams/:id/publish', () => {
         message: 'Cannot publish: the cohort has an overlapping published exam',
       },
     });
-    expect(schedule.publishExamEntry).toHaveBeenCalledWith(ctxFor(), EXAM_ID, 'published');
+    expect(schedule.publishExamEntry).toHaveBeenCalledWith(ctxFor('admin'), EXAM_ID, 'published');
   });
 
   it('not-found → 404', async () => {
@@ -770,7 +781,7 @@ describe('DELETE /api/v1/schedule/exams/:id', () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ message: 'Exam entry removed' });
-    expect(schedule.deleteExamEntry).toHaveBeenCalledWith(ctxFor(), EXAM_ID);
+    expect(schedule.deleteExamEntry).toHaveBeenCalledWith(ctxFor('admin'), EXAM_ID);
   });
 
   it('rejects a malformed id', async () => {
@@ -791,7 +802,7 @@ describe('DELETE /api/v1/schedule/exams/:id', () => {
     expect(await readJson<ApiErrorBody>(res)).toMatchObject({
       error: { code: 'EXAM_PUBLISHED', message: 'Unpublish the exam entry before deleting it' },
     });
-    expect(schedule.deleteExamEntry).toHaveBeenCalledWith(ctxFor(), EXAM_ID);
+    expect(schedule.deleteExamEntry).toHaveBeenCalledWith(ctxFor('admin'), EXAM_ID);
   });
 
   it('not-found → 404', async () => {

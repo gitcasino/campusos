@@ -10,7 +10,7 @@
 
 CampusOS is a deployable college management system for three authenticated
 roles: administrators, faculty, and students. The product includes role-aware
-dashboards, account and profile management, academic records, scheduling,
+dashboards, profile management, academic records, scheduling,
 learning materials, submissions and grading, fees, circulars, reports, an audit
 trail, global search, and an optional database-grounded AI assistant.
 
@@ -29,8 +29,8 @@ an implementation detail is more specific than this document.
 - Email/password authentication and database-backed sessions
 - Admin, faculty, and student roles
 - Role-specific dashboards and navigation
-- Student self-registration and administrator-managed account provisioning
-- Student, faculty, and account lifecycle management
+- Manually provisioned accounts with role/profile pairing; no public self-registration
+- Student and faculty record management
 - Programs, subjects, subject offerings, and faculty-subject assignments
 - Class timetable and examination scheduling
 - Results, notes, assignments, submissions, grading, circulars, and fees
@@ -61,14 +61,14 @@ an implementation detail is more specific than this document.
 
 | Role | Primary capabilities |
 |---|---|
-| `admin` | Manage all institutional data, accounts, roles, fees, reports, and audit history |
+| `admin` | Manage institutional data, fees, reports, session revocation, and audit history |
 | `faculty` | View directories; manage notes, assignments, results, and grading for assigned subjects |
 | `student` | View own academic records, submit assignments, view own fees/results, manage own profile/sessions |
 
-Roles are stored on the `user` row. Public registration always creates a
-`student`; role is never accepted from a public registration request.
-Administrators create faculty and admin accounts through the account-management
-API.
+Roles are stored on the `user` row. Public signup is disabled at the Better
+Auth provider level; role is never accepted from a public request. The developer
+provisions identity, Better Auth credential, and matching student/faculty
+profile rows manually in PostgreSQL with consistent foreign keys and roles.
 
 ### 3.2 Enforcement
 
@@ -90,7 +90,6 @@ Public routes:
 | Route | Purpose |
 |---|---|
 | `/login` | Sign in |
-| `/register` | Student self-registration |
 
 Authenticated routes:
 
@@ -101,7 +100,6 @@ Authenticated routes:
 | `/reports` | Institutional reports | admin |
 | `/students` | Student directory and management | admin, faculty |
 | `/faculty` | Faculty directory and management | admin, faculty |
-| `/accounts` | User account management | admin |
 | `/programs` | Program catalog | admin |
 | `/subjects` | Subject catalog | admin |
 | `/offerings` | Subject offerings | admin |
@@ -133,14 +131,15 @@ global search, and a circulars shortcut.
 - Email/password login with Better Auth and PostgreSQL-backed sessions.
 - Sessions last 7 days unless revoked or expired.
 - Logout clears the session cookie.
-- Students may self-register; registration schemas reject client-supplied roles.
-- A student profile is created automatically after registration. Failure to
-  create the profile does not roll back the account.
+- Public signup is disabled at Better Auth; only manually provisioned accounts
+  can sign in.
+- Identity, credential, and matching student/faculty profile rows are created
+  manually in PostgreSQL with consistent roles and foreign keys.
 - Users can change their own password and list/revoke their own sessions.
-- Administrators can reset passwords, revoke sessions, disable/enable accounts,
-  change roles, and delete accounts. Admins cannot demote themselves.
-- Password resets and disabled accounts revoke affected sessions.
-- There is no public password-reset flow; resets are administrator-mediated.
+- Administrators can list and revoke sessions; there is no application-level
+  account creation, role assignment, password reset, disable/enable, or deletion.
+- Disabled accounts are rejected at login and on authenticated requests.
+- There is no public password-reset flow.
 
 ### 5.2 Dashboards
 
@@ -168,11 +167,9 @@ hard-coded.
 - Faculty employment states: `active`, `on_leave`, `terminated`, `retired`.
 - Students are archived instead of hard-deleted.
 - Student and faculty records are listable and searchable, with pagination and
-  filters.
-- Admin accounts support role assignment, password reset, disable/enable, and
-  deletion.
-- Creating student or faculty profiles requires linking an existing user
-  account.
+  filters, and can be edited by administrators.
+- Student and faculty profiles are provisioned manually in PostgreSQL together
+  with their linked user and credential rows.
 
 ### 5.4 Programs, subjects, and offerings
 
@@ -336,8 +333,8 @@ The REST API is versioned under `/api/v1`.
 
 | Group | Responsibilities |
 |---|---|
-| `/api/v1/auth` | login, register, logout, current user, password change, own sessions, admin password reset/session management |
-| `/api/v1/people` | own profile, students, students/me, faculty, admin user accounts |
+| `/api/v1/auth` | login, logout, current user, password change, own sessions, admin session management |
+| `/api/v1/people` | own profile, students, students/me, faculty |
 | `/api/v1/academic` | courses, subjects, subject offerings, faculty subjects |
 | `/api/v1/schedule` | timetable and exams |
 | `/api/v1/learning` | results, notes, assignments, submissions, grading |
@@ -414,15 +411,17 @@ edited; schema changes generate new migrations through
 
 ### 7.3 Development seed
 
-`pnpm db:seed` creates a deterministic, internally consistent development
-dataset: demo accounts for all three roles on `campusdemo.edu`, realistic
-programs and subjects, students and faculty, offerings, faculty assignments,
+`pnpm db:seed` creates a deterministic, internally consistent academic
+development dataset: programs and subjects, offerings, faculty assignments,
 timetable entries, exams, results, notes, assignments, submissions, fees,
-circulars, and audit events.
+circulars, and audit events. User, credential, and student/faculty profile rows
+must be provisioned manually before seeding; academic rows reference their
+deterministic IDs.
 
-- All demo accounts use the documented password `CampusDemo#2026`.
+- The seed never creates accounts, credentials, sessions, or profiles.
 - Re-running the seed is safe and idempotent.
-- `SEED_RESET=1 pnpm db:seed` performs a destructive development-only reset.
+- `SEED_RESET=1 pnpm db:seed` truncates seeded academic tables only; identity,
+  credential, and profile tables are never truncated.
 - Seeding is refused when `APP_ENV` or `NODE_ENV` is `production`.
 - Seed data is never required in production and is never presented as real
   institutional data.
@@ -564,9 +563,7 @@ files, never through source code.
 - The AI provider is never the system of record.
 - Rate limits:
   - login: 10 requests per 15 minutes per IP
-  - registration: 20 per 15 minutes per IP
   - password change: 10 per 15 minutes per authenticated user
-  - admin password reset: 30 per 15 minutes
   - AI assistant: 20 requests per hour per IP
 - Production rate-limit counters are shared through PostgreSQL.
 - Missing trusted client identity or an unavailable counter store fails closed
@@ -598,8 +595,8 @@ images. It does not permit `unsafe-eval` or wildcard sources.
 
 - TypeScript is strict.
 - API and web workspaces use Vitest.
-- Test coverage includes authentication, registration and role stamping,
-  middleware, validation, pagination, security configuration, route
+- Test coverage includes signup rejection, existing-account login, middleware,
+  validation, pagination, security configuration, route
   authorization, services, repositories, scheduling conflicts, learning rules,
   audit logging, rate limiting, AI tools, cron cleanup, and frontend
   smoke/security tests.
@@ -613,9 +610,9 @@ images. It does not permit `unsafe-eval` or wildcard sources.
 
 ## 14. Acceptance scenarios
 
-1. **Student registration and login** — a visitor registers through `/register`;
-   the server stamps `student`, creates a student profile, and the dashboard
-   loads live own-record data.
+1. **Provisioned student login** — the developer provisions a student account
+   with its matching profile; the student signs in and the dashboard loads live
+   own-record data.
 2. **Student assignment flow** — a student sees a published assignment, submits
    text, receives `submitted` or `late`, and cannot see another student's work.
 3. **Student result publication** — a draft result is hidden; after publication,
@@ -624,9 +621,8 @@ images. It does not permit `unsafe-eval` or wildcard sources.
    update changes the derived status and writes an audit event.
 5. **Faculty grading** — faculty see only assigned subjects and can grade an
    authorized submission.
-6. **Administrator account lifecycle** — an admin creates an account, changes
-   its role, resets its password, disables it, and confirms sessions are
-   revoked.
+6. **Administrator session management** — an admin lists another user's active
+   sessions and revokes one by id.
 7. **Administrator scheduling** — an admin creates timetable and exam entries;
    overlapping bookings are rejected before publication.
 8. **Global search** — results differ by role and never expose unauthorized

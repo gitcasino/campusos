@@ -3,13 +3,11 @@ import type { ReactNode } from 'react';
 import { AuthProvider, useAuth } from './hooks/useAuth';
 import { Layout } from './components/Layout';
 import { Login } from './pages/Login';
-import { Register } from './pages/Register';
 import { Dashboard } from './pages/Dashboard';
 import { AssistantPage } from './pages/Assistant';
 import { ReportsPage } from './pages/Reports';
 import { StudentsPage } from './pages/Students';
 import { FacultyPage } from './pages/Faculty';
-import { AccountsPage } from './pages/Accounts';
 import { CatalogPage } from './pages/Catalog';
 import { OfferingsPage } from './pages/Offerings';
 import { TimetablePage } from './pages/Timetable';
@@ -35,7 +33,6 @@ const ROUTE_ROLES: Record<string, Role[]> = {
   '/reports': ['admin'],
   '/students': ['admin', 'faculty'],
   '/faculty': ['admin', 'faculty'],
-  '/accounts': ['admin'],
   '/programs': ['admin'],
   '/subjects': ['admin'],
   '/offerings': ['admin'],
@@ -71,7 +68,6 @@ function App() {
       <AuthProvider>
         <Routes>
           <Route path="/login" element={<Login />} />
-          <Route path="/register" element={<Register />} />
           <Route
             path="/"
             element={
@@ -103,14 +99,6 @@ function App() {
               element={
                 <RequireRole roles={ROUTE_ROLES['/faculty']}>
                   <FacultyPage />
-                </RequireRole>
-              }
-            />
-            <Route
-              path="accounts"
-              element={
-                <RequireRole roles={ROUTE_ROLES['/accounts']}>
-                  <AccountsPage />
                 </RequireRole>
               }
             />

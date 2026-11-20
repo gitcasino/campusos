@@ -1,8 +1,8 @@
 // Batch 5B — validation behavior through the registered application
 // (src/index.ts). Real @hono/zod-validator + the global rewriter run for
 // real; only the Better Auth and Neon boundaries are stubbed (preamble
-// below). Login/register are JSON-validated endpoints reachable without a
-// session; authenticated admin routes exercise query and path validation.
+// below). Login is a JSON-validated endpoint reachable without a session;
+// authenticated admin routes exercise query and path validation.
 //
 // The validation-error envelope rewriter accepts both zod v3's
 // `{ success: false, error: { issues: [...] } }` shape and zod v4's
@@ -17,6 +17,7 @@ import app from './index';
 import {
   ALLOWED_ORIGIN,
   UUID_V4,
+  getAuthStub,
   installTestEnv,
   postJson,
   resetBoundaryStubs,
@@ -109,7 +110,7 @@ describe('sanitized validation failures (zod v4)', () => {
     ]);
   });
 
-  it('rejects unknown keys on the strict register schema (client role injection)', async () => {
+  it('does not expose a public registration endpoint (client role injection)', async () => {
     const res = await app.request(
       '/api/v1/auth/register',
       postJson(
@@ -123,11 +124,8 @@ describe('sanitized validation failures (zod v4)', () => {
       )
     );
 
-    expect(res.status).toBe(400);
-    const body = (await res.json()) as ValidationErrorBody;
-    expect(body.error.code).toBe('VALIDATION_FAILED');
-    expect(JSON.stringify(body)).toContain('role');
-    expect(JSON.stringify(body)).not.toContain('ZodError');
+    expect(res.status).toBe(404);
+    expect(getAuthStub().api.signUpEmail).not.toHaveBeenCalled();
   });
 
   it('rewrites query validation failures', async () => {

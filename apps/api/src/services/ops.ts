@@ -11,7 +11,7 @@ import { subjectsForFaculty, subjectIdsForFaculty } from '../repositories/academ
 import { writeAudit } from '../lib/audit';
 import { type ListQuery } from '../lib/pagination';
 import { business, notFound } from '../lib/errors';
-import type { AuthCtx } from './people';
+import type { AuthCtx } from '../lib/auth-context';
 
 // Circulars (spec 5.9) --------------------------------------------------------
 
@@ -55,28 +55,55 @@ export async function updateCircular(ctx: AuthCtx, id: string, patch: Partial<Ci
         : patch.publishedAt ? new Date(patch.publishedAt) : undefined,
     expiresAt: patch.expiresAt ? new Date(patch.expiresAt) : undefined,
   });
+  if (!updated) {
+    const current = await opsRepo.getCircularById(ctx.db, id);
+    if (!current) throw notFound('Circular');
+    throw business('CIRCULAR_WRITE_REJECTED', 'Circular could not be updated');
+  }
   await writeAudit(ctx.db, {
     actorUserId: ctx.actorUserId,
     action: 'circular.updated',
     resourceType: 'circular',
     resourceId: id,
     requestId: ctx.requestId,
-    metadata: { state: updated?.state },
+    metadata: { state: updated.state },
   });
-  return updated!;
+  return updated;
 }
 
 export async function deleteCircular(ctx: AuthCtx, id: string) {
-  const existing = await opsRepo.getCircularById(ctx.db, id);
-  if (!existing) throw notFound('Circular');
-  await opsRepo.deleteCircular(ctx.db, id);
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'circular.deleted',
-    resourceType: 'circular',
-    resourceId: id,
-    requestId: ctx.requestId,
-  });
+  let current = await opsRepo.getCircularById(ctx.db, id);
+  if (!current) throw notFound('Circular');
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (current.state === 'draft') {
+      const deleted = await opsRepo.deleteCircular(ctx.db, id);
+      if (deleted) {
+        await writeAudit(ctx.db, {
+          actorUserId: ctx.actorUserId,
+          action: 'circular.deleted',
+          resourceType: 'circular',
+          resourceId: id,
+          requestId: ctx.requestId,
+        });
+        return;
+      }
+    } else {
+      const archived = await opsRepo.archiveCircular(ctx.db, id);
+      if (archived) {
+        await writeAudit(ctx.db, {
+          actorUserId: ctx.actorUserId,
+          action: 'circular.archived',
+          resourceType: 'circular',
+          resourceId: id,
+          requestId: ctx.requestId,
+        });
+        return;
+      }
+    }
+    current = await opsRepo.getCircularById(ctx.db, id);
+    if (!current) throw notFound('Circular');
+  }
+  throw business('CIRCULAR_DELETE_REJECTED', 'Circular could not be deleted');
 }
 
 export async function listCirculars(ctx: AuthCtx, query: ListQuery, filter: opsRepo.CircularFilter) {
@@ -95,18 +122,60 @@ export interface FeeInput {
   paymentReference?: string;
 }
 
+type FeeStatus = FeeRecord['status'];
+
+const roundFeeAmount = (value: number) => Number(value.toFixed(2));
+
+function assertFeeAmounts(amountDue: number, amountPaid: number) {
+  if (!Number.isFinite(amountDue) || amountDue < 0) {
+    throw business('INVALID_FEE_AMOUNT', 'Amount due cannot be negative');
+  }
+  if (!Number.isFinite(amountPaid) || amountPaid < 0) {
+    throw business('INVALID_FEE_AMOUNT', 'Amount paid cannot be negative');
+  }
+  if (roundFeeAmount(amountPaid) > roundFeeAmount(amountDue)) {
+    throw business('PAID_EXCEEDS_DUE', 'Amount paid cannot exceed the amount due');
+  }
+}
+
+function deriveFeeStatus(amountDue: number, amountPaid: number, dueDate: string, now = Date.now()): FeeStatus {
+  const outstanding = roundFeeAmount(amountDue - amountPaid);
+  const overdue = outstanding > 0 && new Date(`${dueDate}T23:59:59.999Z`).getTime() < now;
+  return outstanding <= 0 ? 'paid' : overdue ? 'overdue' : amountPaid > 0 ? 'partially_paid' : 'unpaid';
+}
+
+function duplicateFeeError(existingId?: string) {
+  return business(
+    'DUPLICATE_FEE',
+    'A fee record already exists for this student, fee type and academic term',
+    existingId ? { existingFeeId: existingId } : undefined
+  );
+}
+
 export async function createFee(ctx: AuthCtx, input: FeeInput): Promise<FeeRecord> {
-  if (input.amountDue < 0) throw business('INVALID_FEE_AMOUNT', 'Amount due cannot be negative');
-  const created = await opsRepo.insertFee(ctx.db, {
+  assertFeeAmounts(input.amountDue, 0);
+  const key = {
     studentId: input.studentId,
     feeType: input.feeType,
     academicTerm: input.academicTerm,
-    amountDue: input.amountDue.toFixed(2),
+  };
+  const duplicate = await opsRepo.findFeeByBusinessKey(ctx.db, key);
+  if (duplicate) throw duplicateFeeError(duplicate.id);
+  const amountDue = roundFeeAmount(input.amountDue);
+  const created = await opsRepo.createFeeAtomically(ctx.db, {
+    id: crypto.randomUUID(),
+    ...key,
+    amountDue: amountDue.toFixed(2),
     amountPaid: '0',
     dueDate: input.dueDate,
     paymentReference: input.paymentReference,
-    status: 'unpaid',
+    status: deriveFeeStatus(amountDue, 0, input.dueDate),
   });
+  if (!created) {
+    const duplicateAfter = await opsRepo.findFeeByBusinessKey(ctx.db, key);
+    if (duplicateAfter) throw duplicateFeeError(duplicateAfter.id);
+    throw business('FEE_WRITE_REJECTED', 'Fee record could not be created');
+  }
   await writeAudit(ctx.db, {
     actorUserId: ctx.actorUserId,
     action: 'fee.created',
@@ -132,32 +201,48 @@ export async function patchFee(ctx: AuthCtx, id: string, patch: FeePatchInput): 
 
   const due = Number(existing.amountDue);
   let paid = Number(existing.amountPaid);
+  assertFeeAmounts(due, paid);
 
   if (patch.addPayment !== undefined) {
-    if (patch.addPayment <= 0) throw business('INVALID_FEE_AMOUNT', 'Payment amount must be positive');
+    if (!Number.isFinite(patch.addPayment) || patch.addPayment <= 0) {
+      throw business('INVALID_FEE_AMOUNT', 'Payment amount must be positive');
+    }
     paid += patch.addPayment;
   }
   if (patch.amountPaid !== undefined) {
+    if (!Number.isFinite(patch.amountPaid) || patch.amountPaid < 0) {
+      throw business('INVALID_FEE_AMOUNT', 'Amount paid cannot be negative');
+    }
     paid = patch.amountPaid;
   }
-  if (paid < 0) throw business('INVALID_FEE_AMOUNT', 'Amount paid cannot be negative');
-  if (paid > due) {
-    throw business('PAID_EXCEEDS_DUE', 'Amount paid cannot exceed the amount due');
-  }
+  assertFeeAmounts(due, paid);
 
+  const roundedDue = roundFeeAmount(due);
+  const roundedPaid = roundFeeAmount(paid);
   const dueDate = patch.dueDate ?? existing.dueDate;
-  const outstanding = due - paid;
-  const overdue = outstanding > 0 && new Date(`${dueDate}T23:59:59.999Z`).getTime() < Date.now();
-  const status: 'unpaid' | 'partially_paid' | 'paid' | 'overdue' =
-    outstanding <= 0 ? 'paid' : overdue ? 'overdue' : paid > 0 ? 'partially_paid' : 'unpaid';
+  const status = deriveFeeStatus(roundedDue, roundedPaid, dueDate);
 
-  const updated = await opsRepo.updateFee(ctx.db, id, {
-    amountPaid: paid.toFixed(2),
+  const updated = await opsRepo.updateFeeAtomically(ctx.db, id, {
+    amountPaid: roundedPaid.toFixed(2),
     paymentReference: patch.paymentReference ?? existing.paymentReference,
     dueDate,
     status,
+    expectedAmountDue: existing.amountDue,
+    expectedAmountPaid: existing.amountPaid,
+    expectedPaymentReference: existing.paymentReference,
+    expectedDueDate: existing.dueDate,
+    expectedStatus: existing.status,
   });
-  if (!updated) throw notFound('Fee record');
+  if (!updated) {
+    const current = await opsRepo.getFeeById(ctx.db, id);
+    if (!current) throw notFound('Fee record');
+    const currentDue = Number(current.amountDue);
+    const currentPaid = Number(current.amountPaid);
+    assertFeeAmounts(currentDue, currentPaid);
+    const attemptedPaid = patch.amountPaid ?? currentPaid + (patch.addPayment ?? 0);
+    assertFeeAmounts(currentDue, attemptedPaid);
+    throw business('FEE_WRITE_REJECTED', 'Fee record could not be updated');
+  }
   await writeAudit(ctx.db, {
     actorUserId: ctx.actorUserId,
     action: 'fee.updated',
@@ -170,12 +255,15 @@ export async function patchFee(ctx: AuthCtx, id: string, patch: FeePatchInput): 
 }
 
 export async function deleteFee(ctx: AuthCtx, id: string) {
-  const existing = await opsRepo.getFeeById(ctx.db, id);
-  if (!existing) throw notFound('Fee record');
-  if (existing.status !== 'unpaid' && Number(existing.amountPaid) > 0) {
-    throw business('FEE_HAS_PAYMENTS', 'Fee records with recorded payments cannot be deleted');
+  const deleted = await opsRepo.deleteFeeAtomically(ctx.db, id);
+  if (!deleted) {
+    const existing = await opsRepo.getFeeById(ctx.db, id);
+    if (!existing) throw notFound('Fee record');
+    if (existing.status !== 'unpaid' && Number(existing.amountPaid) > 0) {
+      throw business('FEE_HAS_PAYMENTS', 'Fee records with recorded payments cannot be deleted');
+    }
+    throw business('FEE_WRITE_REJECTED', 'Fee record could not be deleted');
   }
-  await opsRepo.deleteFeeRecord(ctx.db, id);
   await writeAudit(ctx.db, {
     actorUserId: ctx.actorUserId,
     action: 'fee.deleted',

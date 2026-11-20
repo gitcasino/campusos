@@ -4,7 +4,7 @@
 import { useState } from 'react';
 import { useAuth } from '../hooks/useAuth';
 import { useResource } from '../hooks/useResource';
-import { patch, post } from '../api/client';
+import { errorMessage, patch, post } from '../api/client';
 import type { Course, Subject } from '../api/types';
 import {
   ErrorBanner,
@@ -15,7 +15,6 @@ import {
   RecordForm,
   StatusBadge,
   TableCard,
-  errorMessage,
   type FieldDef,
 } from '../components/ui';
 

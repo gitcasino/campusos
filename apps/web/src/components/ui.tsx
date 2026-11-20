@@ -1,8 +1,7 @@
 // Shared CRUD/list-building blocks used by the domain pages.
 // Built from the shared CampusOS surface-card, table, form and button classes.
 
-import type { ReactNode } from 'react';
-import { ApiError } from '../api/client';
+import type { FormEvent, ReactNode } from 'react';
 
 // ---------------------------------------------------------------------
 // Page header
@@ -238,7 +237,7 @@ export function Modal({ title, open, onClose, children }: { title: string; open:
 }
 
 // ---------------------------------------------------------------------
-// Record form (field descriptors → template form classes)
+// Record form (field descriptors → shared form classes)
 // ---------------------------------------------------------------------
 
 export interface FieldDef {
@@ -259,7 +258,7 @@ export function RecordForm({ fields, initial, error, busy, submitLabel = 'Save',
   onSubmit: (values: Record<string, string>) => void;
   onCancel: () => void;
 }) {
-  function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
     const values: Record<string, string> = {};
@@ -312,18 +311,4 @@ export function RecordForm({ fields, initial, error, busy, submitLabel = 'Save',
       </div>
     </form>
   );
-}
-
-// ---------------------------------------------------------------------
-// Error helpers
-// ---------------------------------------------------------------------
-
-export function errorMessage(err: unknown): string {
-  if (err instanceof ApiError) {
-    return err.message;
-  }
-  if (err instanceof Error) {
-    return err.message;
-  }
-  return 'Something went wrong';
 }

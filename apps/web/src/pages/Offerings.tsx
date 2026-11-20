@@ -4,9 +4,9 @@
 import { useState } from 'react';
 import { useAuth } from '../hooks/useAuth';
 import { useResource } from '../hooks/useResource';
-import { del, post } from '../api/client';
+import { del, errorMessage, post } from '../api/client';
 import type { Course, FacultySubject, Subject, SubjectOffering } from '../api/types';
-import { ErrorBanner, LoadingBar, Modal, PageHeader, RecordForm, TableCard, errorMessage, type FieldDef } from '../components/ui';
+import { ErrorBanner, LoadingBar, Modal, PageHeader, RecordForm, TableCard, type FieldDef } from '../components/ui';
 type OfferingsTab = 'offerings' | 'assignments';
 
 export function OfferingsPage({ tab }: { tab: OfferingsTab }) {

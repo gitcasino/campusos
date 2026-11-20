@@ -113,11 +113,12 @@ const patch = (path: string, body: unknown, headers: Record<string, string> = {}
 const del = (path: string, headers: Record<string, string> = {}) =>
   request('DELETE', path, undefined, headers);
 
-function ctxFor() {
+function ctxFor(role: 'admin' | 'faculty' | 'student') {
   return {
     db: getDbStub(),
     actorUserId: TEST_USER.id,
     requestId: expect.stringMatching(UUID_V4),
+    role,
   };
 }
 
@@ -196,6 +197,30 @@ describe('authorization — admin-only endpoints', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Shared authentication context
+// ---------------------------------------------------------------------------
+
+describe('authentication context', () => {
+  it('hands the actor role to the service (one context for every route)', async () => {
+    vi.mocked(academic.listCourses).mockResolvedValueOnce({
+      data: [],
+      total: 0,
+      page: 1,
+      pageSize: 20,
+    } as never);
+
+    const res = await get('/api/v1/academic/courses', faculty());
+
+    expect(res.status).toBe(200);
+    expect(academic.listCourses).toHaveBeenCalledWith(
+      expect.objectContaining({ role: 'faculty', actorUserId: TEST_USER.id }),
+      expect.anything(),
+      expect.anything()
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
 // GET /api/v1/academic/courses
 // ---------------------------------------------------------------------------
 
@@ -209,7 +234,7 @@ describe('GET /api/v1/academic/courses', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual(result);
     expect(academic.listCourses).toHaveBeenCalledWith(
-      ctxFor(),
+      ctxFor('admin'),
       { page: 1, pageSize: 20, q: undefined },
       { isActive: undefined }
     );
@@ -227,7 +252,7 @@ describe('GET /api/v1/academic/courses', () => {
 
     expect(res.status).toBe(200);
     expect(academic.listCourses).toHaveBeenCalledWith(
-      ctxFor(),
+      ctxFor('admin'),
       { page: 1, pageSize: 20, q: undefined },
       { isActive: true }
     );
@@ -245,7 +270,7 @@ describe('GET /api/v1/academic/courses', () => {
 
     expect(res.status).toBe(200);
     expect(academic.listCourses).toHaveBeenCalledWith(
-      ctxFor(),
+      ctxFor('admin'),
       { page: 1, pageSize: 20, q: undefined },
       { isActive: false }
     );
@@ -263,7 +288,7 @@ describe('GET /api/v1/academic/courses', () => {
 
     expect(res.status).toBe(200);
     expect(academic.listCourses).toHaveBeenCalledWith(
-      ctxFor(),
+      ctxFor('student'),
       expect.anything(),
       expect.anything()
     );
@@ -291,7 +316,7 @@ describe('POST /api/v1/academic/courses', () => {
 
     expect(res.status).toBe(201);
     expect(await res.json()).toEqual({ course: created });
-    expect(academic.createCourse).toHaveBeenCalledWith(ctxFor(), body);
+    expect(academic.createCourse).toHaveBeenCalledWith(ctxFor('admin'), body);
   });
 
   it('rejects invalid input', async () => {
@@ -322,7 +347,7 @@ describe('PATCH /api/v1/academic/courses/:id', () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ course: updated });
-    expect(academic.updateCourse).toHaveBeenCalledWith(ctxFor(), COURSE_ID, { name: 'Updated CS' });
+    expect(academic.updateCourse).toHaveBeenCalledWith(ctxFor('admin'), COURSE_ID, { name: 'Updated CS' });
   });
 
   it('rejects a malformed id', async () => {
@@ -354,7 +379,7 @@ describe('DELETE /api/v1/academic/courses/:id', () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ course: { id: COURSE_ID, isActive: false }, message: 'Program archived' });
-    expect(academic.updateCourse).toHaveBeenCalledWith(ctxFor(), COURSE_ID, { isActive: false });
+    expect(academic.updateCourse).toHaveBeenCalledWith(ctxFor('admin'), COURSE_ID, { isActive: false });
   });
 
   it('rejects a malformed id', async () => {
@@ -388,7 +413,7 @@ describe('GET /api/v1/academic/subjects', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual(result);
     expect(academic.listSubjects).toHaveBeenCalledWith(
-      ctxFor(),
+      ctxFor('admin'),
       { page: 1, pageSize: 20, q: undefined },
       { isActive: undefined }
     );
@@ -406,7 +431,7 @@ describe('GET /api/v1/academic/subjects', () => {
 
     expect(res.status).toBe(200);
     expect(academic.listSubjects).toHaveBeenCalledWith(
-      ctxFor(),
+      ctxFor('admin'),
       { page: 1, pageSize: 20, q: undefined },
       { isActive: false }
     );
@@ -424,7 +449,7 @@ describe('GET /api/v1/academic/subjects', () => {
 
     expect(res.status).toBe(200);
     expect(academic.listSubjects).toHaveBeenCalledWith(
-      ctxFor(),
+      ctxFor('admin'),
       { page: 1, pageSize: 20, q: undefined },
       { isActive: undefined }
     );
@@ -442,7 +467,7 @@ describe('GET /api/v1/academic/subjects', () => {
 
     expect(res.status).toBe(200);
     expect(academic.listSubjects).toHaveBeenCalledWith(
-      ctxFor(),
+      ctxFor('student'),
       expect.anything(),
       expect.anything()
     );
@@ -469,7 +494,7 @@ describe('POST /api/v1/academic/subjects', () => {
 
     expect(res.status).toBe(201);
     expect(await res.json()).toEqual({ subject: created });
-    expect(academic.createSubject).toHaveBeenCalledWith(ctxFor(), body);
+    expect(academic.createSubject).toHaveBeenCalledWith(ctxFor('admin'), body);
   });
 
   it('rejects invalid input', async () => {
@@ -500,7 +525,7 @@ describe('PATCH /api/v1/academic/subjects/:id', () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ subject: updated });
-    expect(academic.updateSubject).toHaveBeenCalledWith(ctxFor(), SUBJECT_ID, { name: 'Updated CS' });
+    expect(academic.updateSubject).toHaveBeenCalledWith(ctxFor('admin'), SUBJECT_ID, { name: 'Updated CS' });
   });
 
   it('rejects a malformed id', async () => {
@@ -532,7 +557,7 @@ describe('DELETE /api/v1/academic/subjects/:id', () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ subject: { id: SUBJECT_ID, isActive: false }, message: 'Subject archived' });
-    expect(academic.updateSubject).toHaveBeenCalledWith(ctxFor(), SUBJECT_ID, { isActive: false });
+    expect(academic.updateSubject).toHaveBeenCalledWith(ctxFor('admin'), SUBJECT_ID, { isActive: false });
   });
 
   it('rejects a malformed id', async () => {
@@ -566,7 +591,7 @@ describe('GET /api/v1/academic/subject-offerings', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual(result);
     expect(academic.listOfferings).toHaveBeenCalledWith(
-      ctxFor(),
+      ctxFor('admin'),
       { page: 1, pageSize: 20, q: undefined },
       { courseId: undefined, subjectId: undefined, semester: undefined }
     );
@@ -584,7 +609,7 @@ describe('GET /api/v1/academic/subject-offerings', () => {
 
     expect(res.status).toBe(200);
     expect(academic.listOfferings).toHaveBeenCalledWith(
-      ctxFor(),
+      ctxFor('admin'),
       { page: 1, pageSize: 20, q: undefined },
       { courseId: COURSE_ID, subjectId: SUBJECT_ID, semester: 1 }
     );
@@ -602,7 +627,7 @@ describe('GET /api/v1/academic/subject-offerings', () => {
 
     expect(res.status).toBe(200);
     expect(academic.listOfferings).toHaveBeenCalledWith(
-      ctxFor(),
+      ctxFor('student'),
       expect.anything(),
       expect.anything()
     );
@@ -630,7 +655,7 @@ describe('POST /api/v1/academic/subject-offerings', () => {
 
     expect(res.status).toBe(201);
     expect(await res.json()).toEqual({ offering: created });
-    expect(academic.createOffering).toHaveBeenCalledWith(ctxFor(), body);
+    expect(academic.createOffering).toHaveBeenCalledWith(ctxFor('admin'), body);
   });
 
   it('rejects a semester below the schema minimum', async () => {
@@ -651,7 +676,7 @@ describe('POST /api/v1/academic/subject-offerings', () => {
     expect(await readJson<ApiErrorBody>(res)).toMatchObject({
       error: { code: 'SEMESTER_OUT_OF_RANGE', message: 'Semester must be between 1 and 4 for CS101' },
     });
-    expect(academic.createOffering).toHaveBeenCalledWith(ctxFor(), body);
+    expect(academic.createOffering).toHaveBeenCalledWith(ctxFor('admin'), body);
   });
 
   it('duplicate offering → 409 CONFLICT', async () => {
@@ -668,7 +693,7 @@ describe('POST /api/v1/academic/subject-offerings', () => {
         message: 'This subject is already offered in that program/semester',
       },
     });
-    expect(academic.createOffering).toHaveBeenCalledWith(ctxFor(), body);
+    expect(academic.createOffering).toHaveBeenCalledWith(ctxFor('admin'), body);
   });
 });
 
@@ -684,7 +709,7 @@ describe('DELETE /api/v1/academic/subject-offerings/:id', () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ message: 'Offering removed' });
-    expect(academic.deleteOffering).toHaveBeenCalledWith(ctxFor(), OFFERING_ID);
+    expect(academic.deleteOffering).toHaveBeenCalledWith(ctxFor('admin'), OFFERING_ID);
   });
 
   it('rejects a malformed id', async () => {
@@ -718,7 +743,7 @@ describe('GET /api/v1/academic/faculty-subjects', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual(result);
     expect(academic.listFacultySubjects).toHaveBeenCalledWith(
-      ctxFor(),
+      ctxFor('admin'),
       { page: 1, pageSize: 20, q: undefined },
       { facultyId: undefined, subjectId: undefined }
     );
@@ -738,7 +763,7 @@ describe('GET /api/v1/academic/faculty-subjects', () => {
     expect(res.status).toBe(200);
     expect(scopeLib.requireFacultyIdForUser).toHaveBeenCalledWith(getDbStub(), TEST_USER.id);
     expect(academic.listFacultySubjects).toHaveBeenCalledWith(
-      ctxFor(),
+      ctxFor('faculty'),
       { page: 1, pageSize: 20, q: undefined },
       { facultyId: FACULTY_ID, subjectId: undefined }
     );
@@ -777,7 +802,7 @@ describe('POST /api/v1/academic/faculty-subjects', () => {
 
     expect(res.status).toBe(201);
     expect(await res.json()).toEqual({ facultySubject: created });
-    expect(academic.createFacultySubject).toHaveBeenCalledWith(ctxFor(), body);
+    expect(academic.createFacultySubject).toHaveBeenCalledWith(ctxFor('admin'), body);
   });
 
   it('rejects invalid input', async () => {
@@ -800,7 +825,7 @@ describe('DELETE /api/v1/academic/faculty-subjects/:id', () => {
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ message: 'Assignment removed' });
-    expect(academic.deleteFacultySubject).toHaveBeenCalledWith(ctxFor(), OFFERING_ID);
+    expect(academic.deleteFacultySubject).toHaveBeenCalledWith(ctxFor('admin'), OFFERING_ID);
   });
 
   it('rejects a malformed id', async () => {

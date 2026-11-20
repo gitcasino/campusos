@@ -114,7 +114,7 @@ interface ToolDef {
   requiredArgs?: string[];
   /** JSON-schema properties advertised through native function calling. */
   properties?: Record<string, { type: 'string'; description: string }>;
-  run: (ctx: AssistantContext, args: Record<string, string>) => Promise<ToolResult>;
+  run: (_ctx: AssistantContext, _args: Record<string, string>) => Promise<ToolResult>;
 }
 
 const tools: ToolDef[] = [

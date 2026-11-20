@@ -1,9 +1,9 @@
-// Sidebar — template shell with role-filtered navigation
+// Sidebar — application shell with role-filtered navigation
 // (spec.md sections 3/12: UI adapts to role; the API remains authoritative).
 
 import { NavLink, Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
-import type { ReactNode } from 'react';
+import type { JSX, ReactNode } from 'react';
 import brandBanner from '../../../../assets/campusos_brand.png';
 
 interface SidebarProps {
@@ -11,7 +11,7 @@ interface SidebarProps {
   onClose: () => void;
 }
 
-/* ---- Icons (template-style stroke icons) ---- */
+/* ---- Icons (stroke icons) ---- */
 const icon = (path: ReactNode) =>
   function Icon() {
     return (
@@ -57,12 +57,6 @@ const FacultyIcon = icon(
     <path d="M16 7V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2" />
     <path d="M12 12v4" />
     <path d="M10 14h4" />
-  </>
-);
-const AccountsIcon = icon(
-  <>
-    <circle cx="12" cy="12" r="3" />
-    <path d="M12 1v4M12 19v4M4.22 4.22l2.83 2.83M16.95 16.95l2.83 2.83M1 12h4M19 12h4M4.22 19.78l2.83-2.83M16.95 7.05l2.83-2.83" />
   </>
 );
 const CatalogIcon = icon(
@@ -168,7 +162,6 @@ const NAV_SECTIONS: NavSection[] = [
     entries: [
       { to: '/students', label: 'Students', Icon: StudentsIcon, roles: ['admin', 'faculty'] },
       { to: '/faculty', label: 'Faculty', Icon: FacultyIcon, roles: ['admin', 'faculty'] },
-      { to: '/accounts', label: 'Accounts', Icon: AccountsIcon, roles: ['admin'] },
     ],
   },
   {

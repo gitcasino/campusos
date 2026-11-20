@@ -17,8 +17,6 @@ import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import app from '../index';
 import * as learning from '../services/learning';
 import * as learningRepo from '../repositories/learning';
-import * as academicRepo from '../repositories/academic';
-import * as peopleRepo from '../repositories/people';
 import * as scopeLib from '../lib/scope';
 import { isUserDisabled } from '../repositories/accounts';
 import { business, conflict, forbidden, notFound } from '../lib/errors';
@@ -50,8 +48,6 @@ vi.mock('../db/client', async () => {
 });
 vi.mock('../services/learning');
 vi.mock('../repositories/learning');
-vi.mock('../repositories/academic');
-vi.mock('../repositories/people');
 vi.mock('../lib/scope');
 vi.mock('../repositories/accounts');
 
@@ -98,8 +94,7 @@ beforeEach(() => {
   vi.mocked(learningRepo.getAssignmentById).mockReset();
   vi.mocked(learningRepo.listSubmissions).mockReset();
   vi.mocked(learningRepo.getSubmissionById).mockReset();
-  vi.mocked(academicRepo.subjectIdsForFaculty).mockReset();
-  vi.mocked(peopleRepo.getStudentById).mockReset();
+  vi.mocked(scopeLib.subjectIdsForFaculty).mockReset();
 });
 
 // ---------------------------------------------------------------------------
@@ -443,27 +438,21 @@ describe('POST /api/v1/learning/results', () => {
     expect(scopeLib.requireFacultyIdForUser).not.toHaveBeenCalled();
   });
 
-  it('faculty creates a result after the subject-assignment check', async () => {
-    vi.mocked(scopeLib.requireFacultyIdForUser).mockResolvedValueOnce(FACULTY_ID);
-    vi.mocked(scopeLib.assertFacultyAssigned).mockResolvedValueOnce(undefined);
+  it('faculty creates a result; the subject assignment is enforced by the service', async () => {
     const created = { id: RESULT_ID, ...body };
     vi.mocked(learning.createResult).mockResolvedValueOnce(created as never);
 
     const res = await post('/api/v1/learning/results', body, faculty());
 
     expect(res.status).toBe(201);
-    expect(scopeLib.requireFacultyIdForUser).toHaveBeenCalledWith(getDbStub(), TEST_USER.id);
-    expect(scopeLib.assertFacultyAssigned).toHaveBeenCalledWith(
-      getDbStub(),
-      FACULTY_ID,
-      SUBJECT_ID
-    );
     expect(learning.createResult).toHaveBeenCalledWith(ctxFor('faculty'), body);
+    // The route no longer resolves the faculty scope itself.
+    expect(scopeLib.requireFacultyIdForUser).not.toHaveBeenCalled();
+    expect(scopeLib.assertFacultyAssigned).not.toHaveBeenCalled();
   });
 
-  it('faculty cannot create a result for an unassigned subject', async () => {
-    vi.mocked(scopeLib.requireFacultyIdForUser).mockResolvedValueOnce(FACULTY_ID);
-    vi.mocked(scopeLib.assertFacultyAssigned).mockRejectedValueOnce(
+  it('surfaces the service refusal for an unassigned subject', async () => {
+    vi.mocked(learning.createResult).mockRejectedValueOnce(
       forbidden('Not assigned to this subject')
     );
 
@@ -471,7 +460,6 @@ describe('POST /api/v1/learning/results', () => {
 
     expect(res.status).toBe(403);
     expect((await readJson<ApiErrorBody>(res)).error.code).toBe('FORBIDDEN');
-    expect(learning.createResult).not.toHaveBeenCalled();
   });
 
   it('rejects invalid result input', async () => {
@@ -522,33 +510,24 @@ describe('PATCH /api/v1/learning/results/:id', () => {
     expect(learning.updateResult).toHaveBeenCalledWith(ctxFor('admin'), RESULT_ID, body);
   });
 
-  it('faculty updates a result for an assigned subject', async () => {
+  it('faculty updates a result; the subject assignment is enforced by the service', async () => {
     const body = { marksObtained: 91 };
     const updated = { id: RESULT_ID, ...body };
-    vi.mocked(learningRepo.getResultById).mockResolvedValueOnce({
-      id: RESULT_ID,
-      subjectId: SUBJECT_ID,
-    } as never);
-    vi.mocked(scopeLib.requireFacultyIdForUser).mockResolvedValueOnce(FACULTY_ID);
-    vi.mocked(scopeLib.assertFacultyAssigned).mockResolvedValueOnce(undefined);
     vi.mocked(learning.updateResult).mockResolvedValueOnce(updated as never);
 
     const res = await patch(`/api/v1/learning/results/${RESULT_ID}`, body, faculty());
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ result: updated });
-    expect(learningRepo.getResultById).toHaveBeenCalledWith(getDbStub(), RESULT_ID);
-    expect(scopeLib.requireFacultyIdForUser).toHaveBeenCalledWith(getDbStub(), TEST_USER.id);
-    expect(scopeLib.assertFacultyAssigned).toHaveBeenCalledWith(
-      getDbStub(),
-      FACULTY_ID,
-      SUBJECT_ID
-    );
     expect(learning.updateResult).toHaveBeenCalledWith(ctxFor('faculty'), RESULT_ID, body);
+    // The route no longer resolves the faculty scope itself.
+    expect(learningRepo.getResultById).not.toHaveBeenCalled();
+    expect(scopeLib.requireFacultyIdForUser).not.toHaveBeenCalled();
+    expect(scopeLib.assertFacultyAssigned).not.toHaveBeenCalled();
   });
 
-  it('faculty gets 404 for a result they cannot resolve', async () => {
-    vi.mocked(learningRepo.getResultById).mockResolvedValueOnce(null as never);
+  it('surfaces the service refusal for a result that does not exist', async () => {
+    vi.mocked(learning.updateResult).mockRejectedValueOnce(notFound('Result'));
 
     const res = await patch(
       `/api/v1/learning/results/${RESULT_ID}`,
@@ -564,17 +543,10 @@ describe('PATCH /api/v1/learning/results/:id', () => {
         requestId: expect.stringMatching(UUID_V4),
       },
     });
-    expect(scopeLib.requireFacultyIdForUser).not.toHaveBeenCalled();
-    expect(learning.updateResult).not.toHaveBeenCalled();
   });
 
-  it('faculty cannot update a result belonging to another subject', async () => {
-    vi.mocked(learningRepo.getResultById).mockResolvedValueOnce({
-      id: RESULT_ID,
-      subjectId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
-    } as never);
-    vi.mocked(scopeLib.requireFacultyIdForUser).mockResolvedValueOnce(FACULTY_ID);
-    vi.mocked(scopeLib.assertFacultyAssigned).mockRejectedValueOnce(
+  it('surfaces the service refusal for a result of another subject', async () => {
+    vi.mocked(learning.updateResult).mockRejectedValueOnce(
       forbidden('Not assigned to this subject')
     );
 
@@ -585,7 +557,7 @@ describe('PATCH /api/v1/learning/results/:id', () => {
     );
 
     expect(res.status).toBe(403);
-    expect(learning.updateResult).not.toHaveBeenCalled();
+    expect((await readJson<ApiErrorBody>(res)).error.code).toBe('FORBIDDEN');
   });
 
   it('rejects a malformed id before reading the resource', async () => {
@@ -683,7 +655,7 @@ describe('GET /api/v1/learning/notes', () => {
 
   it('faculty lists notes restricted to assigned subjects', async () => {
     vi.mocked(scopeLib.requireFacultyIdForUser).mockResolvedValueOnce(FACULTY_ID);
-    vi.mocked(academicRepo.subjectIdsForFaculty).mockResolvedValueOnce([SUBJECT_ID]);
+    vi.mocked(scopeLib.subjectIdsForFaculty).mockResolvedValueOnce([SUBJECT_ID]);
     vi.mocked(learningRepo.listNotes).mockResolvedValueOnce({
       data: [{ id: NOTE_ID }],
       total: 1,
@@ -696,7 +668,7 @@ describe('GET /api/v1/learning/notes', () => {
 
     expect(res.status).toBe(200);
     expect(scopeLib.requireFacultyIdForUser).toHaveBeenCalledWith(getDbStub(), TEST_USER.id);
-    expect(academicRepo.subjectIdsForFaculty).toHaveBeenCalledWith(getDbStub(), FACULTY_ID);
+    expect(scopeLib.subjectIdsForFaculty).toHaveBeenCalledWith(getDbStub(), FACULTY_ID);
     expect(learningRepo.listNotes).toHaveBeenCalledWith(
       getDbStub(),
       { page: 1, pageSize: 20, q: undefined },
@@ -711,7 +683,7 @@ describe('GET /api/v1/learning/notes', () => {
 
   it('faculty defaults omitted course and semester filters', async () => {
     vi.mocked(scopeLib.requireFacultyIdForUser).mockResolvedValueOnce(FACULTY_ID);
-    vi.mocked(academicRepo.subjectIdsForFaculty).mockResolvedValueOnce([SUBJECT_ID]);
+    vi.mocked(scopeLib.subjectIdsForFaculty).mockResolvedValueOnce([SUBJECT_ID]);
     vi.mocked(learningRepo.listNotes).mockResolvedValueOnce({ rows: [], total: 0 } as never);
 
     const res = await get('/api/v1/learning/notes', faculty());
@@ -741,11 +713,10 @@ describe('GET /api/v1/learning/notes', () => {
   });
 
   it('students see only published notes for their program and semester', async () => {
-    vi.mocked(scopeLib.studentIdForUser).mockResolvedValueOnce(STUDENT_ID);
-    vi.mocked(peopleRepo.getStudentById).mockResolvedValueOnce({
-      student: { programId: COURSE_ID, currentSemester: 2 },
-      programName: 'Computer Science',
-    } as never);
+    vi.mocked(scopeLib.studentCohortForUser).mockResolvedValueOnce({
+      programId: COURSE_ID,
+      currentSemester: 2,
+    });
     vi.mocked(learningRepo.listNotes).mockResolvedValueOnce({
       data: [{ id: NOTE_ID }],
       total: 1,
@@ -754,8 +725,7 @@ describe('GET /api/v1/learning/notes', () => {
     const res = await get('/api/v1/learning/notes', student());
 
     expect(res.status).toBe(200);
-    expect(scopeLib.studentIdForUser).toHaveBeenCalledWith(getDbStub(), TEST_USER.id);
-    expect(peopleRepo.getStudentById).toHaveBeenCalledWith(getDbStub(), STUDENT_ID);
+    expect(scopeLib.studentCohortForUser).toHaveBeenCalledWith(getDbStub(), TEST_USER.id);
     expect(learningRepo.listNotes).toHaveBeenCalledWith(
       getDbStub(),
       { page: 1, pageSize: 20, q: undefined },
@@ -768,39 +738,13 @@ describe('GET /api/v1/learning/notes', () => {
     );
   });
 
-  it('students without a profile receive an empty first page', async () => {
-    vi.mocked(scopeLib.studentIdForUser).mockResolvedValueOnce(null);
+  it('students without a configured cohort receive an empty first page', async () => {
+    vi.mocked(scopeLib.studentCohortForUser).mockResolvedValueOnce(null);
 
     const res = await get('/api/v1/learning/notes?page=4&pageSize=5', student());
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ data: [], total: 0, page: 1, pageSize: 5 });
-    expect(learningRepo.listNotes).not.toHaveBeenCalled();
-  });
-
-  it('students with an incomplete cohort receive an empty first page', async () => {
-    vi.mocked(scopeLib.studentIdForUser).mockResolvedValueOnce(STUDENT_ID);
-    vi.mocked(peopleRepo.getStudentById).mockResolvedValueOnce({
-      student: { programId: null, currentSemester: 2 },
-    } as never);
-
-    const res = await get('/api/v1/learning/notes', student());
-
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ data: [], total: 0, page: 1, pageSize: 20 });
-    expect(learningRepo.listNotes).not.toHaveBeenCalled();
-  });
-
-  it('students without a current semester receive an empty first page', async () => {
-    vi.mocked(scopeLib.studentIdForUser).mockResolvedValueOnce(STUDENT_ID);
-    vi.mocked(peopleRepo.getStudentById).mockResolvedValueOnce({
-      student: { programId: COURSE_ID, currentSemester: null },
-    } as never);
-
-    const res = await get('/api/v1/learning/notes', student());
-
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ data: [], total: 0, page: 1, pageSize: 20 });
     expect(learningRepo.listNotes).not.toHaveBeenCalled();
   });
 
@@ -1044,7 +988,7 @@ describe('GET /api/v1/learning/assignments', () => {
 
   it('faculty lists assignments restricted to assigned subjects', async () => {
     vi.mocked(scopeLib.requireFacultyIdForUser).mockResolvedValueOnce(FACULTY_ID);
-    vi.mocked(academicRepo.subjectIdsForFaculty).mockResolvedValueOnce([SUBJECT_ID]);
+    vi.mocked(scopeLib.subjectIdsForFaculty).mockResolvedValueOnce([SUBJECT_ID]);
     vi.mocked(learningRepo.listAssignments).mockResolvedValueOnce({
       data: [{ id: ASSIGNMENT_ID }],
       total: 1,
@@ -1057,7 +1001,7 @@ describe('GET /api/v1/learning/assignments', () => {
 
     expect(res.status).toBe(200);
     expect(scopeLib.requireFacultyIdForUser).toHaveBeenCalledWith(getDbStub(), TEST_USER.id);
-    expect(academicRepo.subjectIdsForFaculty).toHaveBeenCalledWith(getDbStub(), FACULTY_ID);
+    expect(scopeLib.subjectIdsForFaculty).toHaveBeenCalledWith(getDbStub(), FACULTY_ID);
     expect(learningRepo.listAssignments).toHaveBeenCalledWith(
       getDbStub(),
       { page: 1, pageSize: 20, q: undefined },
@@ -1073,7 +1017,7 @@ describe('GET /api/v1/learning/assignments', () => {
 
   it('faculty defaults omitted course and semester filters', async () => {
     vi.mocked(scopeLib.requireFacultyIdForUser).mockResolvedValueOnce(FACULTY_ID);
-    vi.mocked(academicRepo.subjectIdsForFaculty).mockResolvedValueOnce([SUBJECT_ID]);
+    vi.mocked(scopeLib.subjectIdsForFaculty).mockResolvedValueOnce([SUBJECT_ID]);
     vi.mocked(learningRepo.listAssignments).mockResolvedValueOnce({ rows: [], total: 0 } as never);
 
     const res = await get('/api/v1/learning/assignments', faculty());
@@ -1104,10 +1048,10 @@ describe('GET /api/v1/learning/assignments', () => {
   });
 
   it('students see only published assignments for their cohort', async () => {
-    vi.mocked(scopeLib.studentIdForUser).mockResolvedValueOnce(STUDENT_ID);
-    vi.mocked(peopleRepo.getStudentById).mockResolvedValueOnce({
-      student: { programId: COURSE_ID, currentSemester: 2 },
-    } as never);
+    vi.mocked(scopeLib.studentCohortForUser).mockResolvedValueOnce({
+      programId: COURSE_ID,
+      currentSemester: 2,
+    });
     vi.mocked(learningRepo.listAssignments).mockResolvedValueOnce({
       data: [{ id: ASSIGNMENT_ID }],
       total: 1,
@@ -1116,7 +1060,7 @@ describe('GET /api/v1/learning/assignments', () => {
     const res = await get('/api/v1/learning/assignments', student());
 
     expect(res.status).toBe(200);
-    expect(peopleRepo.getStudentById).toHaveBeenCalledWith(getDbStub(), STUDENT_ID);
+    expect(scopeLib.studentCohortForUser).toHaveBeenCalledWith(getDbStub(), TEST_USER.id);
     expect(learningRepo.listAssignments).toHaveBeenCalledWith(
       getDbStub(),
       { page: 1, pageSize: 20, q: undefined },
@@ -1129,26 +1073,13 @@ describe('GET /api/v1/learning/assignments', () => {
     );
   });
 
-  it('students without a profile receive an empty first page', async () => {
-    vi.mocked(scopeLib.studentIdForUser).mockResolvedValueOnce(null);
+  it('students without a configured cohort receive an empty first page', async () => {
+    vi.mocked(scopeLib.studentCohortForUser).mockResolvedValueOnce(null);
 
     const res = await get('/api/v1/learning/assignments?page=3&pageSize=5', student());
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ data: [], total: 0, page: 1, pageSize: 5 });
-    expect(learningRepo.listAssignments).not.toHaveBeenCalled();
-  });
-
-  it('students with an incomplete cohort receive an empty first page', async () => {
-    vi.mocked(scopeLib.studentIdForUser).mockResolvedValueOnce(STUDENT_ID);
-    vi.mocked(peopleRepo.getStudentById).mockResolvedValueOnce({
-      student: { programId: COURSE_ID, currentSemester: null },
-    } as never);
-
-    const res = await get('/api/v1/learning/assignments', student());
-
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ data: [], total: 0, page: 1, pageSize: 20 });
     expect(learningRepo.listAssignments).not.toHaveBeenCalled();
   });
 });

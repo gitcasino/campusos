@@ -6,8 +6,10 @@ import * as academicRepo from '../repositories/academic';
 import * as peopleRepo from '../repositories/people';
 import { writeAudit } from '../lib/audit';
 import { type ListQuery } from '../lib/pagination';
+import { DURATION_SEMESTERS_MIN, SEMESTER_MIN } from '../lib/validation';
 import { business, conflict, notFound } from '../lib/errors';
-import type { AuthCtx } from './people';
+import type { AuthCtx } from '../lib/auth-context';
+import type { Database } from '../db/client';
 
 // Courses (programs) ---------------------------------------------------------
 
@@ -20,7 +22,7 @@ export interface CourseInput {
 }
 
 export async function createCourse(ctx: AuthCtx, input: CourseInput): Promise<Course> {
-  if (input.durationSemesters < 1) {
+  if (input.durationSemesters < DURATION_SEMESTERS_MIN) {
     throw business('INVALID_DURATION', 'Program duration must be at least 1 semester');
   }
   const created = await academicRepo.insertCourse(ctx.db, input);
@@ -103,6 +105,33 @@ export interface OfferingInput {
   credits?: number;
 }
 
+export const SUBJECT_NOT_OFFERED_MESSAGE = 'Subject is not offered for this program/semester';
+
+export interface OfferingContext {
+  courseId: string;
+  subjectId: string;
+  semester: number;
+}
+
+export async function assertOfferingContext(db: Database, context: OfferingContext): Promise<void> {
+  const [courseRow, subjectRow] = await Promise.all([
+    academicRepo.getCourseById(db, context.courseId),
+    academicRepo.getSubjectById(db, context.subjectId),
+  ]);
+  if (!courseRow) throw notFound('Program');
+  if (!subjectRow) throw notFound('Subject');
+  if (context.semester < SEMESTER_MIN || context.semester > courseRow.durationSemesters) {
+    throw business(
+      'SEMESTER_OUT_OF_RANGE',
+      `Semester must be between 1 and ${courseRow.durationSemesters} for ${courseRow.code}`
+    );
+  }
+  const offering = await academicRepo.listOfferings(db, { page: 1, pageSize: 1 }, context);
+  if (offering.total === 0) {
+    throw business('SUBJECT_NOT_OFFERED', SUBJECT_NOT_OFFERED_MESSAGE);
+  }
+}
+
 export async function createOffering(ctx: AuthCtx, input: OfferingInput) {
   const [courseRow, subjectRow] = await Promise.all([
     academicRepo.getCourseById(ctx.db, input.courseId),
@@ -111,7 +140,7 @@ export async function createOffering(ctx: AuthCtx, input: OfferingInput) {
   if (!courseRow) throw notFound('Program');
   if (!subjectRow) throw notFound('Subject');
   const semester = input.semester ?? 1;
-  if (semester < 1 || semester > courseRow.durationSemesters) {
+  if (semester < SEMESTER_MIN || semester > courseRow.durationSemesters) {
     throw business('SEMESTER_OUT_OF_RANGE', `Semester must be between 1 and ${courseRow.durationSemesters} for ${courseRow.code}`);
   }
   try {
@@ -144,10 +173,33 @@ function isUniqueViolation(err: unknown): boolean {
   return typeof err === 'object' && err !== null && (err as { code?: string }).code === '23505';
 }
 
+function offeringDependencyError(dependencies: academicRepo.OfferingDependencyCounts) {
+  return business(
+    'OFFERING_HAS_DEPENDENCIES',
+    'Offering has dependent academic records and cannot be deleted',
+    { dependencies }
+  );
+}
+
+function hasOfferingDependencies(dependencies: academicRepo.OfferingDependencyCounts): boolean {
+  return Object.values(dependencies).some((count) => count > 0);
+}
+
 export async function deleteOffering(ctx: AuthCtx, id: string) {
   const existing = await academicRepo.getOfferingById(ctx.db, id);
   if (!existing) throw notFound('Offering');
-  await academicRepo.deleteOffering(ctx.db, id);
+  const dependencies = await academicRepo.countOfferingDependencies(ctx.db, existing);
+  if (hasOfferingDependencies(dependencies)) throw offeringDependencyError(dependencies);
+  const deleted = await academicRepo.deleteOfferingAtomically(ctx.db, id);
+  if (!deleted) {
+    const current = await academicRepo.getOfferingById(ctx.db, id);
+    if (!current) throw notFound('Offering');
+    const currentDependencies = await academicRepo.countOfferingDependencies(ctx.db, current);
+    if (hasOfferingDependencies(currentDependencies)) {
+      throw offeringDependencyError(currentDependencies);
+    }
+    throw business('OFFERING_WRITE_REJECTED', 'Offering could not be deleted');
+  }
   await writeAudit(ctx.db, {
     actorUserId: ctx.actorUserId,
     action: 'offering.deleted',
@@ -191,7 +243,30 @@ export async function createFacultySubject(ctx: AuthCtx, input: { facultyId: str
 }
 
 export async function deleteFacultySubject(ctx: AuthCtx, id: string) {
-  await academicRepo.deleteFacultySubject(ctx.db, id);
+  const existing = await academicRepo.getFacultySubjectById(ctx.db, id);
+  if (!existing) throw notFound('Faculty subject assignment');
+  const timetableEntries = await academicRepo.countFacultySubjectTimetableEntries(ctx.db, id);
+  if (timetableEntries > 0) {
+    throw business(
+      'FACULTY_SUBJECT_HAS_TIMETABLE_ENTRIES',
+      'Faculty subject assignment is used by timetable entries',
+      { timetableEntries }
+    );
+  }
+  const deleted = await academicRepo.deleteFacultySubject(ctx.db, id);
+  if (!deleted) {
+    const current = await academicRepo.getFacultySubjectById(ctx.db, id);
+    if (!current) throw notFound('Faculty subject assignment');
+    const currentCount = await academicRepo.countFacultySubjectTimetableEntries(ctx.db, id);
+    if (currentCount > 0) {
+      throw business(
+        'FACULTY_SUBJECT_HAS_TIMETABLE_ENTRIES',
+        'Faculty subject assignment is used by timetable entries',
+        { timetableEntries: currentCount }
+      );
+    }
+    throw business('FACULTY_SUBJECT_DELETE_REJECTED', 'Faculty subject assignment could not be deleted');
+  }
   await writeAudit(ctx.db, {
     actorUserId: ctx.actorUserId,
     action: 'faculty_subject.deleted',

@@ -1,9 +1,7 @@
 name = "campusos"
 main = "src/index.ts"
-# Wrangler 3.114.x bundles a runtime supporting dates up to 2025-07-18.
-# This project targets Node 20 (Wrangler 4 requires Node >= 22), so the
-# compatibility date is pinned to the highest supported date rather than
-# a future-dated value. Revisit when the toolchain moves to Node 22.
+# Wrangler 4.164.0 requires Node >=22.12.0; this repo requires Node >=22.13.0.
+# compatibility_date stays pinned to preserve current Workers runtime behavior.
 compatibility_date = "2025-07-18"
 compatibility_flags = ["nodejs_compat"]
 

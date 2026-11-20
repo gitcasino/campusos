@@ -7,9 +7,13 @@ import { describe, expect, it } from 'vitest';
 import { course, subject, subjectOffering } from '@campusos/db';
 import type { ListQuery } from '../lib/pagination';
 import {
+  countFacultySubjectTimetableEntries,
+  countOfferingDependencies,
   deleteFacultySubject,
   deleteOffering,
+  deleteOfferingAtomically,
   getCourseById,
+  getFacultySubjectById,
   getOfferingById,
   getSubjectById,
   getUserEmailById,
@@ -328,6 +332,52 @@ describe('deleteOffering', () => {
   });
 });
 
+describe('countOfferingDependencies', () => {
+  it('counts every dependent record kind for the offering tuple', async () => {
+    const { db, queries } = createRecordingDb([[oneRow('1', '2', '3', '4', '5', '6')]]);
+
+    const counts = await countOfferingDependencies(db, { courseId: 'c1', subjectId: 's1', semester: 3 });
+
+    expect(counts).toEqual({
+      notes: 1,
+      assignments: 2,
+      submissions: 3,
+      timetableEntries: 4,
+      examEntries: 5,
+      results: 6,
+    });
+    expect(queries).toHaveLength(1);
+    expect(queries[0].sql).toContain('from "note" as dependent_note');
+    expect(queries[0].sql).toContain('from "assignment" as dependent_assignment');
+    expect(queries[0].sql).toContain('from "submission" as dependent_submission');
+    expect(queries[0].sql).toContain('from "timetable_entry" as dependent_timetable');
+    expect(queries[0].sql).toContain('from "exam_entry" as dependent_exam');
+    expect(queries[0].sql).toContain('from "result" as dependent_result');
+  });
+});
+
+describe('deleteOfferingAtomically', () => {
+  it('takes the shared offering lock and deletes only when no dependent exists', async () => {
+    const { db, queries } = createRecordingDb([[], [oneRow('o1')]]);
+
+    await expect(deleteOfferingAtomically(db, 'o1')).resolves.toBe(true);
+
+    expect(queries).toHaveLength(2);
+    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[1].sql).toContain('delete from "subject_offering" as target');
+    expect(queries[1].sql).toContain('exists (select 1 from "note"');
+    expect(queries[1].sql).toContain('from "exam_entry"');
+    expect(queries[1].sql).toContain('from "result"');
+    expect(queries[1].params).toContain('o1');
+  });
+
+  it('returns false when the guarded delete matches no row', async () => {
+    const { db } = createRecordingDb([[], []]);
+
+    await expect(deleteOfferingAtomically(db, 'o1')).resolves.toBe(false);
+  });
+});
+
 describe('listFacultySubjects', () => {
   const fsRow = oneRow('fs1', 'fa1', 'Ada Lovelace', 'STAFF-9', 's1', 'CS101', 'Intro', createdAt);
 
@@ -387,12 +437,39 @@ describe('insertFacultySubject', () => {
   });
 });
 
-describe('deleteFacultySubject', () => {
-  it('emits only the delete statement', async () => {
-    const { db, queries } = createRecordingDb([[]]);
-    await deleteFacultySubject(db, 'fs1');
-    expect(queries[0].sql).toContain('delete from "faculty_subject" where "faculty_subject"."id" = $1');
+describe('getFacultySubjectById', () => {
+  it('returns the assignment row', async () => {
+    const { db, queries } = createRecordingDb([[oneRow('fs1', 'fa1', 's1', createdAt)]]);
+
+    await expect(getFacultySubjectById(db, 'fs1')).resolves.toMatchObject({
+      id: 'fs1',
+      facultyId: 'fa1',
+      subjectId: 's1',
+    });
+    expect(queries[0].sql).toContain('from "faculty_subject" where "faculty_subject"."id" = $1');
+  });
+});
+
+describe('countFacultySubjectTimetableEntries', () => {
+  it('counts timetable entries for the faculty/subject pair', async () => {
+    const { db, queries } = createRecordingDb([[countRow(3)]]);
+
+    await expect(countFacultySubjectTimetableEntries(db, 'fs1')).resolves.toBe(3);
+    expect(queries[0].sql).toContain('count(*)::text');
     expect(queries[0].params).toEqual(['fs1']);
+  });
+});
+
+describe('deleteFacultySubject', () => {
+  it('guards the delete under the offering and faculty-subject locks', async () => {
+    const { db, queries } = createRecordingDb([[], [], [oneRow('fs1')]]);
+
+    await expect(deleteFacultySubject(db, 'fs1')).resolves.toBe(true);
+    expect(queries).toHaveLength(3);
+    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[1].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[2].sql).toContain('delete from "faculty_subject" as target');
+    expect(queries[2].sql).toContain('"timetable_entry" as dependent_entry');
   });
 });
 

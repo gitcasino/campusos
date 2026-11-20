@@ -32,6 +32,11 @@ export function conflict(message: string, details?: Record<string, unknown>) {
   return new AppError('CONFLICT', 409, message, details);
 }
 
+/** Request-level failure with a stable code (e.g. a missing query parameter). */
+export function badRequest(code: string, message: string) {
+  return new AppError(code, 400, message);
+}
+
 /** Domain/business-rule violation with a stable code (spec.md section 22). */
 export function business(code: string, message: string, details?: Record<string, unknown>) {
   return new AppError(code, 422, message, details);

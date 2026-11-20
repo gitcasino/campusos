@@ -99,7 +99,6 @@ export const requireAuth = createMiddleware<{ Variables: AuthVariables }>(async 
   await next();
 });
 
-
 export const requireRole = (...roles: Array<'admin' | 'faculty' | 'student'>) =>
   createMiddleware<{ Variables: AuthVariables }>(async (c, next) => {
     const user = c.get('user');
@@ -128,20 +127,6 @@ export const requireRole = (...roles: Array<'admin' | 'faculty' | 'student'>) =>
         },
         403
       );
-    }
-
-    await next();
-  });
-
-export const optionalAuth = (auth: Auth) =>
-  createMiddleware<{ Variables: AuthVariables }>(async (c, next) => {
-    const sessionData = await auth.api.getSession({
-      headers: c.req.raw.headers,
-    });
-
-    if (sessionData?.session && sessionData?.user) {
-      c.set('user', sessionData.user);
-      c.set('session', sessionData.session);
     }
 
     await next();

@@ -6,28 +6,36 @@
   "main": "src/index.ts",
   "scripts": {
     "dev": "wrangler dev",
+    "build": "wrangler deploy --dry-run --outdir ../../.wrangler/build",
     "typecheck": "tsc --noEmit",
     "lint": "eslint . --ext ts",
     "test": "vitest run",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
     "test:coverage": "vitest run --coverage"
   },
   "dependencies": {
-    "@better-auth/drizzle-adapter": "^1.0.0",
+    "@better-auth/drizzle-adapter": "^1.7.25",
     "@campusos/db": "workspace:*",
     "@hono/zod-validator": "^0.9.1",
-    "@neondatabase/serverless": "^1.2.0",
-    "better-auth": "^1.7.12",
+    "@neondatabase/serverless": "^1.2.1",
+    "better-auth": "^1.7.25",
     "drizzle-orm": "^0.45.4",
-    "hono": "^4.13.14",
+    "hono": "4.13.19",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20250919.0",
-    "@typescript-eslint/eslint-plugin": "^8.0.0",
-    "@typescript-eslint/parser": "^8.0.0",
-    "@vitest/coverage-v8": "^4.1.12",
-    "typescript": "^5.5.0",
-    "vitest": "^4.1.12",
-    "wrangler": "^3.114.17"
+    "@cloudflare/workers-types": "^5.20261118.1",
+    "@eslint/js": "^9.39.5",
+    "@types/node": "^26.6.6",
+    "@types/pg": "^8.11.0",
+    "@typescript-eslint/eslint-plugin": "^8.73.0",
+    "@typescript-eslint/parser": "^8.73.0",
+    "@vitest/coverage-v8": "^5.1.1",
+    "eslint": "^9.39.5",
+    "pg": "^8.12.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.3.8",
+    "vitest": "^5.1.1",
+    "wrangler": "4.164.0"
   }
 }

@@ -1,12 +1,12 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
 import campusLogo from '../../../../assets/campusos_logo.png';
 
 /*
- * Login page — faithful port of template/login.html. Real form behavior
- * posts to the CampusOS auth API through useAuth (Better Auth backend).
+ * Login page. Form submissions go to the CampusOS auth API through useAuth
+ * (Better Auth backend).
  * Social/OAuth logins are intentionally absent: CampusOS authentication is
  * email/password only per spec (§4). Auth pages render on a light-only
  * white canvas with burgundy primary and slate secondary accents.
@@ -122,7 +122,7 @@ export function Login() {
           </form>
 
           <p className="login-footer">
-            Don&apos;t have an account? <Link to="/register">Create Account</Link>
+            Accounts are provisioned by the CampusOS developer.
           </p>
         </div>
       </div>

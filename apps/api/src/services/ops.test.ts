@@ -24,7 +24,7 @@ import * as opsRepo from '../repositories/ops';
 import * as peopleRepo from '../repositories/people';
 import * as scheduleRepo from '../repositories/schedule';
 import * as scopeLib from '../lib/scope';
-import type { AuthCtx } from './people';
+import type { AuthCtx } from '../lib/auth-context';
 import {
   adminDashboard,
   createCircular,
@@ -73,6 +73,8 @@ function freezeClock() {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.mocked(opsRepo.findFeeByBusinessKey).mockResolvedValue(null as never);
+  vi.mocked(opsRepo.deleteFeeAtomically).mockResolvedValue(true as never);
 });
 
 afterEach(() => {
@@ -97,18 +99,24 @@ describe('createFee', () => {
       status: 422,
       message: 'Amount due cannot be negative',
     });
-    expect(opsRepo.insertFee).not.toHaveBeenCalled();
+    expect(opsRepo.createFeeAtomically).not.toHaveBeenCalled();
     expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('normalizes amountDue via toFixed(2), seeds amountPaid/status, and audits with the raw number', async () => {
     const created = { id: 'fee-1', ...input };
-    vi.mocked(opsRepo.insertFee).mockResolvedValue(created as never);
+    vi.mocked(opsRepo.createFeeAtomically).mockResolvedValue(created as never);
 
     const out = await createFee(ctx, input);
 
     expect(out).toEqual(created);
-    expect(opsRepo.insertFee).toHaveBeenCalledWith(db, {
+    expect(opsRepo.findFeeByBusinessKey).toHaveBeenCalledWith(db, {
+      studentId: 'stu-1',
+      feeType: 'tuition',
+      academicTerm: '2026-S1',
+    });
+    expect(opsRepo.createFeeAtomically).toHaveBeenCalledWith(db, {
+      id: expect.any(String),
       studentId: 'stu-1',
       feeType: 'tuition',
       academicTerm: '2026-S1',
@@ -126,14 +134,40 @@ describe('createFee', () => {
       requestId: 'req-1',
       metadata: { studentId: 'stu-1', amountDue: 1000.567 },
     });
-    expectSequence(vi.mocked(opsRepo.insertFee), vi.mocked(writeAudit));
+    expectSequence(vi.mocked(opsRepo.createFeeAtomically), vi.mocked(writeAudit));
   });
 
   it('propagates insert failures without auditing', async () => {
     const err = new Error('db down');
-    vi.mocked(opsRepo.insertFee).mockRejectedValue(err);
+    vi.mocked(opsRepo.createFeeAtomically).mockRejectedValue(err);
 
     await expect(createFee(ctx, input)).rejects.toBe(err);
+    expect(writeAudit).not.toHaveBeenCalled();
+  });
+
+  it('rejects a duplicate student/fee type/term before writing', async () => {
+    vi.mocked(opsRepo.findFeeByBusinessKey).mockResolvedValue({ id: 'fee-existing' } as never);
+
+    await expect(createFee(ctx, input)).rejects.toMatchObject({
+      code: 'DUPLICATE_FEE',
+      status: 422,
+      details: { existingFeeId: 'fee-existing' },
+    });
+    expect(opsRepo.createFeeAtomically).not.toHaveBeenCalled();
+    expect(writeAudit).not.toHaveBeenCalled();
+  });
+
+  it('maps a conditional insert miss to a duplicate and skips the audit', async () => {
+    vi.mocked(opsRepo.createFeeAtomically).mockResolvedValue(null as never);
+    vi.mocked(opsRepo.findFeeByBusinessKey)
+      .mockResolvedValueOnce(null as never)
+      .mockResolvedValueOnce({ id: 'fee-existing' } as never);
+
+    await expect(createFee(ctx, input)).rejects.toMatchObject({
+      code: 'DUPLICATE_FEE',
+      details: { existingFeeId: 'fee-existing' },
+    });
+    expect(opsRepo.findFeeByBusinessKey).toHaveBeenCalledTimes(2);
     expect(writeAudit).not.toHaveBeenCalled();
   });
 });
@@ -164,7 +198,7 @@ describe('patchFee', () => {
       status: 404,
       message: 'Fee record not found',
     });
-    expect(opsRepo.updateFee).not.toHaveBeenCalled();
+    expect(opsRepo.updateFeeAtomically).not.toHaveBeenCalled();
     expect(writeAudit).not.toHaveBeenCalled();
   });
 
@@ -176,25 +210,29 @@ describe('patchFee', () => {
       status: 422,
       message: 'Payment amount must be positive',
     });
-    expect(opsRepo.updateFee).not.toHaveBeenCalled();
+    expect(opsRepo.updateFeeAtomically).not.toHaveBeenCalled();
     expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('lets an explicit amountPaid override addPayment, applies reference, and audits before/after mutation in order', async () => {
     vi.mocked(opsRepo.getFeeById).mockResolvedValue(fee({ amountPaid: '10.00' }) as never);
     const updated = fee({ amountPaid: '50.00' });
-    vi.mocked(opsRepo.updateFee).mockResolvedValue(updated as never);
+    vi.mocked(opsRepo.updateFeeAtomically).mockResolvedValue(updated as never);
 
     const out = await patchFee(ctx, 'fee-1', { addPayment: 100, amountPaid: 50, paymentReference: 'NEW-REF' });
 
     expect(out).toEqual(updated);
     // amountPaid wins: addPayment's +100 is discarded, not added.
-    expect(opsRepo.updateFee).toHaveBeenCalledWith(db, 'fee-1', {
-      amountPaid: '50.00',
-      paymentReference: 'NEW-REF',
-      dueDate: '2026-12-31',
-      status: 'partially_paid',
-    });
+    expect(opsRepo.updateFeeAtomically).toHaveBeenCalledWith(
+      db,
+      'fee-1',
+      expect.objectContaining({
+        amountPaid: '50.00',
+        paymentReference: 'NEW-REF',
+        dueDate: '2026-12-31',
+        status: 'partially_paid',
+      }),
+    );
     expect(writeAudit).toHaveBeenCalledWith(db, {
       actorUserId: 'user-1',
       action: 'fee.updated',
@@ -205,7 +243,7 @@ describe('patchFee', () => {
     });
     expectSequence(
       vi.mocked(opsRepo.getFeeById),
-      vi.mocked(opsRepo.updateFee),
+      vi.mocked(opsRepo.updateFeeAtomically),
       vi.mocked(writeAudit),
     );
   });
@@ -218,7 +256,7 @@ describe('patchFee', () => {
       status: 422,
       message: 'Amount paid cannot be negative',
     });
-    expect(opsRepo.updateFee).not.toHaveBeenCalled();
+    expect(opsRepo.updateFeeAtomically).not.toHaveBeenCalled();
     expect(writeAudit).not.toHaveBeenCalled();
   });
 
@@ -230,17 +268,17 @@ describe('patchFee', () => {
       status: 422,
       message: 'Amount paid cannot exceed the amount due',
     });
-    expect(opsRepo.updateFee).not.toHaveBeenCalled();
+    expect(opsRepo.updateFeeAtomically).not.toHaveBeenCalled();
     expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('rounds the accumulated float to two decimals for storage while auditing the raw sum', async () => {
     vi.mocked(opsRepo.getFeeById).mockResolvedValue(fee({ amountPaid: '0.10' }) as never);
-    vi.mocked(opsRepo.updateFee).mockResolvedValue(fee({ amountPaid: '0.30' }) as never);
+    vi.mocked(opsRepo.updateFeeAtomically).mockResolvedValue(fee({ amountPaid: '0.30' }) as never);
 
     await patchFee(ctx, 'fee-1', { addPayment: 0.2 });
 
-    expect(opsRepo.updateFee).toHaveBeenCalledWith(
+    expect(opsRepo.updateFeeAtomically).toHaveBeenCalledWith(
       db,
       'fee-1',
       expect.objectContaining({ amountPaid: '0.30' }),
@@ -255,16 +293,20 @@ describe('patchFee', () => {
 
   it('derives paid when the outstanding balance reaches zero', async () => {
     vi.mocked(opsRepo.getFeeById).mockResolvedValue(fee({ amountPaid: '100.00', status: 'paid' }) as never);
-    vi.mocked(opsRepo.updateFee).mockResolvedValue(fee({ amountPaid: '100.00', status: 'paid' }) as never);
+    vi.mocked(opsRepo.updateFeeAtomically).mockResolvedValue(fee({ amountPaid: '100.00', status: 'paid' }) as never);
 
     await patchFee(ctx, 'fee-1', {});
 
-    expect(opsRepo.updateFee).toHaveBeenCalledWith(db, 'fee-1', {
-      amountPaid: '100.00',
-      paymentReference: 'REF-1',
-      dueDate: '2026-12-31',
-      status: 'paid',
-    });
+    expect(opsRepo.updateFeeAtomically).toHaveBeenCalledWith(
+      db,
+      'fee-1',
+      expect.objectContaining({
+        amountPaid: '100.00',
+        paymentReference: 'REF-1',
+        dueDate: '2026-12-31',
+        status: 'paid',
+      }),
+    );
     expect(writeAudit).toHaveBeenCalledWith(
       db,
       expect.objectContaining({ metadata: { paid: 100, status: 'paid' } }),
@@ -273,16 +315,20 @@ describe('patchFee', () => {
 
   it('derives unpaid for a future due date with nothing paid', async () => {
     vi.mocked(opsRepo.getFeeById).mockResolvedValue(fee() as never);
-    vi.mocked(opsRepo.updateFee).mockResolvedValue(fee({ status: 'unpaid' }) as never);
+    vi.mocked(opsRepo.updateFeeAtomically).mockResolvedValue(fee({ status: 'unpaid' }) as never);
 
     await patchFee(ctx, 'fee-1', {});
 
-    expect(opsRepo.updateFee).toHaveBeenCalledWith(db, 'fee-1', {
-      amountPaid: '0.00',
-      paymentReference: 'REF-1',
-      dueDate: '2026-12-31',
-      status: 'unpaid',
-    });
+    expect(opsRepo.updateFeeAtomically).toHaveBeenCalledWith(
+      db,
+      'fee-1',
+      expect.objectContaining({
+        amountPaid: '0.00',
+        paymentReference: 'REF-1',
+        dueDate: '2026-12-31',
+        status: 'unpaid',
+      }),
+    );
     expect(writeAudit).toHaveBeenCalledWith(
       db,
       expect.objectContaining({ metadata: { paid: 0, status: 'unpaid' } }),
@@ -291,11 +337,11 @@ describe('patchFee', () => {
 
   it('derives partially_paid for a future due date with a partial payment', async () => {
     vi.mocked(opsRepo.getFeeById).mockResolvedValue(fee({ amountPaid: '40.00' }) as never);
-    vi.mocked(opsRepo.updateFee).mockResolvedValue(fee({ amountPaid: '40.00', status: 'partially_paid' }) as never);
+    vi.mocked(opsRepo.updateFeeAtomically).mockResolvedValue(fee({ amountPaid: '40.00', status: 'partially_paid' }) as never);
 
     await patchFee(ctx, 'fee-1', {});
 
-    expect(opsRepo.updateFee).toHaveBeenCalledWith(
+    expect(opsRepo.updateFeeAtomically).toHaveBeenCalledWith(
       db,
       'fee-1',
       expect.objectContaining({ status: 'partially_paid' }),
@@ -310,13 +356,13 @@ describe('patchFee', () => {
     vi.mocked(opsRepo.getFeeById).mockResolvedValue(
       fee({ amountPaid: '40.00', dueDate: '2026-01-15', status: 'overdue' }) as never,
     );
-    vi.mocked(opsRepo.updateFee).mockResolvedValue(
+    vi.mocked(opsRepo.updateFeeAtomically).mockResolvedValue(
       fee({ amountPaid: '40.00', dueDate: '2026-01-15', status: 'overdue' }) as never,
     );
 
     await patchFee(ctx, 'fee-1', {});
 
-    expect(opsRepo.updateFee).toHaveBeenCalledWith(
+    expect(opsRepo.updateFeeAtomically).toHaveBeenCalledWith(
       db,
       'fee-1',
       expect.objectContaining({ dueDate: '2026-01-15', status: 'overdue' }),
@@ -343,13 +389,13 @@ describe('patchFee', () => {
     vi.mocked(opsRepo.getFeeById).mockResolvedValue(
       fee({ amountPaid: '40.00', dueDate: '2026-06-15' }) as never,
     );
-    vi.mocked(opsRepo.updateFee).mockResolvedValue(
+    vi.mocked(opsRepo.updateFeeAtomically).mockResolvedValue(
       fee({ amountPaid: '40.00', dueDate: '2026-06-15', status: expected }) as never,
     );
 
     await patchFee(ctx, 'fee-1', {});
 
-    expect(opsRepo.updateFee).toHaveBeenCalledWith(
+    expect(opsRepo.updateFeeAtomically).toHaveBeenCalledWith(
       db,
       'fee-1',
       expect.objectContaining({ status: expected }),
@@ -360,46 +406,111 @@ describe('patchFee', () => {
     vi.mocked(opsRepo.getFeeById).mockResolvedValue(
       fee({ amountPaid: '40.00', dueDate: '2026-01-15', status: 'overdue' }) as never,
     );
-    vi.mocked(opsRepo.updateFee).mockResolvedValue(
+    vi.mocked(opsRepo.updateFeeAtomically).mockResolvedValue(
       fee({ amountPaid: '40.00', dueDate: '2026-12-31', status: 'partially_paid' }) as never,
     );
 
     await patchFee(ctx, 'fee-1', { dueDate: '2026-12-31' });
 
-    expect(opsRepo.updateFee).toHaveBeenCalledWith(db, 'fee-1', {
-      amountPaid: '40.00',
-      paymentReference: 'REF-1',
-      dueDate: '2026-12-31',
-      status: 'partially_paid',
-    });
+    expect(opsRepo.updateFeeAtomically).toHaveBeenCalledWith(
+      db,
+      'fee-1',
+      expect.objectContaining({
+        amountPaid: '40.00',
+        paymentReference: 'REF-1',
+        dueDate: '2026-12-31',
+        status: 'partially_paid',
+      }),
+    );
   });
 
   it('transitions an unpaid fee to overdue when dueDate moves into the past', async () => {
     vi.mocked(opsRepo.getFeeById).mockResolvedValue(fee() as never);
-    vi.mocked(opsRepo.updateFee).mockResolvedValue(
+    vi.mocked(opsRepo.updateFeeAtomically).mockResolvedValue(
       fee({ dueDate: '2026-01-15', status: 'overdue' }) as never,
     );
 
     await patchFee(ctx, 'fee-1', { dueDate: '2026-01-15' });
 
-    expect(opsRepo.updateFee).toHaveBeenCalledWith(db, 'fee-1', {
-      amountPaid: '0.00',
-      paymentReference: 'REF-1',
-      dueDate: '2026-01-15',
-      status: 'overdue',
+    expect(opsRepo.updateFeeAtomically).toHaveBeenCalledWith(
+      db,
+      'fee-1',
+      expect.objectContaining({
+        amountPaid: '0.00',
+        paymentReference: 'REF-1',
+        dueDate: '2026-01-15',
+        status: 'overdue',
+      }),
+    );
+  });
+
+  it('recomputes a stale stored status from the balance and due date', async () => {
+    vi.mocked(opsRepo.getFeeById).mockResolvedValue(
+      fee({ amountPaid: '40.00', dueDate: '2026-01-15', status: 'unpaid' }) as never,
+    );
+    vi.mocked(opsRepo.updateFeeAtomically).mockResolvedValue(
+      fee({ amountPaid: '40.00', dueDate: '2026-01-15', status: 'overdue' }) as never,
+    );
+
+    await patchFee(ctx, 'fee-1', { paymentReference: 'REF-2' });
+
+    expect(opsRepo.updateFeeAtomically).toHaveBeenCalledWith(
+      db,
+      'fee-1',
+      expect.objectContaining({
+        amountPaid: '40.00',
+        paymentReference: 'REF-2',
+        dueDate: '2026-01-15',
+        status: 'overdue',
+      }),
+    );
+    expect(writeAudit).toHaveBeenCalledWith(
+      db,
+      expect.objectContaining({ metadata: { paid: 40, status: 'overdue' } }),
+    );
+  });
+
+  it('rejects an inconsistent stored balance before mutating', async () => {
+    vi.mocked(opsRepo.getFeeById).mockResolvedValue(
+      fee({ amountPaid: '150.00', status: 'paid' }) as never,
+    );
+
+    await expect(patchFee(ctx, 'fee-1', { paymentReference: 'REF-2' })).rejects.toMatchObject({
+      code: 'PAID_EXCEEDS_DUE',
+      status: 422,
+      message: 'Amount paid cannot exceed the amount due',
     });
+    expect(opsRepo.updateFeeAtomically).not.toHaveBeenCalled();
+    expect(writeAudit).not.toHaveBeenCalled();
+  });
+
+  it('maps a conditional update miss after a concurrent payment to PAID_EXCEEDS_DUE and skips the audit', async () => {
+    vi.mocked(opsRepo.getFeeById)
+      .mockResolvedValueOnce(fee() as never)
+      .mockResolvedValueOnce(fee({ amountPaid: '100.00', status: 'paid' }) as never);
+    vi.mocked(opsRepo.updateFeeAtomically).mockResolvedValue(null as never);
+
+    await expect(patchFee(ctx, 'fee-1', { addPayment: 10 })).rejects.toMatchObject({
+      code: 'PAID_EXCEEDS_DUE',
+      status: 422,
+      message: 'Amount paid cannot exceed the amount due',
+    });
+    expect(opsRepo.updateFeeAtomically).toHaveBeenCalledTimes(1);
+    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('throws NOT_FOUND when the update matches no row and skips the audit', async () => {
-    vi.mocked(opsRepo.getFeeById).mockResolvedValue(fee() as never);
-    vi.mocked(opsRepo.updateFee).mockResolvedValue(null as never);
+    vi.mocked(opsRepo.getFeeById)
+      .mockResolvedValueOnce(fee() as never)
+      .mockResolvedValueOnce(null as never);
+    vi.mocked(opsRepo.updateFeeAtomically).mockResolvedValue(null as never);
 
     await expect(patchFee(ctx, 'fee-1', { addPayment: 10 })).rejects.toMatchObject({
       code: 'NOT_FOUND',
       status: 404,
       message: 'Fee record not found',
     });
-    expect(opsRepo.updateFee).toHaveBeenCalledTimes(1);
+    expect(opsRepo.updateFeeAtomically).toHaveBeenCalledTimes(1);
     expect(writeAudit).not.toHaveBeenCalled();
   });
 });
@@ -415,12 +526,11 @@ describe('deleteFee', () => {
     ...over,
   });
 
-  it('deletes an unpaid fee with zero paid and audits fee.deleted in order', async () => {
-    vi.mocked(opsRepo.getFeeById).mockResolvedValue(fee() as never);
-
+  it('deletes atomically then audits fee.deleted', async () => {
     await deleteFee(ctx, 'fee-1');
 
-    expect(opsRepo.deleteFeeRecord).toHaveBeenCalledWith(db, 'fee-1');
+    expect(opsRepo.deleteFeeAtomically).toHaveBeenCalledWith(db, 'fee-1');
+    expect(opsRepo.getFeeById).not.toHaveBeenCalled();
     expect(writeAudit).toHaveBeenCalledWith(db, {
       actorUserId: 'user-1',
       action: 'fee.deleted',
@@ -428,25 +538,20 @@ describe('deleteFee', () => {
       resourceId: 'fee-1',
       requestId: 'req-1',
     });
-    expectSequence(
-      vi.mocked(opsRepo.getFeeById),
-      vi.mocked(opsRepo.deleteFeeRecord),
-      vi.mocked(writeAudit),
-    );
+    expectSequence(vi.mocked(opsRepo.deleteFeeAtomically), vi.mocked(writeAudit));
   });
 
   it('quirk: an unpaid fee with recorded payments is still deletable (guard checks status first)', async () => {
-    vi.mocked(opsRepo.getFeeById).mockResolvedValue(fee({ amountPaid: '40.00' }) as never);
-
     await deleteFee(ctx, 'fee-1');
 
-    expect(opsRepo.deleteFeeRecord).toHaveBeenCalledWith(db, 'fee-1');
+    expect(opsRepo.deleteFeeAtomically).toHaveBeenCalledWith(db, 'fee-1');
     expect(writeAudit).toHaveBeenCalledTimes(1);
   });
 
   it.each(['partially_paid', 'overdue', 'paid'] as const)(
-    'refuses to delete a %s fee that has payments',
+    'refuses to delete a %s fee that has payments after a conditional delete miss',
     async (status) => {
+      vi.mocked(opsRepo.deleteFeeAtomically).mockResolvedValue(false as never);
       vi.mocked(opsRepo.getFeeById).mockResolvedValue(
         fee({ status, amountPaid: '40.00' }) as never,
       );
@@ -456,23 +561,20 @@ describe('deleteFee', () => {
         status: 422,
         message: 'Fee records with recorded payments cannot be deleted',
       });
-      expect(opsRepo.deleteFeeRecord).not.toHaveBeenCalled();
+      expect(opsRepo.getFeeById).toHaveBeenCalledWith(db, 'fee-1');
       expect(writeAudit).not.toHaveBeenCalled();
     },
   );
 
   it('quirk: a paid fee with zero recorded amount is deletable (guard also needs amountPaid > 0)', async () => {
-    vi.mocked(opsRepo.getFeeById).mockResolvedValue(
-      fee({ status: 'paid', amountPaid: '0.00' }) as never,
-    );
-
     await deleteFee(ctx, 'fee-1');
 
-    expect(opsRepo.deleteFeeRecord).toHaveBeenCalledWith(db, 'fee-1');
+    expect(opsRepo.deleteFeeAtomically).toHaveBeenCalledWith(db, 'fee-1');
     expect(writeAudit).toHaveBeenCalledTimes(1);
   });
 
-  it('throws NOT_FOUND for a missing fee without deleting or auditing', async () => {
+  it('throws NOT_FOUND for a missing fee after a conditional delete miss and skips the audit', async () => {
+    vi.mocked(opsRepo.deleteFeeAtomically).mockResolvedValue(false as never);
     vi.mocked(opsRepo.getFeeById).mockResolvedValue(null as never);
 
     await expect(deleteFee(ctx, 'missing')).rejects.toMatchObject({
@@ -480,7 +582,7 @@ describe('deleteFee', () => {
       status: 404,
       message: 'Fee record not found',
     });
-    expect(opsRepo.deleteFeeRecord).not.toHaveBeenCalled();
+    expect(opsRepo.getFeeById).toHaveBeenCalledWith(db, 'missing');
     expect(writeAudit).not.toHaveBeenCalled();
   });
 });
@@ -703,21 +805,18 @@ describe('circulars', () => {
     });
   });
 
-  it('quirk: updateCircular still audits and returns the non-null-asserted null on a race miss', async () => {
-    vi.mocked(opsRepo.getCircularById).mockResolvedValue({ id: 'cir-1', state: 'draft' } as never);
+  it('updateCircular revalidates a conditional miss before auditing', async () => {
+    vi.mocked(opsRepo.getCircularById)
+      .mockResolvedValueOnce({ id: 'cir-1', state: 'draft' } as never)
+      .mockResolvedValueOnce(null as never);
     vi.mocked(opsRepo.updateCircular).mockResolvedValue(null as never);
 
-    const out = await updateCircular(ctx, 'cir-1', { state: 'published' });
-
-    expect(out).toBeNull();
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
-      action: 'circular.updated',
-      resourceType: 'circular',
-      resourceId: 'cir-1',
-      requestId: 'req-1',
-      metadata: { state: undefined },
+    await expect(updateCircular(ctx, 'cir-1', { state: 'published' })).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+      status: 404,
+      message: 'Circular not found',
     });
+    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('deleteCircular throws NOT_FOUND for a missing circular', async () => {
@@ -732,8 +831,9 @@ describe('circulars', () => {
     expect(writeAudit).not.toHaveBeenCalled();
   });
 
-  it('deleteCircular reads, deletes, then audits circular.deleted in order', async () => {
-    vi.mocked(opsRepo.getCircularById).mockResolvedValue({ id: 'cir-1' } as never);
+  it('deleteCircular deletes drafts and audits circular.deleted in order', async () => {
+    vi.mocked(opsRepo.getCircularById).mockResolvedValue({ id: 'cir-1', state: 'draft' } as never);
+    vi.mocked(opsRepo.deleteCircular).mockResolvedValue({ id: 'cir-1', state: 'draft' } as never);
 
     await deleteCircular(ctx, 'cir-1');
 
@@ -749,6 +849,20 @@ describe('circulars', () => {
       vi.mocked(opsRepo.getCircularById),
       vi.mocked(opsRepo.deleteCircular),
       vi.mocked(writeAudit),
+    );
+  });
+
+  it('deleteCircular archives published circulars and audits circular.archived', async () => {
+    vi.mocked(opsRepo.getCircularById).mockResolvedValue({ id: 'cir-1', state: 'published' } as never);
+    vi.mocked(opsRepo.archiveCircular).mockResolvedValue({ id: 'cir-1', state: 'archived' } as never);
+
+    await deleteCircular(ctx, 'cir-1');
+
+    expect(opsRepo.archiveCircular).toHaveBeenCalledWith(db, 'cir-1');
+    expect(opsRepo.deleteCircular).not.toHaveBeenCalled();
+    expect(writeAudit).toHaveBeenCalledWith(
+      db,
+      expect.objectContaining({ action: 'circular.archived' }),
     );
   });
 

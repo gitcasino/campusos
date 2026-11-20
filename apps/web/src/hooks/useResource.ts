@@ -3,7 +3,7 @@
 // state updates happen asynchronously (react-hooks lint rules).
 
 import { useCallback, useEffect, useState } from 'react';
-import { get, type ListResponse } from '../api/client';
+import { ApiError, errorMessage, get, type ListResponse } from '../api/client';
 
 export interface UseResourceOptions {
   /** Extra filter query params; serialized for change detection. */
@@ -70,10 +70,8 @@ export function useResource<T>(path: string, options: UseResourceOptions = {}): 
         })
         .catch((err: unknown) => {
           if (cancelled) return;
-          const message = err instanceof Error ? err.message : 'Request failed';
-          const code = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code: string }).code) : null;
-          setError(message);
-          setErrorCode(code);
+          setError(errorMessage(err));
+          setErrorCode(err instanceof ApiError ? err.code : null);
           setLoading(false);
         });
     });
@@ -106,12 +104,14 @@ export function useEndpoint<T>(path: string, options: { enabled?: boolean } = {}
   data: T | undefined;
   loading: boolean;
   error: string | null;
+  errorCode: string | null;
   refresh: () => void;
 } {
   const enabled = options.enabled !== false;
   const [data, setData] = useState<T | undefined>(undefined);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
 
   const refresh = useCallback(() => setTick((t) => t + 1), []);
@@ -124,6 +124,7 @@ export function useEndpoint<T>(path: string, options: { enabled?: boolean } = {}
       if (cancelled) return;
       setLoading(true);
       setError(null);
+      setErrorCode(null);
 
       get<T>(path)
         .then((response) => {
@@ -134,7 +135,8 @@ export function useEndpoint<T>(path: string, options: { enabled?: boolean } = {}
         })
         .catch((err: unknown) => {
           if (!cancelled) {
-            setError(err instanceof Error ? err.message : 'Request failed');
+            setError(errorMessage(err));
+            setErrorCode(err instanceof ApiError ? err.code : null);
             setLoading(false);
           }
         });
@@ -145,5 +147,5 @@ export function useEndpoint<T>(path: string, options: { enabled?: boolean } = {}
     };
   }, [path, enabled, tick]);
 
-  return { data, loading, error, refresh };
+  return { data, loading, error, errorCode, refresh };
 }

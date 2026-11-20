@@ -2,13 +2,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { useAuth } from '../hooks/useAuth';
 import { useEndpoint } from '../hooks/useResource';
-import { del, patch } from '../api/client';
+import { del, errorMessage, patch, post } from '../api/client';
 import { PageHeader } from '../components/ui';
 
 /*
- * Settings page — single full-width Profile card (template settings.html
- * content area; the template's left nav card was dropped because Profile is
- * the only panel). Adapted for CampusOS:
+ * Settings page — single full-width Profile card; the optional left nav card
+ * was dropped because Profile is the only panel.
  *  - profile header shows the user's initial on a solid brand tile;
  *  - profile fields seed from GET /api/v1/people/profile (account + student/
  *    faculty rows); absent values stay empty — no invented placeholders;
@@ -344,7 +343,7 @@ export function Settings() {
       setProfileStatus('Profile saved.');
       refreshProfile();
     } catch (err) {
-      setProfileStatus(err instanceof Error ? err.message : 'Profile save failed');
+      setProfileStatus(errorMessage(err));
     } finally {
       setProfileSaving(false);
     }
@@ -374,23 +373,14 @@ export function Settings() {
     }
 
     try {
-      const response = await fetch('/api/v1/auth/change-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ currentPassword, newPassword }),
-      });
-      if (!response.ok) {
-        const data = await response.json().catch(() => null);
-        throw new Error(data?.error?.message ?? 'Current password is incorrect');
-      }
+      await post<unknown>('/api/v1/auth/change-password', { currentPassword, newPassword });
       setPasswordStatus('Password changed successfully.');
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
       refreshSessions();
     } catch (err) {
-      setPasswordStatus(err instanceof Error ? err.message : 'Password change failed');
+      setPasswordStatus(errorMessage(err));
     }
   }
 
@@ -407,7 +397,7 @@ export function Settings() {
       await del(`/api/v1/auth/my-sessions/${sessionId}`);
       refreshSessions();
     } catch (err) {
-      setSessionError(err instanceof Error ? err.message : 'Session revocation failed');
+      setSessionError(errorMessage(err));
     }
   }
 
@@ -602,7 +592,7 @@ export function Settings() {
                       </span>
                     </div>
                     {session.current ? (
-                      <span className="status-badge completed">Active</span>
+                      <span className="badge badge-success">Active</span>
                     ) : (
                       <button
                         type="button"

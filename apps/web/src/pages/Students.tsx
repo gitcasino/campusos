@@ -3,7 +3,7 @@
 import { useMemo, useState } from 'react';
 import { useAuth } from '../hooks/useAuth';
 import { useResource } from '../hooks/useResource';
-import { del, patch, post } from '../api/client';
+import { del, errorMessage, patch } from '../api/client';
 import type { Course, Student } from '../api/types';
 import {
   ErrorBanner,
@@ -15,7 +15,6 @@ import {
   SearchInput,
   StatusBadge,
   TableCard,
-  errorMessage,
   type FieldDef,
 } from '../components/ui';
 export interface StudentsProps {
@@ -31,7 +30,7 @@ export function StudentsPage({ managed }: StudentsProps) {
   const [programId, setProgramId] = useState<string | undefined>();
   const [status, setStatus] = useState<string | undefined>();
   const [error, setError] = useState<string | null>(null);
-  const [modal, setModal] = useState<null | { mode: 'create' } | { mode: 'edit'; row: Student }>(null);
+  const [modal, setModal] = useState<null | { mode: 'edit'; row: Student }>(null);
   const [busy, setBusy] = useState(false);
 
   const isAdmin = managed && user?.role === 'admin';
@@ -57,8 +56,6 @@ export function StudentsPage({ managed }: StudentsProps) {
   );
 
   const fieldDefs: FieldDef[] = [
-    { name: 'userId', label: 'Account user ID (uuid)', required: true, placeholder: 'Linked user account id' },
-    { name: 'registrationNumber', label: 'Registration number', required: true },
     { name: 'firstName', label: 'First name', required: true },
     { name: 'lastName', label: 'Last name', required: true },
     { name: 'email', label: 'Email', required: true },
@@ -75,12 +72,12 @@ export function StudentsPage({ managed }: StudentsProps) {
     },
   ];
 
-  async function handleSubmit(values: Record<string, string>) {    setBusy(true);
+  async function handleSubmit(values: Record<string, string>) {
+    if (!modal) return;
+    setBusy(true);
     setError(null);
     try {
       const payload: Record<string, unknown> = {
-        userId: values.userId,
-        registrationNumber: values.registrationNumber,
         firstName: values.firstName,
         lastName: values.lastName,
         email: values.email,
@@ -91,13 +88,7 @@ export function StudentsPage({ managed }: StudentsProps) {
         enrollmentStatus: values.enrollmentStatus || undefined,
         dateOfBirth: values.dateOfBirth || undefined,
       };
-      if (modal && modal.mode === 'edit') {
-        delete payload.userId;
-        delete (payload as { registrationNumber?: string }).registrationNumber;
-        await patch<{ student: Student }>(`/api/v1/people/students/${modal.row.id}`, payload);
-      } else {
-        await post<{ student: Student }>('/api/v1/people/students', payload);
-      }
+      await patch<{ student: Student }>(`/api/v1/people/students/${modal.row.id}`, payload);
       setModal(null);
       students.refresh();
     } catch (err) {
@@ -121,14 +112,7 @@ export function StudentsPage({ managed }: StudentsProps) {
     <div className="page-content" id="mainContent">
       <PageHeader
         title="Students"
-        subtitle={isAdmin ? 'Create, edit and archive student records. Archival keeps academic history intact.' : 'Student roster view.'}
-        actions={
-          isAdmin ? (
-            <button type="button" className="btn-primary" onClick={() => setModal({ mode: 'create' })}>
-              + Add Student
-            </button>
-          ) : undefined
-        }
+        subtitle={isAdmin ? 'Edit and archive student records. Archival keeps academic history intact.' : 'Student roster view.'}
       />
 
       <LoadingBar show={students.loading} />
@@ -181,15 +165,13 @@ export function StudentsPage({ managed }: StudentsProps) {
 
       <Pagination page={students.page} pageSize={students.pageSize} total={students.total} onPage={students.setPage} onPageSize={students.setPageSize} />
 
-      <Modal open={modal !== null} title={modal?.mode === 'edit' ? 'Edit Student' : 'Add Student'} onClose={() => { setModal(null); setError(null); }}>
+      <Modal open={modal !== null} title="Edit Student" onClose={() => { setModal(null); setError(null); }}>
         <RecordForm
-          key={modal && modal.mode === 'edit' ? modal.row.id : 'create'}
+          key={modal?.row.id}
           fields={fieldDefs}
           initial={
-            modal?.mode === 'edit'
+            modal
               ? {
-                  userId: modal.row.userId,
-                  registrationNumber: modal.row.registrationNumber,
                   firstName: modal.row.firstName,
                   lastName: modal.row.lastName,
                   email: modal.row.email,
@@ -206,7 +188,7 @@ export function StudentsPage({ managed }: StudentsProps) {
           error={error}
           onSubmit={handleSubmit}
           onCancel={() => setModal(null)}
-          submitLabel={modal?.mode === 'edit' ? 'Save changes' : 'Create student'}
+          submitLabel="Save changes"
         />
       </Modal>
     </div>

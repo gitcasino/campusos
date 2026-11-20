@@ -28,15 +28,6 @@ export interface Faculty {
   employmentStatus: 'active' | 'on_leave' | 'terminated' | 'retired';
 }
 
-export interface AdminUser {
-  id: string;
-  name: string;
-  email: string;
-  role: 'admin' | 'faculty' | 'student';
-  disabledAt: string | null;
-  createdAt: string;
-}
-
 export interface Course {
   id: string;
   code: string;

@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import { useAuth } from '../hooks/useAuth';
 import { useResource } from '../hooks/useResource';
-import { patch, post } from '../api/client';
+import { errorMessage, patch } from '../api/client';
 import type { Faculty } from '../api/types';
 import {
   ErrorBanner,
@@ -15,7 +15,6 @@ import {
   SearchInput,
   StatusBadge,
   TableCard,
-  errorMessage,
   type FieldDef,
 } from '../components/ui';
 
@@ -25,7 +24,7 @@ export function FacultyPage() {
   const { user } = useAuth();
   const [searchInput, setSearchInput] = useState('');
   const [error, setError] = useState<string | null>(null);
-  const [modal, setModal] = useState<null | { mode: 'create' } | { mode: 'edit'; row: Faculty }>(null);
+  const [modal, setModal] = useState<null | { mode: 'edit'; row: Faculty }>(null);
   const [busy, setBusy] = useState(false);
 
   const isAdmin = user?.role === 'admin';
@@ -36,8 +35,6 @@ export function FacultyPage() {
   const userAccountFor = (row: Faculty) => row.staffId; // staffId doubles as display key
 
   const fieldDefs: FieldDef[] = [
-    { name: 'userId', label: 'Account user ID (uuid)', required: true, placeholder: 'Linked user account id' },
-    { name: 'staffId', label: 'Staff ID', required: true },
     { name: 'firstName', label: 'First name', required: true },
     { name: 'lastName', label: 'Last name', required: true },
     { name: 'email', label: 'Email', required: true },
@@ -47,12 +44,11 @@ export function FacultyPage() {
   ];
 
   async function handleSubmit(values: Record<string, string>) {
+    if (!modal) return;
     setBusy(true);
     setError(null);
     try {
       const payload: Record<string, unknown> = {
-        userId: values.userId,
-        staffId: values.staffId,
         firstName: values.firstName,
         lastName: values.lastName,
         email: values.email,
@@ -60,13 +56,7 @@ export function FacultyPage() {
         department: values.department || undefined,
         employmentStatus: values.employmentStatus || undefined,
       };
-      if (modal && modal.mode === 'edit') {
-        delete payload.userId;
-        delete payload.staffId;
-        await patch<{ faculty: Faculty }>(`/api/v1/people/faculty/${modal.row.id}`, payload);
-      } else {
-        await post<{ faculty: Faculty }>('/api/v1/people/faculty', payload);
-      }
+      await patch<{ faculty: Faculty }>(`/api/v1/people/faculty/${modal.row.id}`, payload);
       setModal(null);
       faculty.refresh();
     } catch (err) {
@@ -80,14 +70,7 @@ export function FacultyPage() {
     <div className="page-content" id="mainContent">
       <PageHeader
         title="Faculty"
-        subtitle={isAdmin ? 'Create and maintain faculty profiles. Each profile must be linked to a user account.' : 'Teaching staff directory.'}
-        actions={
-          isAdmin ? (
-            <button type="button" className="btn-primary" onClick={() => setModal({ mode: 'create' })}>
-              + Add Faculty
-            </button>
-          ) : undefined
-        }
+        subtitle={isAdmin ? 'Maintain faculty profiles.' : 'Teaching staff directory.'}
       />
 
       <LoadingBar show={faculty.loading} />
@@ -124,15 +107,13 @@ export function FacultyPage() {
 
       <Pagination page={faculty.page} pageSize={faculty.pageSize} total={faculty.total} onPage={faculty.setPage} onPageSize={faculty.setPageSize} />
 
-      <Modal open={modal !== null} title={modal?.mode === 'edit' ? 'Edit Faculty' : 'Add Faculty'} onClose={() => { setModal(null); setError(null); }}>
+      <Modal open={modal !== null} title="Edit Faculty" onClose={() => { setModal(null); setError(null); }}>
         <RecordForm
-          key={modal && modal.mode === 'edit' ? modal.row.id : 'create'}
+          key={modal?.row.id}
           fields={fieldDefs}
           initial={
-            modal?.mode === 'edit'
+            modal
               ? {
-                  userId: modal.row.userId,
-                  staffId: modal.row.staffId,
                   firstName: modal.row.firstName,
                   lastName: modal.row.lastName,
                   email: modal.row.email,
@@ -146,7 +127,7 @@ export function FacultyPage() {
           error={error}
           onSubmit={handleSubmit}
           onCancel={() => setModal(null)}
-          submitLabel={modal?.mode === 'edit' ? 'Save changes' : 'Create faculty profile'}
+          submitLabel="Save changes"
         />
       </Modal>
     </div>

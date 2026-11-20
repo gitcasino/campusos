@@ -1,5 +1,5 @@
-// Reports page — real admin analytics aggregations (replaces the template's
-// sample-data Analytics page; spec.md sections 5.1 metrics + §20/§30 data).
+// Reports page — admin analytics aggregations
+// (spec.md sections 5.1 metrics + §20/§30 data).
 
 import { useEndpoint } from '../hooks/useResource';
 import type { ReportAggregates } from '../api/types';

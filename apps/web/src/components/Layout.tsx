@@ -11,8 +11,8 @@ interface RouteMeta {
 }
 
 /*
- * Per-route navbar declarations. Inner pages carry a breadcrumb exactly like
- * the template pages (users.html, analytics.html, settings.html).
+ * Per-route navbar declarations. Inner pages carry a breadcrumb that mirrors
+ * their navigation hierarchy.
  */
 const ROUTE_META: Record<string, RouteMeta> = {
   '/': { title: 'Dashboard Overview', searchPlaceholder: 'Search anything...' },
@@ -55,16 +55,6 @@ const ROUTE_META: Record<string, RouteMeta> = {
         <Link to="/">Dashboard</Link>
         <span>/</span>
         <span>Faculty</span>
-      </>
-    ),
-  },
-  '/accounts': {
-    title: 'Accounts',
-    breadcrumb: (
-      <>
-        <Link to="/">Dashboard</Link>
-        <span>/</span>
-        <span>Accounts</span>
       </>
     ),
   },
@@ -222,8 +212,8 @@ export function Layout() {
   const location = useLocation();
   const meta = ROUTE_META[location.pathname] ?? FALLBACK_META;
 
-  // Mirror of the template script's mobile-menu behavior: toggle from the
-  // floating button, close when clicking outside the sidebar.
+  // Mobile menu: toggle from the floating button, close when clicking outside
+  // the sidebar.
   useEffect(() => {
     function handleClickOutside(e: MouseEvent) {
       const sidebar = document.getElementById('sidebar');

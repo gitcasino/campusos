@@ -82,7 +82,7 @@ const browserGlobals = {
 };
 
 export default [
-  { ignores: ['dist', 'node_modules', '**/*.d.ts', 'vite.config.ts', 'vite.config.d.ts', 'tsconfig.json', 'tsconfig.node.json'] },
+  { ignores: ['dist', 'node_modules', '**/*.d.ts', 'tsconfig.json'] },
   {
     files: ['**/*.{ts,tsx}'],
     languageOptions: {
@@ -95,7 +95,7 @@ export default [
         sourceType: 'module',
       },
     },
-    settings: { react: { version: '18.3' } },
+    settings: { react: { version: '19.3' } },
     plugins: {
       '@typescript-eslint': tseslint,
       react,
@@ -114,7 +114,7 @@ export default [
       'react/react-in-jsx-scope': 'off',
       'react-refresh/only-export-components': [
         'warn',
-        { allowConstantExport: true },
+        { allowConstantExport: true, allowExportNames: ['useAuth'] },
       ],
     },
   },

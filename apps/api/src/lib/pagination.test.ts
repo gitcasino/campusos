@@ -1,7 +1,7 @@
 // Unit tests for the shared list-query schema + pagination helpers.
 
 import { describe, expect, it } from 'vitest';
-import { listQuerySchema, offsetFor, paginate } from './pagination';
+import { listQueryFromRequest, listQuerySchema, offsetFor, paginate } from './pagination';
 
 describe('listQuerySchema', () => {
   it('applies defaults for empty input', () => {
@@ -85,6 +85,33 @@ describe('listQuerySchema', () => {
   it('rejects non-string search terms instead of coercing them', () => {
     expect(() => listQuerySchema.parse({ q: 42 })).toThrow();
     expect(() => listQuerySchema.parse({ q: null })).toThrow();
+  });
+});
+
+describe('listQueryFromRequest', () => {
+  const reader = (params: Record<string, string | undefined>) => ({
+    req: { query: (key: string) => params[key] },
+  });
+
+  it('reads page, pageSize and q from the request', () => {
+    const query = listQueryFromRequest(reader({ page: '3', pageSize: '50', q: 'vis' }));
+    expect(query).toEqual({ page: 3, pageSize: 50, q: 'vis' });
+  });
+
+  it('applies the defaults when no parameters are supplied', () => {
+    expect(listQueryFromRequest(reader({}))).toEqual({
+      page: 1,
+      pageSize: 20,
+      q: undefined,
+    });
+  });
+
+  it('falls back to the defaults for invalid parameters', () => {
+    expect(listQueryFromRequest(reader({ page: '0', pageSize: '999' }))).toEqual({
+      page: 1,
+      pageSize: 20,
+      q: undefined,
+    });
   });
 });
 

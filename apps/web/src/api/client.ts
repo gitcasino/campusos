@@ -13,12 +13,12 @@ export class ApiError extends Error {
   }
 }
 
-export interface ApiErrorBody {
+interface ApiErrorBody {
   error?: { code?: string; message?: string };
   message?: string;
 }
 
-export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(path, {
     credentials: 'include',
     headers: init.body ? { 'Content-Type': 'application/json' } : undefined,
@@ -59,20 +59,12 @@ export interface ListResponse<T> {
   pageSize: number;
 }
 
-export interface ListQueryState {
-  page: number;
-  pageSize: number;
-  q?: string;
-  [key: string]: string | number | undefined;
-}
-
-export function toQueryString(query: Record<string, string | number | undefined>): string {
-  const params = new URLSearchParams();
-  for (const [key, value] of Object.entries(query)) {
-    if (value !== undefined && value !== '' && value !== null) {
-      params.set(key, String(value));
-    }
+export function errorMessage(err: unknown): string {
+  if (err instanceof ApiError) {
+    return err.message;
   }
-  const qs = params.toString();
-  return qs ? `?${qs}` : '';
+  if (err instanceof Error) {
+    return err.message;
+  }
+  return 'Something went wrong';
 }

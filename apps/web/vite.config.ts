@@ -1,7 +1,6 @@
 import { defineConfig } from 'vite';
 import type { Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
-import path from 'path';
 
 function faviconHtmlPlugin(): Plugin {
   return {
@@ -29,11 +28,6 @@ function faviconHtmlPlugin(): Plugin {
 
 export default defineConfig({
   plugins: [react(), faviconHtmlPlugin()],
-  resolve: {
-    alias: {
-      '@': path.resolve(__dirname, './src'),
-    },
-  },
   server: {
     port: 5173,
     proxy: {

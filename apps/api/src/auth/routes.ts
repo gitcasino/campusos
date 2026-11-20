@@ -4,7 +4,6 @@
 import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
-import { hashPassword } from 'better-auth/crypto';
 import { isAPIError } from 'better-auth/api';
 import { getCookies } from 'better-auth/cookies';
 import type { Auth, Session, User } from './config';
@@ -20,7 +19,7 @@ type AuthVariables = {
   db?: Database;
 };
 
-// Per-route rate limits (spec.md §16: login/registration/password endpoints).
+// Per-route rate limits (spec.md §16: login/password endpoints).
 const RATE_WINDOW_MS = 15 * 60 * 1000;
 
 // Factory function to create routes with auth getter
@@ -31,12 +30,6 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
   const loginLimiter = createRateLimiter<{ Variables: AuthVariables }>({
     name: 'auth-login',
     limit: 10,
-    windowMs: RATE_WINDOW_MS,
-    code: 'AUTH_RATE_LIMITED',
-  });
-  const registerLimiter = createRateLimiter<{ Variables: AuthVariables }>({
-    name: 'auth-register',
-    limit: 20,
     windowMs: RATE_WINDOW_MS,
     code: 'AUTH_RATE_LIMITED',
   });
@@ -60,13 +53,6 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
       return user ? `user:${user.id}` : null;
     },
   });
-  const resetLimiter = createRateLimiter<{ Variables: AuthVariables }>({
-    name: 'auth-reset',
-    limit: 30,
-    windowMs: RATE_WINDOW_MS,
-    code: 'AUTH_RATE_LIMITED',
-  });
-
   // Apply auth middleware to all routes to populate user/session
   routes.use('*', async (c, next) => {
     const auth = getAuth(c);
@@ -189,81 +175,6 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
             },
           },
           401
-        );
-      }
-    }
-  );
-
-  // POST /api/v1/auth/register
-  routes.post(
-    '/register',
-    registerLimiter,
-    zValidator('json', registerSchema),
-    async (c) => {
-      const auth = getAuth(c);
-      const { name, email, password } = c.req.valid('json');
-      // db is set by the main middleware in index.ts
-      const db = c.get('db');
-
-      try {
-        const result = await auth.api.signUpEmail({
-          body: { name, email, password },
-          headers: c.req.raw.headers,
-          returnHeaders: true,
-        });
-
-        forwardAuthCookies(c, result.headers);
-
-        // Auto-create student profile so student-scoped pages (dashboard,
-        // timetable, exams, results, fees, assignments) have a row to join on.
-        // Best-effort: if it fails the account is still created; admin can
-        // complete the profile later via /api/v1/people/students.
-        // Dynamic import: services/people pulls in @campusos/db (resolved via
-        // tsconfig paths by the wrangler bundle, but not by the test runner).
-        if (db) {
-          try {
-            const { createStudent } = await import('../services/people');
-            const userId = result.response.user.id;
-            const parts = name.trim().split(/\s+/);
-            const firstName = parts[0] || 'Student';
-            const lastName = parts.slice(1).join(' ') || 'User';
-            const [nameLocal] = email.split('@');
-            await createStudent(
-              {
-                db,
-                actorUserId: userId,
-                requestId: c.get('requestId') as string,
-              },
-              {
-                userId,
-                registrationNumber: `STU-${nameLocal.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12)}`,
-                firstName,
-                lastName,
-                email,
-                currentSemester: 1,
-              }
-            );
-          } catch {
-            // Profile already exists or creation failed — proceed anyway.
-          }
-        }
-
-        return c.json(
-          {
-            user: toPublicUser(result.response.user),
-          },
-          201
-        );
-      } catch {
-        return c.json(
-          {
-            error: {
-              code: 'REGISTRATION_FAILED',
-              message: 'Email already registered or registration failed',
-              requestId: c.get('requestId'),
-            },
-          },
-          409
         );
       }
     }
@@ -525,52 +436,6 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
     }
   );
 
-  // ------------------------------------------------------------------
-  // Admin-mediated password reset (spec.md §4/§6: no public reset flow;
-  // admins set a new password and all sessions are revoked).
-  // ------------------------------------------------------------------
-  routes.post(
-    '/reset-password',
-    requireAuth,
-    requireRole('admin'),
-    resetLimiter,
-    zValidator('json', resetPasswordSchema),
-    async (c) => {
-      const db = c.get('db');
-      const requestId = c.get('requestId');
-      const actor = c.get('user') as User;
-      const { userId, newPassword } = c.req.valid('json');
-
-      if (!db) {
-        return c.json({ error: { code: 'INTERNAL_SERVER_ERROR', message: 'Database unavailable', requestId } }, 500);
-      }
-
-      const { getUserById } = await import('../repositories/people');
-      const target = await getUserById(db, userId);
-      if (!target) {
-        return c.json({ error: { code: 'NOT_FOUND', message: 'User not found', requestId } }, 404);
-      }
-
-      const hashed = await hashPassword(newPassword);
-      const { upsertCredentialPassword, deleteSessionsForUser } = await import('../repositories/accounts');
-      await deleteSessionsForUser(db, userId);
-      await upsertCredentialPassword(db, userId, hashed);
-
-      const { writeAudit } = await import('../lib/audit');
-      await writeAudit(db, {
-        actorUserId: actor.id,
-        action: 'user.password_reset',
-        resourceType: 'user',
-        resourceId: userId,
-        requestId,
-        metadata: { targetEmail: target.email },
-      });
-      logInfo('auth.password_reset', { requestId, actorId: actor.id, userId });
-
-      return c.json({ message: 'Password reset successfully; all sessions revoked' });
-    }
-  );
-
   // Admin-only: revoke one exact database session for a target user.
   // Current-session revocation is allowed: the DB row is authoritative, so
   // with cookie caching disabled the caller's next request is unauthenticated.
@@ -782,20 +647,8 @@ const loginSchema = z.object({
   password: z.string().min(8, 'Password must be at least 8 characters'),
 });
 
-// Strict: unrecognized keys (e.g. client-supplied role) are rejected outright
-const registerSchema = z.strictObject({
-  name: z.string().min(1, 'Name is required').max(255),
-  email: z.string().email('Invalid email address'),
-  password: z.string().min(8, 'Password must be at least 8 characters'),
-});
-
 const changePasswordSchema = z.object({
   currentPassword: z.string().min(1, 'Current password is required'),
-  newPassword: z.string().min(8, 'New password must be at least 8 characters'),
-});
-
-const resetPasswordSchema = z.object({
-  userId: z.string().uuid('Invalid user id'),
   newPassword: z.string().min(8, 'New password must be at least 8 characters'),
 });
 

@@ -1,8 +1,7 @@
-// Repository tests for people: students, faculty, admin user accounts.
+// Repository tests for people: student and faculty profiles plus user lookups.
 // The recording Neon HTTP client keeps real Drizzle in the loop so SQL,
 // params, joins (including the student row/count join difference),
-// exists-subquery projections, and row mapping are asserted as production
-// emits them (see recordingClient.ts).
+// and row mapping are asserted as production emits them (see recordingClient.ts).
 
 import { describe, expect, it } from 'vitest';
 import { faculty, student, user } from '@campusos/db';
@@ -13,16 +12,12 @@ import {
   getStudentByUserId,
   getUserByEmail,
   getUserById,
-  insertFaculty,
-  insertStudent,
-  listAdminUsers,
   listFaculty,
   listStudents,
   updateFaculty,
   updateStudent,
-  updateUserRole,
 } from './people';
-import { countRow, createRecordingDb, oneRow, tableRow } from './recordingClient';
+import { countRow, createRecordingDb, tableRow } from './recordingClient';
 
 const page1: ListQuery = { page: 1, pageSize: 20 };
 const isoDate = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -150,25 +145,6 @@ describe('getStudentByUserId', () => {
   });
 });
 
-describe('insertStudent', () => {
-  it('inserts and returns the full student row', async () => {
-    const { db, queries } = createRecordingDb([[studentRow()]]);
-    const row = await insertStudent(db, {
-      userId: 'u1',
-      registrationNumber: 'REG-001',
-      firstName: 'Ada',
-      lastName: 'Lovelace',
-      email: 'ada@example.com',
-      programId: 'c1',
-      currentSemester: 3,
-      admissionYear: 2024,
-    });
-    expect(row).toMatchObject({ id: 'st1', registrationNumber: 'REG-001' });
-    expect(queries[0].sql).toContain('insert into "student"');
-    expect(queries[0].params).toEqual(['u1', 'REG-001', 'Ada', 'Lovelace', 'ada@example.com', 'c1', 3, 2024]);
-  });
-});
-
 describe('updateStudent', () => {
   it('updates the given fields and returns the row', async () => {
     const { db, queries } = createRecordingDb([[studentRow({ currentSemester: 4, enrollmentStatus: 'graduated' })]]);
@@ -237,23 +213,6 @@ describe('getFacultyById', () => {
   });
 });
 
-describe('insertFaculty', () => {
-  it('inserts and returns the full faculty row', async () => {
-    const { db, queries } = createRecordingDb([[facultyRow()]]);
-    const row = await insertFaculty(db, {
-      userId: 'u2',
-      staffId: 'STAFF-9',
-      firstName: 'Ada',
-      lastName: 'Lovelace',
-      email: 'ada@example.com',
-      department: 'CSE',
-    });
-    expect(row).toMatchObject({ id: 'fa1', staffId: 'STAFF-9' });
-    expect(queries[0].sql).toContain('insert into "faculty"');
-    expect(queries[0].params).toEqual(['u2', 'STAFF-9', 'Ada', 'Lovelace', 'ada@example.com', 'CSE']);
-  });
-});
-
 describe('updateFaculty', () => {
   it('updates the given fields and returns the row', async () => {
     const { db, queries } = createRecordingDb([[facultyRow({ department: 'ECE', employmentStatus: 'on_leave' })]]);
@@ -273,61 +232,6 @@ describe('updateFaculty', () => {
     expect(queries[0].params[0]).toBe('X');
     expect(String(queries[0].params[1])).toMatch(isoDate);
     expect(queries[0].params[2]).toBe('missing');
-  });
-});
-
-describe('listAdminUsers', () => {
-  const adminRow = (hasStudent: boolean, hasFaculty: boolean) => [
-    'u1',
-    'Ada',
-    'ada@example.com',
-    'admin',
-    true,
-    null,
-    createdAt,
-    hasStudent,
-    hasFaculty,
-  ];
-
-  it('projects the exists profile flags and orders by createdAt desc', async () => {
-    const { db, queries } = createRecordingDb([[adminRow(true, false), adminRow(false, false)], [countRow(15)]]);
-    const page = await listAdminUsers(db, { ...page1, q: 'ad' }, { role: 'admin' });
-    expect(page.rows).toEqual([
-      {
-        id: 'u1',
-        name: 'Ada',
-        email: 'ada@example.com',
-        role: 'admin',
-        emailVerified: true,
-        disabledAt: null,
-        createdAt,
-        hasStudentProfile: true,
-        hasFacultyProfile: false,
-      },
-      expect.objectContaining({ id: 'u1', hasStudentProfile: false, hasFacultyProfile: false }),
-    ]);
-    expect(page.total).toBe(15);
-    expect(queries[0].sql).toContain(
-      'exists (select 1 from "student" s where s.user_id = "id")'
-    );
-    expect(queries[0].sql).toContain(
-      'exists (select 1 from "faculty" f where f.user_id = "id")'
-    );
-    expect(queries[0].sql).toContain('order by "user"."created_at" desc, "user"."email" asc');
-    expect(queries[0].sql).toContain(
-      'where ("user"."role" = $1 and ("user"."name" ilike $2 or "user"."email" ilike $3))'
-    );
-    expect(queries[0].params).toEqual(['admin', '%ad%', '%ad%', 20]);
-    expect(queries[1].sql).toContain('select count(*) from "user"');
-    expect(queries[1].sql).not.toContain('exists');
-  });
-
-  it('lists unfiltered users on page one', async () => {
-    const { db, queries } = createRecordingDb([[], [countRow(0)]]);
-    const page = await listAdminUsers(db, page1);
-    expect(page).toEqual({ rows: [], total: 0 });
-    expect(queries[0].sql).toContain('from "user" order by');
-    expect(queries[0].params).toEqual([20]);
   });
 });
 
@@ -366,45 +270,5 @@ describe('getUserByEmail', () => {
     expect(queries).toHaveLength(1);
     expect(queries[0].sql).toContain('where "user"."email" = $1 limit $2');
     expect(queries[0].params).toEqual(['nobody@example.com', 1]);
-  });
-});
-
-describe('updateUserRole', () => {
-  it('updates the role and fabricates both profile flags as false', async () => {
-    const { db, queries } = createRecordingDb([
-      [oneRow('u1', 'Ada', 'ada@example.com', 'admin', true, null, createdAt)],
-    ]);
-    const row = await updateUserRole(db, 'u1', 'admin');
-    // Current behaviour: the returned flags are always false — no profile
-    // lookup happens here (see repository test report, product finding 3).
-    expect(row).toEqual({
-      id: 'u1',
-      name: 'Ada',
-      email: 'ada@example.com',
-      role: 'admin',
-      emailVerified: true,
-      disabledAt: null,
-      createdAt,
-      hasStudentProfile: false,
-      hasFacultyProfile: false,
-    });
-    expect(queries[0].sql).toContain('update "user" set "role" = $1, "updated_at" = $2 where "user"."id" = $3');
-    expect(queries[0].sql).toContain(
-      'returning "id", "name", "email", "role", "email_verified", "disabled_at", "created_at"'
-    );
-    expect(queries[0].params[0]).toBe('admin');
-    expect(String(queries[0].params[1])).toMatch(isoDate);
-    expect(queries[0].params[2]).toBe('u1');
-    expect(queries).toHaveLength(1);
-  });
-
-  it('returns null when the update matches no user', async () => {
-    const { db, queries } = createRecordingDb([[]]);
-    await expect(updateUserRole(db, 'missing', 'faculty')).resolves.toBeNull();
-    expect(queries).toHaveLength(1);
-    expect(queries[0].sql).toContain('update "user" set "role" = $1, "updated_at" = $2 where "user"."id" = $3');
-    expect(queries[0].params[0]).toBe('faculty');
-    expect(String(queries[0].params[1])).toMatch(isoDate);
-    expect(queries[0].params[2]).toBe('missing');
   });
 });

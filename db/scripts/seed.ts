@@ -1,26 +1,27 @@
 // Deterministic development seed (spec.md §11.3/§19/§20: `pnpm db:seed`).
 // Seeds a small, realistic, internally consistent CampusOS dataset for
-// local development: student accounts and profiles, programs, subjects,
-// offerings, timetable, exams, results, notes, assignments, submissions,
-// fees and circulars — sized for the student UI, not for volume.
+// local development: programs, subjects, offerings, timetable, exams,
+// results, notes, assignments, submissions, fees and circulars — sized for
+// the student UI, not for volume.
+//
+// Accounts, credentials and student/faculty profiles are NOT seeded here.
+// They must be inserted manually into PostgreSQL before this script runs;
+// academic rows reference the deterministic ids used by that manual setup.
 //
 // Rules enforced by the spec:
 //  - Development data only — never required for production and never
 //    presented as real institutional data (campusdemo.edu domain).
-//  - Passwords are deterministic hashes of ONE documented demo password so
-//    every seeded account is actually log-in-able in dev (hash format
-//    matches Better Auth's scrypt scheme: `hexSalt:scryptHex`).
 //  - Deterministic + idempotent: row ids derive from stable keys, so a
 //    re-run against a seeded database is a no-op.
 //
-// Reset (development only): `SEED_RESET=1 pnpm db:seed` clears the
-// application data tables (never the schema or migrations) and re-inserts
-// the dataset in one transaction. The destructive pass is opt-in only and
-// seeding is refused outright when APP_ENV/NODE_ENV is production.
+// Reset (development only): `SEED_RESET=1 pnpm db:seed` clears the seeded
+// academic tables (never identity/profile tables, schema or migrations) and
+// re-inserts the dataset in one transaction. The destructive pass is opt-in
+// only and seeding is refused outright when APP_ENV/NODE_ENV is production.
 
 import 'dotenv/config';
 import dotenv from 'dotenv';
-import { createHash, scryptSync } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { eq, sql } from 'drizzle-orm';
@@ -31,16 +32,16 @@ import * as schema from '../schema/index';
 dotenv.config({ path: fileURLToPath(new URL('../../.env', import.meta.url)), override: false });
 
 const DEMO_DOMAIN = 'campusdemo.edu';
-const DEMO_PASSWORD = 'CampusDemo#2026';
-const DEMO_SALT = '000102030405060708090a0b0c0d0e0f'; // fixed for determinism
 const TERM = '2026-27 Odd Term';
 const SEED_NAMESPACE = 'campusos:dev-seed:v1';
 
 // Smallest safety guard: the destructive reset is opt-in only, and no seed
 // run (reset or fresh insert) happens in a production-marked environment.
 const RESET_REQUESTED = process.env.SEED_RESET === '1';
-if (process.env.APP_ENV === 'production' || process.env.NODE_ENV === 'production') {
-  console.error('db:seed — refused: development seeding is disabled when APP_ENV/NODE_ENV is production.');
+const PRODUCTION_ENVIRONMENT = ['APP_ENV', 'NODE_ENV', 'VERCEL_ENV']
+  .some((key) => process.env[key] === 'production');
+if (PRODUCTION_ENVIRONMENT) {
+  console.error('db:seed — refused: development seeding is disabled when APP_ENV/NODE_ENV/VERCEL_ENV is production.');
   process.exit(1);
 }
 
@@ -49,16 +50,10 @@ if (!process.env.DATABASE_URL) {
   process.exit(1);
 }
 
-// All application data tables (schema only is preserved; migrations are
-// never touched). TRUNCATE is used without CASCADE so an unexpected
-// referencing table would raise an error instead of being wiped.
+// Seeded academic tables only. Identity, credential and profile tables are
+// never truncated: those rows are provisioned manually. TRUNCATE is used
+// without CASCADE so an unexpected referencing table raises an error.
 const APP_TABLES = [
-  'user',
-  'session',
-  'account',
-  'verification',
-  'student',
-  'faculty',
   'course',
   'subject',
   'subject_offering',
@@ -73,13 +68,6 @@ const APP_TABLES = [
   'fee_record',
   'audit_event',
 ] as const;
-
-// Mirrors @better-auth/utils/password.node (N=16384, r=16, p=1, dkLen=64).
-function hashDemoPassword(password: string): string {
-  const cfg = { N: 16384, r: 16, p: 1, maxmem: 128 * 16384 * 16 * 2 };
-  const key = scryptSync(password.normalize('NFKC'), DEMO_SALT, 64, cfg).toString('hex');
-  return `${DEMO_SALT}:${key}`;
-}
 
 // Deterministic UUID (SHA-1, namespaced) so every row keeps a stable id
 // across re-runs: same logical dataset, no duplicates, no churn.
@@ -131,11 +119,6 @@ const FACULTY_SEED = [
   { key: 'nambiar', name: 'Arjun Nambiar', email: demoEmail('arjun.nambiar'), staffId: 'CA/STF/014', department: 'Computer Applications', phone: '+91 99872 30417' },
   { key: 'sheikh', name: 'Fatima Sheikh', email: demoEmail('fatima.sheikh'), staffId: 'CA/STF/015', department: 'Humanities and Social Sciences', phone: '+91 98923 76150' },
 ];
-
-const split = (full: string) => {
-  const [firstName, ...rest] = full.split(' ');
-  return { firstName, lastName: rest.join(' ') };
-};
 
 type StudentSeed = {
   key: string;
@@ -916,11 +899,11 @@ async function main() {
   const pool = new Pool({ connectionString: process.env.DATABASE_URL });
   const db = drizzle(pool, { schema });
 
-  // Idempotency: this dataset's own admin row marks a completed seed run.
+  // Idempotency: this dataset's own program row marks a completed seed run.
   const marker = await db
-    .select({ id: schema.user.id })
-    .from(schema.user)
-    .where(eq(schema.user.id, uid('admin')))
+    .select({ id: schema.course.id })
+    .from(schema.course)
+    .where(eq(schema.course.id, courseId('bca')))
     .limit(1);
   if (marker.length > 0 && !RESET_REQUESTED) {
     console.log('db:seed — development dataset already present, nothing to do.');
@@ -929,16 +912,14 @@ async function main() {
   }
 
   if (!RESET_REQUESTED) {
-    const probe = await pool.query<{ n: number }>('select count(*)::int as n from "user"');
+    const probe = await pool.query<{ n: number }>('select count(*)::int as n from "course"');
     if (probe.rows[0].n > 0) {
-      console.error('db:seed — existing application data detected that this seed did not create.');
+      console.error('db:seed — existing academic data detected that this seed did not create.');
       console.error('  For a development-only reset, re-run with: SEED_RESET=1 pnpm db:seed');
       await pool.end();
       process.exit(1);
     }
   }
-
-  const pwd = hashDemoPassword(DEMO_PASSWORD);
 
   await db.transaction(async (tx) => {
     if (RESET_REQUESTED) {
@@ -946,71 +927,10 @@ async function main() {
       await tx.execute(sql.raw(truncateSql));
     }
 
-    // Auth accounts ---------------------------------------------------------
-    const userRows: Array<schema.NewUser & { id: string }> = [
-      { id: uid('admin'), name: 'Ganesh Subramanian', email: demoEmail('admin'), role: 'admin', bio: 'Registrar\u2019s office — accounts and records administration.' },
-      ...FACULTY_SEED.map((f) => ({
-        id: uid(`faculty:${f.key}`),
-        name: f.name,
-        email: f.email,
-        role: 'faculty' as const,
-        phone: f.phone,
-      })),
-      ...STUDENT_SEED.map((s) => ({
-        id: uid(`student:${s.key}`),
-        name: s.name,
-        email: s.email,
-        role: 'student' as const,
-        bio: s.bio,
-      })),
-    ];
-    await tx.insert(schema.user).values(userRows);
-
-    // Passwords on `account` — every demo account shares the documented
-    // password. accountId must equal user.id (Better Auth's credential
-    // lookup matches `account.accountId === userRecord.user.id`).
-    await tx.insert(schema.account).values(
-      userRows.map((u) => ({
-        id: detId('account', u.id),
-        accountId: u.id,
-        providerId: 'credential',
-        userId: u.id,
-        password: pwd,
-      }))
-    );
-
     // Programs, subjects, offerings ------------------------------------------
     await tx.insert(schema.course).values(COURSE_SEED);
     await tx.insert(schema.subject).values(SUBJECT_SEED);
     await tx.insert(schema.subjectOffering).values(OFFERING_SEED);
-
-    // Profiles ---------------------------------------------------------------
-    await tx.insert(schema.faculty).values(
-      FACULTY_SEED.map((f) => ({
-        id: profileFacultyId(f.key),
-        userId: uid(`faculty:${f.key}`),
-        staffId: f.staffId,
-        ...split(f.name),
-        email: f.email,
-        phone: f.phone,
-        department: f.department,
-      }))
-    );
-    await tx.insert(schema.student).values(
-      STUDENT_SEED.map((s) => ({
-        id: profileStudentId(s.key),
-        userId: uid(`student:${s.key}`),
-        registrationNumber: s.reg,
-        ...split(s.name),
-        dateOfBirth: new Date(s.dob),
-        email: s.email,
-        phone: s.phone,
-        programId: courseId('bca'),
-        currentSemester: s.semester,
-        admissionYear: s.admissionYear,
-        enrollmentStatus: 'active' as const,
-      }))
-    );
 
     await tx.insert(schema.facultySubject).values(FACULTY_SUBJECT_SEED);
     await tx.insert(schema.timetableEntry).values(TIMETABLE_SEED);
@@ -1086,20 +1006,18 @@ async function main() {
   }
 
   const count = (t: string) => counts.find(([name]) => name === t)?.[1] ?? 0;
-  console.log(`db:seed — development dataset applied${RESET_REQUESTED ? ' (development reset: application data cleared first)' : ''}.`);
+  console.log(`db:seed — development dataset applied${RESET_REQUESTED ? ' (development reset: academic data cleared first)' : ''}.`);
   console.log(`  term: ${TERM}`);
-  console.log(`  users: ${count('user')} (1 admin, ${FACULTY_SEED.length} faculty, ${STUDENT_SEED.length} students)`);
   console.log(
     `  courses: ${count('course')}; subjects: ${count('subject')}; offerings: ${count('subject_offering')}; ` +
-      `faculty_subject: ${count('faculty_subject')}; students: ${count('student')}; faculty: ${count('faculty')}`
+      `faculty_subject: ${count('faculty_subject')}`
   );
   console.log(
     `  timetable: ${count('timetable_entry')}; exams: ${count('exam_entry')}; results: ${count('result')}; ` +
       `notes: ${count('note')}; assignments: ${count('assignment')}; submissions: ${count('submission')}`
   );
-  console.log(`  fees: ${count('fee_record')}; circulars: ${count('circular')}; audit events: ${count('audit_event')}; sessions: ${count('session')}`);
-  console.log(`  Demo accounts on ${DEMO_DOMAIN} (development only) — documented password for ALL seeded accounts: ${DEMO_PASSWORD}`);
-  console.log(`  student: ${demoEmail('aarav.sharma')} / faculty: ${demoEmail('rajat.kulkarni')} / admin: ${demoEmail('admin')}`);
+  console.log(`  fees: ${count('fee_record')}; circulars: ${count('circular')}; audit events: ${count('audit_event')}`);
+  console.log('  Accounts, credentials and profiles must be inserted manually into PostgreSQL before this seed is used.');
   await pool.end();
 }
 

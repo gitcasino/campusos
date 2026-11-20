@@ -1,8 +1,8 @@
-// Repository layer: user accounts, credentials, sessions, own-profile rows.
+// Repository layer: account reads, sessions, own-profile rows.
 // Data access only — business rules live in services (spec.md §15/§22).
 
 import { and, desc, eq, gt, sql } from 'drizzle-orm';
-import { account, course, faculty, session, student, user } from '@campusos/db';
+import { course, faculty, session, student, user } from '@campusos/db';
 import type { Database } from '../db/client';
 
 // Disabled state -------------------------------------------------------------
@@ -14,21 +14,6 @@ export async function isUserDisabled(db: Database, userId: string): Promise<bool
     .where(eq(user.id, userId))
     .limit(1);
   return Boolean(rows[0]?.disabledAt);
-}
-
-export async function setUserDisabled(db: Database, userId: string, disabled: boolean) {
-  const [row] = await db
-    .update(user)
-    .set({ disabledAt: disabled ? new Date() : null })
-    .where(eq(user.id, userId))
-    .returning({
-      id: user.id,
-      name: user.name,
-      email: user.email,
-      role: user.role,
-      disabledAt: user.disabledAt,
-    });
-  return row ?? null;
 }
 
 // Sessions -------------------------------------------------------------------
@@ -134,63 +119,6 @@ export async function deleteSessionForUser(
   return rows[0] ?? null;
 }
 
-export async function deleteSessionsForUser(db: Database, userId: string): Promise<void> {
-  await db.delete(session).where(eq(session.userId, userId));
-}
-
-// Credentials ----------------------------------------------------------------
-
-/** Sets the credential-provider password for a user (creates the row if absent). */
-export async function upsertCredentialPassword(db: Database, userId: string, hashedPassword: string): Promise<void> {
-  const updated = await db
-    .update(account)
-    .set({ password: hashedPassword, updatedAt: new Date() })
-    .where(and(eq(account.userId, userId), eq(account.providerId, 'credential')))
-    .returning({ id: account.id });
-  if (updated.length === 0) {
-    await db.insert(account).values({
-      accountId: userId,
-      providerId: 'credential',
-      userId,
-      password: hashedPassword,
-    });
-  }
-}
-
-// Account creation / removal --------------------------------------------------
-
-export interface CreateUserInput {
-  name: string;
-  email: string;
-  role: 'admin' | 'faculty' | 'student';
-  hashedPassword: string;
-  emailVerified?: boolean;
-}
-
-export async function insertUserWithCredential(db: Database, input: CreateUserInput) {
-  const [created] = await db
-    .insert(user)
-    .values({
-      name: input.name,
-      email: input.email,
-      role: input.role,
-      emailVerified: input.emailVerified ?? true,
-    })
-    .returning();
-  await db.insert(account).values({
-    accountId: created.id,
-    providerId: 'credential',
-    userId: created.id,
-    password: input.hashedPassword,
-  });
-  return created;
-}
-
-/** Removes a user; session/account/student/faculty rows cascade. */
-export async function deleteUserById(db: Database, userId: string): Promise<void> {
-  await db.delete(user).where(eq(user.id, userId));
-}
-
 // Own profile ----------------------------------------------------------------
 
 export interface ProfileRow {
@@ -293,41 +221,43 @@ export async function getProfileByUserId(db: Database, userId: string): Promise<
   };
 }
 
-export async function updateUserProfileFields(
+/**
+ * Builds the account-row profile update for an atomic batch.
+ *
+ * Undefined patch fields are ignored by the driver, so one statement can
+ * carry the name, bio and phone changes of a single profile update.
+ */
+export function userProfileUpdateStatement(
   db: Database,
   userId: string,
   patch: { name?: string; bio?: string; phone?: string | null }
 ) {
-  const [row] = await db
+  return db
     .update(user)
     .set({ name: patch.name, bio: patch.bio, phone: patch.phone })
-    .where(eq(user.id, userId))
-    .returning({ id: user.id, name: user.name, bio: user.bio, phone: user.phone });
-  return row ?? null;
+    .where(eq(user.id, userId));
 }
 
-export async function updateStudentProfileFields(
+/** Builds the student-row profile update for the same atomic batch. */
+export function studentProfileUpdateStatement(
   db: Database,
   studentId: string,
   patch: { firstName?: string; lastName?: string; phone?: string | null; dateOfBirth?: Date | null }
 ) {
-  const [row] = await db
+  return db
     .update(student)
     .set(patch)
-    .where(eq(student.id, studentId))
-    .returning();
-  return row ?? null;
+    .where(eq(student.id, studentId));
 }
 
-export async function updateFacultyProfileFields(
+/** Builds the faculty-row profile update for the same atomic batch. */
+export function facultyProfileUpdateStatement(
   db: Database,
   facultyId: string,
   patch: { firstName?: string; lastName?: string; phone?: string | null }
 ) {
-  const [row] = await db
+  return db
     .update(faculty)
     .set(patch)
-    .where(eq(faculty.id, facultyId))
-    .returning();
-  return row ?? null;
+    .where(eq(faculty.id, facultyId));
 }

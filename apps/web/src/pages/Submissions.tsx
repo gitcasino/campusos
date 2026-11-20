@@ -4,7 +4,7 @@
 import { useState } from 'react';
 import { useAuth } from '../hooks/useAuth';
 import { useResource } from '../hooks/useResource';
-import { patch } from '../api/client';
+import { errorMessage, patch } from '../api/client';
 import type { Assignment, Submission } from '../api/types';
 import {
   ErrorBanner,
@@ -14,7 +14,6 @@ import {
   Pagination,
   StatusBadge,
   TableCard,
-  errorMessage,
 } from '../components/ui';
 
 export function SubmissionsPage() {

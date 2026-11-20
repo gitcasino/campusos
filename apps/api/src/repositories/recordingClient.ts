@@ -37,7 +37,7 @@ export interface RecordingDb {
 export function createRecordingDb(fixtures: readonly Fixture[]): RecordingDb {
   const queries: RecordedQuery[] = [];
   let cursor = 0;
-  const client = (async (sql: string, params: unknown[]) => {
+  const execute = async (sql: string, params: unknown[]) => {
     const index = cursor++;
     queries.push({ sql, params });
     const fixture = fixtures[index];
@@ -46,7 +46,35 @@ export function createRecordingDb(fixtures: readonly Fixture[]): RecordingDb {
     }
     if (fixture instanceof Error) throw fixture;
     return { rows: fixture };
-  }) as unknown as NeonQueryFunction<false, false>;
+  };
+  const query = (sql: string, params: unknown[]) => {
+    let pending: Promise<{ rows: unknown[][] }> | undefined;
+    const promise = {
+      queryData: { query: sql, params },
+      then(onFulfilled?: unknown, onRejected?: unknown) {
+        pending ??= execute(sql, params);
+        return pending.then(onFulfilled as never, onRejected as never);
+      },
+      catch(onRejected?: unknown) {
+        return promise.then(undefined, onRejected);
+      },
+    };
+    return promise;
+  };
+  const client = execute as unknown as NeonQueryFunction<false, false>;
+  const fake = client as unknown as {
+    query: typeof query;
+    transaction: (_statements: Array<{ queryData: { query: string; params: unknown[] } }>) => Promise<Array<{ rows: unknown[][] }>>;
+  };
+  fake.query = query;
+  fake.transaction = async (statements) => {
+    const results: Array<{ rows: unknown[][] }> = [];
+    for (const statement of statements) {
+      const { query: sql, params } = statement.queryData;
+      results.push(await execute(sql, params));
+    }
+    return results;
+  };
   return {
     db: drizzle(client, { schema }),
     queries,

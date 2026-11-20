@@ -15,7 +15,9 @@ import {
   facultyIdForUser,
   requireFacultyIdForUser,
   requireStudentIdForUser,
+  studentCohortForUser,
   studentIdForUser,
+  subjectIdsForFaculty,
 } from './scope';
 
 interface RecordedQuery {
@@ -107,6 +109,60 @@ describe('requireFacultyIdForUser', () => {
       status: 404,
       message: 'Faculty profile for this account not found',
     });
+  });
+});
+
+describe('studentCohortForUser', () => {
+  it('returns the program and semester of the linked student profile', async () => {
+    const { db, queries } = recordingDb([['prog-1', 3]]);
+    await expect(studentCohortForUser(db, 'user-42')).resolves.toEqual({
+      programId: 'prog-1',
+      currentSemester: 3,
+    });
+    expect(queries).toHaveLength(1);
+    expect(queries[0].sql).toContain('from "student"');
+    expect(queries[0].sql).toContain('"user_id" = $1');
+    expect(queries[0].params[0]).toBe('user-42');
+  });
+
+  it('returns null when the user has no student profile', async () => {
+    const { db } = recordingDb([]);
+    await expect(studentCohortForUser(db, 'user-42')).resolves.toBeNull();
+  });
+
+  it('returns null when the profile has no program', async () => {
+    const { db } = recordingDb([[null, 3]]);
+    await expect(studentCohortForUser(db, 'user-42')).resolves.toBeNull();
+  });
+
+  it('returns null when the profile has no semester', async () => {
+    const { db } = recordingDb([['prog-1', null]]);
+    await expect(studentCohortForUser(db, 'user-42')).resolves.toBeNull();
+  });
+
+  it('returns null for a semester below the first one', async () => {
+    const { db } = recordingDb([['prog-1', 0]]);
+    await expect(studentCohortForUser(db, 'user-42')).resolves.toBeNull();
+  });
+
+  it('returns null for a fractional semester', async () => {
+    const { db } = recordingDb([['prog-1', 1.5]]);
+    await expect(studentCohortForUser(db, 'user-42')).resolves.toBeNull();
+  });
+});
+
+describe('subjectIdsForFaculty', () => {
+  it('returns the subject ids the faculty member is assigned to', async () => {
+    const { db, queries } = recordingDb([['subj-1'], ['subj-2']]);
+    await expect(subjectIdsForFaculty(db, 'fac-1')).resolves.toEqual(['subj-1', 'subj-2']);
+    expect(queries).toHaveLength(1);
+    expect(queries[0].sql).toContain('from "faculty_subject"');
+    expect(queries[0].params[0]).toBe('fac-1');
+  });
+
+  it('returns an empty list when the faculty member has no assignments', async () => {
+    const { db } = recordingDb([]);
+    await expect(subjectIdsForFaculty(db, 'fac-1')).resolves.toEqual([]);
   });
 });
 

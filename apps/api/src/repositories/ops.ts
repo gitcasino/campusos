@@ -1,8 +1,10 @@
 // Repository layer: circulars, fee records, audit events, dashboard.
 
-import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { circular, feeRecord, auditEvent, student, course, faculty, result, assignment, user, subject, examEntry, submission } from '@campusos/db';
 import type { Database } from '../db/client';
+import { runAtomicBatch, type AtomicStatement } from '../db/batch';
+import { circularLockStatement } from '../db/offeringLock';
 import { type ListQuery, offsetFor } from '../lib/pagination';
 
 // Circulars ------------------------------------------------------------------
@@ -46,17 +48,66 @@ export async function insertCircular(db: Database, values: typeof circular.$infe
 }
 
 export async function updateCircular(db: Database, id: string, patch: Partial<typeof circular.$inferInsert>) {
-  const [row] = await db.update(circular).set(patch).where(eq(circular.id, id)).returning();
-  return row ?? null;
+  const results = await runAtomicBatch(db, [
+    circularLockStatement(db),
+    db.update(circular).set(patch).where(eq(circular.id, id)).returning(),
+  ] as [AtomicStatement, AtomicStatement]);
+  return (rowsFrom(results[1])[0] as typeof circular.$inferSelect | undefined) ?? null;
 }
 
-export async function deleteCircular(db: Database, id: string) {
-  await db.delete(circular).where(eq(circular.id, id));
+export async function deleteCircular(db: Database, id: string): Promise<typeof circular.$inferSelect | null> {
+  const results = await runAtomicBatch(db, [
+    circularLockStatement(db),
+    db.delete(circular).where(and(eq(circular.id, id), sql`${circular.state} = 'draft'`)).returning(),
+  ] as [AtomicStatement, AtomicStatement]);
+  return (rowsFrom(results[1])[0] as typeof circular.$inferSelect | undefined) ?? null;
+}
+
+export async function archiveCircular(db: Database, id: string): Promise<typeof circular.$inferSelect | null> {
+  const results = await runAtomicBatch(db, [
+    circularLockStatement(db),
+    db.update(circular)
+      .set({ state: 'archived' })
+      .where(and(eq(circular.id, id), sql`${circular.state} <> 'draft'`))
+      .returning(),
+  ] as [AtomicStatement, AtomicStatement]);
+  return (rowsFrom(results[1])[0] as typeof circular.$inferSelect | undefined) ?? null;
 }
 
 // Fee records (ledger) -------------------------------------------------------
 
 export type FeeRow = typeof feeRecord.$inferSelect;
+
+type FeeStatus = FeeRow['status'];
+
+export interface FeeBusinessKey {
+  studentId: string;
+  feeType: string;
+  academicTerm: string;
+}
+
+export interface FeeAtomicInsert extends FeeBusinessKey {
+  id: string;
+  amountDue: string;
+  amountPaid: string;
+  dueDate: string;
+  status: FeeStatus;
+  paymentReference?: string | null;
+}
+
+export interface FeeAtomicPatch {
+  amountPaid?: string;
+  paymentReference?: string | null;
+  dueDate?: string;
+  status?: FeeStatus;
+  expectedAmountDue: string;
+  expectedAmountPaid: string;
+  expectedPaymentReference: string | null;
+  expectedDueDate: string;
+  expectedStatus: FeeStatus;
+}
+
+export const FEE_LOCK_KEY = 0x46656573;
 
 export async function listFees(
   db: Database,
@@ -98,6 +149,19 @@ export async function getFeeById(db: Database, id: string) {
   return rows[0] ?? null;
 }
 
+export async function findFeeByBusinessKey(db: Database, key: FeeBusinessKey) {
+  const rows = await db
+    .select()
+    .from(feeRecord)
+    .where(and(
+      eq(feeRecord.studentId, key.studentId),
+      eq(feeRecord.feeType, key.feeType),
+      eq(feeRecord.academicTerm, key.academicTerm)
+    ))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
 export async function insertFee(db: Database, values: typeof feeRecord.$inferInsert) {
   const [row] = await db.insert(feeRecord).values(values).returning();
   return row;
@@ -110,6 +174,167 @@ export async function updateFee(db: Database, id: string, patch: Partial<typeof 
 
 export async function deleteFeeRecord(db: Database, id: string) {
   await db.delete(feeRecord).where(eq(feeRecord.id, id));
+}
+
+function cast(value: unknown, type: string) {
+  return sql`${value}::${sql.raw(type)}`;
+}
+
+function nullableCast(value: unknown, type: string) {
+  return value === undefined || value === null ? sql`null::${sql.raw(type)}` : cast(value, type);
+}
+
+function rowsFrom(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value;
+  const rows = (value as { rows?: unknown }).rows;
+  return Array.isArray(rows) ? rows : [];
+}
+
+function feeKeyExists(columns: { id: SQL; studentId: SQL; feeType: SQL; academicTerm: SQL }, excludeId?: SQL) {
+  const alias = sql`existing_fee`;
+  return sql`
+    exists (
+      select 1 from ${feeRecord} as ${alias}
+      where ${alias}."id" <> ${columns.id}
+        and ${alias}."student_id" = ${columns.studentId}
+        and ${alias}."fee_type" = ${columns.feeType}
+        and ${alias}."academic_term" = ${columns.academicTerm}
+        ${excludeId ? sql`and ${alias}."id" <> ${excludeId}` : sql.empty()}
+    )
+  `;
+}
+
+function feeValueMatches(column: SQL, value: unknown, type: string) {
+  return value === null || value === undefined
+    ? sql`${column} is null`
+    : sql`${column} = ${cast(value, type)}`;
+}
+
+function feeCandidateColumns(patch: FeeAtomicPatch) {
+  return sql`
+    target."id" as "id",
+    target."student_id" as "student_id",
+    target."fee_type" as "fee_type",
+    target."academic_term" as "academic_term",
+    target."amount_due" as "amount_due",
+    target."amount_paid" as "current_amount_paid",
+    target."payment_reference" as "current_payment_reference",
+    target."due_date" as "current_due_date",
+    target."status" as "current_status",
+    coalesce(${nullableCast(patch.amountPaid, 'numeric')}, target."amount_paid") as "amount_paid",
+    ${patch.paymentReference !== undefined ? nullableCast(patch.paymentReference, 'text') : sql`target."payment_reference"`} as "payment_reference",
+    coalesce(${nullableCast(patch.dueDate, 'date')}, target."due_date") as "due_date",
+    ${patch.status ? cast(patch.status, 'fee_status') : sql`target."status"`} as "status"
+  `;
+}
+
+function feeCandidateRef(alias: SQL) {
+  return {
+    id: sql`${alias}."id"`,
+    studentId: sql`${alias}."student_id"`,
+    feeType: sql`${alias}."fee_type"`,
+    academicTerm: sql`${alias}."academic_term"`,
+    amountDue: sql`${alias}."amount_due"`,
+    currentAmountPaid: sql`${alias}."current_amount_paid"`,
+    currentPaymentReference: sql`${alias}."current_payment_reference"`,
+    currentDueDate: sql`${alias}."current_due_date"`,
+    currentStatus: sql`${alias}."current_status"`,
+    amountPaid: sql`${alias}."amount_paid"`,
+    paymentReference: sql`${alias}."payment_reference"`,
+    dueDate: sql`${alias}."due_date"`,
+    status: sql`${alias}."status"`,
+  };
+}
+
+export function feeLockStatement(db: Database): AtomicStatement {
+  return db.execute(sql`select pg_advisory_xact_lock(${FEE_LOCK_KEY})`);
+}
+
+export function feeInsertStatement(db: Database, values: FeeAtomicInsert): AtomicStatement {
+  const id = cast(values.id, 'uuid');
+  const studentId = cast(values.studentId, 'uuid');
+  const feeType = cast(values.feeType, 'text');
+  const academicTerm = cast(values.academicTerm, 'text');
+  const amountDue = cast(values.amountDue, 'numeric');
+  const amountPaid = cast(values.amountPaid, 'numeric');
+  const dueDate = cast(values.dueDate, 'date');
+  const status = cast(values.status, 'fee_status');
+  const paymentReference = nullableCast(values.paymentReference ?? null, 'text');
+  return db.execute(sql`
+    insert into ${feeRecord} ("id", "student_id", "fee_type", "academic_term", "amount_due", "amount_paid", "due_date", "status", "payment_reference")
+    select ${id}, ${studentId}, ${feeType}, ${academicTerm}, ${amountDue}, ${amountPaid}, ${dueDate}, ${status}, ${paymentReference}
+    where not ${feeKeyExists({ id, studentId, feeType, academicTerm })}
+      and ${amountDue} >= 0
+      and ${amountPaid} >= 0
+      and ${amountPaid} <= ${amountDue}
+    returning "id"
+  `);
+}
+
+export function feeUpdateStatement(db: Database, id: string, patch: FeeAtomicPatch): AtomicStatement {
+  const alias = sql`candidate`;
+  const columns = feeCandidateRef(alias);
+  return db.execute(sql`
+    with candidate as (
+      select ${feeCandidateColumns(patch)}
+      from ${feeRecord} as target
+      where target."id" = ${cast(id, 'uuid')}
+    )
+    update ${feeRecord} as target
+    set "amount_paid" = ${columns.amountPaid},
+        "payment_reference" = ${columns.paymentReference},
+        "due_date" = ${columns.dueDate},
+        "status" = ${columns.status},
+        "updated_at" = now()
+    from candidate as ${alias}
+    where target."id" = ${columns.id}
+      and not ${feeKeyExists(columns, cast(id, 'uuid'))}
+      and ${feeValueMatches(columns.amountDue, patch.expectedAmountDue, 'numeric')}
+      and ${feeValueMatches(columns.currentAmountPaid, patch.expectedAmountPaid, 'numeric')}
+      and ${feeValueMatches(columns.currentPaymentReference, patch.expectedPaymentReference, 'text')}
+      and ${feeValueMatches(columns.currentDueDate, patch.expectedDueDate, 'date')}
+      and ${feeValueMatches(columns.currentStatus, patch.expectedStatus, 'fee_status')}
+      and ${columns.amountDue} >= 0
+      and ${columns.amountPaid} >= 0
+      and ${columns.amountPaid} <= ${columns.amountDue}
+    returning target."id"
+  `);
+}
+
+export function feeDeleteStatement(db: Database, id: string): AtomicStatement {
+  return db.execute(sql`
+    delete from ${feeRecord} as target
+    where target."id" = ${cast(id, 'uuid')}
+      and not (target."status" <> 'unpaid' and target."amount_paid" > 0)
+    returning target."id"
+  `);
+}
+
+async function runFeeWrite(db: Database, write: AtomicStatement, readBackId?: string): Promise<FeeRow | null> {
+  const statements: AtomicStatement[] = [feeLockStatement(db), write];
+  if (readBackId) {
+    statements.push(db.select().from(feeRecord).where(eq(feeRecord.id, readBackId)).limit(1));
+  }
+  const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement, ...AtomicStatement[]]);
+  if (rowsFrom(results[1]).length === 0) return null;
+  if (!readBackId) return null;
+  return (rowsFrom(results[2])[0] as FeeRow | undefined) ?? null;
+}
+
+export async function createFeeAtomically(db: Database, values: FeeAtomicInsert) {
+  return runFeeWrite(db, feeInsertStatement(db, values), values.id);
+}
+
+export async function updateFeeAtomically(db: Database, id: string, patch: FeeAtomicPatch) {
+  return runFeeWrite(db, feeUpdateStatement(db, id, patch), id);
+}
+
+export async function deleteFeeAtomically(db: Database, id: string) {
+  const results = await runAtomicBatch(db, [
+    feeLockStatement(db),
+    feeDeleteStatement(db, id),
+  ] as [AtomicStatement, AtomicStatement]);
+  return rowsFrom(results[1]).length > 0;
 }
 
 // Audit events (read-only for the API) ---------------------------------------

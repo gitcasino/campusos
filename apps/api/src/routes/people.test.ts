@@ -1,36 +1,15 @@
-// Batch 5D — HTTP-level tests for all 18 People endpoints
-// (/api/v1/people, src/routes/people.ts). The real registered application
-// (src/index.ts) is driven via app.request(): global middleware, CSRF/CORS,
-// requireAuth/requireRole, zod validators and the handlers all run for real.
-//
-// Boundaries stubbed: Better Auth (createAuth), the Neon client
-// (createDbClient), the people service (vi.mock('../services/people')) and the
-// accounts repository (vi.mock('../repositories/accounts'), needed by
-// requireAuth's disabled-account lookup). Service business rules are owned by
-// the approved Batch 4 tests; these tests pin route wiring, authorization,
-// validation, envelopes and exact service arguments (including the
-// authenticated actor context and role).
-//
-// Findings pinned here (production deliberately unchanged):
-//   P1. Profile endpoints are own-user only: the handler always passes the
-//       session user id; client-supplied ids are stripped by the schema.
-//   P2. Self-demotion is blocked at the route (422 SELF_DEMOTION_BLOCKED);
-//       self-disable/self-delete are blocked in the service (422
-//       SELF_DISABLE_BLOCKED / SELF_DELETE_BLOCKED) and surface unchanged.
-//   P3. Admin provisioning accepts a role field only from an authenticated
-//       admin; unknown client fields are stripped by the schema.
-//   P4. `hasStudentProfile`/`hasFacultyProfile` are passed through verbatim
-//       (the repository fabricates `false` for role updates — Batch 4 finding).
-//   P5. Pagination parsing silently falls back to defaults on invalid input;
-//       numeric filters use bare Number() coercion (NaN reaches the service).
-//   P6. Validation failures return the sanitized VALIDATION_FAILED envelope;
-//       AppError failures keep their stable envelopes.
+// HTTP-level tests for People endpoints (/api/v1/people, src/routes/people.ts).
+// The real registered application (src/index.ts) is driven via app.request():
+// global middleware, CSRF/CORS, requireAuth/requireRole, zod validators and
+// handlers all run for real. Boundaries stubbed: Better Auth, the Neon client,
+// the people service and the accounts repository (for requireAuth's disabled
+// lookup). Service business rules are owned by the service tests.
 
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import app from '../index';
 import * as people from '../services/people';
 import { isUserDisabled } from '../repositories/accounts';
-import { business, conflict, notFound } from '../lib/errors';
+import { business, notFound } from '../lib/errors';
 import {
   ApiErrorBody,
   TEST_USER,
@@ -83,18 +62,11 @@ beforeEach(() => {
   vi.mocked(people.searchStudents).mockReset();
   vi.mocked(people.getOwnStudent).mockReset();
   vi.mocked(people.getStudent).mockReset();
-  vi.mocked(people.createStudent).mockReset();
   vi.mocked(people.updateStudent).mockReset();
   vi.mocked(people.archiveStudent).mockReset();
   vi.mocked(people.listFaculty).mockReset();
   vi.mocked(people.getFaculty).mockReset();
-  vi.mocked(people.createFaculty).mockReset();
   vi.mocked(people.updateFaculty).mockReset();
-  vi.mocked(people.listAdminUsers).mockReset();
-  vi.mocked(people.setUserRole).mockReset();
-  vi.mocked(people.createAccount).mockReset();
-  vi.mocked(people.setAccountDisabled).mockReset();
-  vi.mocked(people.deleteAccount).mockReset();
 });
 
 // ---------------------------------------------------------------------------
@@ -129,8 +101,6 @@ function request(
 
 const get = (path: string, headers: Record<string, string> = {}) =>
   request('GET', path, undefined, headers);
-const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
-  request('POST', path, body, headers);
 const patch = (path: string, body: unknown, headers: Record<string, string> = {}) =>
   request('PATCH', path, body, headers);
 const del = (path: string, headers: Record<string, string> = {}) =>
@@ -151,7 +121,7 @@ const faculty = () => sessionHeaders({ role: 'faculty' });
 const student = () => sessionHeaders({ role: 'student' });
 
 // ---------------------------------------------------------------------------
-// Authentication: every endpoint rejects anonymous access
+// Authentication: every retained endpoint rejects anonymous access
 // ---------------------------------------------------------------------------
 
 type Endpoint = { method: 'GET' | 'POST' | 'PATCH' | 'DELETE'; path: string; body?: unknown };
@@ -162,19 +132,11 @@ const allEndpoints: Endpoint[] = [
   { method: 'GET', path: '/api/v1/people/students' },
   { method: 'GET', path: '/api/v1/people/students/me' },
   { method: 'GET', path: `/api/v1/people/students/${STUDENT_ID}` },
-  { method: 'POST', path: '/api/v1/people/students', body: {} },
   { method: 'PATCH', path: `/api/v1/people/students/${STUDENT_ID}`, body: {} },
   { method: 'DELETE', path: `/api/v1/people/students/${STUDENT_ID}` },
   { method: 'GET', path: '/api/v1/people/faculty' },
   { method: 'GET', path: `/api/v1/people/faculty/${FACULTY_ID}` },
-  { method: 'POST', path: '/api/v1/people/faculty', body: {} },
   { method: 'PATCH', path: `/api/v1/people/faculty/${FACULTY_ID}`, body: {} },
-  { method: 'GET', path: '/api/v1/people/admin/users' },
-  { method: 'PATCH', path: `/api/v1/people/admin/users/${USER_ID}/role`, body: {} },
-  { method: 'POST', path: '/api/v1/people/admin/users', body: {} },
-  { method: 'POST', path: `/api/v1/people/admin/users/${USER_ID}/disable` },
-  { method: 'POST', path: `/api/v1/people/admin/users/${USER_ID}/enable` },
-  { method: 'DELETE', path: `/api/v1/people/admin/users/${USER_ID}` },
 ];
 
 describe('authentication — all People endpoints', () => {
@@ -197,17 +159,9 @@ describe('authentication — all People endpoints', () => {
 // ---------------------------------------------------------------------------
 
 const adminOnly: Endpoint[] = [
-  { method: 'POST', path: '/api/v1/people/students', body: {} },
   { method: 'PATCH', path: `/api/v1/people/students/${STUDENT_ID}`, body: {} },
   { method: 'DELETE', path: `/api/v1/people/students/${STUDENT_ID}` },
-  { method: 'POST', path: '/api/v1/people/faculty', body: {} },
   { method: 'PATCH', path: `/api/v1/people/faculty/${FACULTY_ID}`, body: {} },
-  { method: 'GET', path: '/api/v1/people/admin/users' },
-  { method: 'PATCH', path: `/api/v1/people/admin/users/${USER_ID}/role`, body: {} },
-  { method: 'POST', path: '/api/v1/people/admin/users', body: {} },
-  { method: 'POST', path: `/api/v1/people/admin/users/${USER_ID}/disable` },
-  { method: 'POST', path: `/api/v1/people/admin/users/${USER_ID}/enable` },
-  { method: 'DELETE', path: `/api/v1/people/admin/users/${USER_ID}` },
 ];
 
 const adminOrFaculty: Endpoint[] = [
@@ -233,6 +187,44 @@ describe('authorization — students are denied privileged endpoints', () => {
       });
     }
   );
+});
+
+// ---------------------------------------------------------------------------
+// Removed provisioning and account lifecycle endpoints
+// ---------------------------------------------------------------------------
+
+const removedEndpoints: Endpoint[] = [
+  { method: 'POST', path: '/api/v1/people/students', body: { userId: USER_ID } },
+  { method: 'POST', path: '/api/v1/people/faculty', body: { userId: USER_ID } },
+  { method: 'GET', path: '/api/v1/people/admin/users' },
+  { method: 'PATCH', path: `/api/v1/people/admin/users/${USER_ID}/role`, body: { role: 'admin' } },
+  { method: 'POST', path: '/api/v1/people/admin/users', body: { userId: USER_ID } },
+  { method: 'POST', path: `/api/v1/people/admin/users/${USER_ID}/disable` },
+  { method: 'POST', path: `/api/v1/people/admin/users/${USER_ID}/enable` },
+  { method: 'DELETE', path: `/api/v1/people/admin/users/${USER_ID}` },
+];
+
+describe('removed provisioning and account lifecycle endpoints', () => {
+  it.each(removedEndpoints)('$method $path → 404 without calling a service', async (endpoint) => {
+    const res = await request(endpoint.method, endpoint.path, endpoint.body, admin());
+
+    expect(res.status).toBe(404);
+    expect((await readJson<ApiErrorBody>(res)).error.code).toBe('NOT_FOUND');
+    for (const service of [
+      people.getOwnProfile,
+      people.updateOwnProfile,
+      people.searchStudents,
+      people.getOwnStudent,
+      people.getStudent,
+      people.updateStudent,
+      people.archiveStudent,
+      people.listFaculty,
+      people.getFaculty,
+      people.updateFaculty,
+    ]) {
+      expect(service).not.toHaveBeenCalled();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -298,7 +290,7 @@ describe('PATCH /api/v1/people/profile', () => {
     expect(people.updateOwnProfile).toHaveBeenCalledWith(ctxFor('student'), TEST_USER.id, body);
   });
 
-  it('cannot target another user: client-supplied ids are stripped (P1)', async () => {
+  it('cannot target another user: client-supplied ids are stripped', async () => {
     vi.mocked(people.updateOwnProfile).mockResolvedValueOnce({ id: 'profile-1' } as never);
 
     const res = await patch(
@@ -410,7 +402,7 @@ describe('GET /api/v1/people/students', () => {
     );
   });
 
-  it('silently falls back to defaults for invalid pagination (P5)', async () => {
+  it('silently falls back to defaults for invalid pagination', async () => {
     vi.mocked(people.searchStudents).mockResolvedValueOnce({
       data: [],
       total: 0,
@@ -428,7 +420,7 @@ describe('GET /api/v1/people/students', () => {
     );
   });
 
-  it('coerces numeric filters with bare Number() (NaN reaches the service, P5)', async () => {
+  it('coerces numeric filters with bare Number() (NaN reaches the service)', async () => {
     vi.mocked(people.searchStudents).mockResolvedValueOnce({
       data: [],
       total: 0,
@@ -525,57 +517,6 @@ describe('GET /api/v1/people/students/:id', () => {
 
     expect(res.status).toBe(404);
     expect((await readJson<ApiErrorBody>(res)).error.code).toBe('NOT_FOUND');
-  });
-});
-
-describe('POST /api/v1/people/students', () => {
-  const body = {
-    userId: USER_ID,
-    registrationNumber: 'STU-1',
-    firstName: 'Ada',
-    lastName: 'Lovelace',
-    email: 'ada@example.com',
-  };
-
-  it('creates a student for admins and forwards the validated body', async () => {
-    const created = { id: STUDENT_ID, ...body };
-    vi.mocked(people.createStudent).mockResolvedValueOnce(created as never);
-
-    const res = await post('/api/v1/people/students', body, admin());
-
-    expect(res.status).toBe(201);
-    expect(await res.json()).toEqual({ student: created });
-    expect(people.createStudent).toHaveBeenCalledWith(ctxFor('admin'), body);
-  });
-
-  it('rejects invalid input with the sanitized validation envelope', async () => {
-    const res = await post(
-      '/api/v1/people/students',
-      { ...body, userId: 'not-a-uuid', email: 'nope' },
-      admin()
-    );
-
-    expect(res.status).toBe(400);
-    const parsed = (await res.json()) as ValidationErrorBody;
-    expect(parsed.error.code).toBe('VALIDATION_FAILED');
-    expect(people.createStudent).not.toHaveBeenCalled();
-  });
-
-  it('keeps profile conflicts in the 409 envelope', async () => {
-    vi.mocked(people.createStudent).mockRejectedValueOnce(
-      conflict('User already has a student profile')
-    );
-
-    const res = await post('/api/v1/people/students', body, admin());
-
-    expect(res.status).toBe(409);
-    expect(await readJson<ApiErrorBody>(res)).toEqual({
-      error: {
-        code: 'CONFLICT',
-        message: 'User already has a student profile',
-        requestId: expect.stringMatching(UUID_V4),
-      },
-    });
   });
 });
 
@@ -755,49 +696,6 @@ describe('GET /api/v1/people/faculty/:id', () => {
   });
 });
 
-describe('POST /api/v1/people/faculty', () => {
-  const body = {
-    userId: USER_ID,
-    staffId: 'STF-1',
-    firstName: 'Alan',
-    lastName: 'Turing',
-    email: 'alan@example.com',
-  };
-
-  it('creates a faculty member for admins and forwards the validated body', async () => {
-    const created = { id: FACULTY_ID, ...body };
-    vi.mocked(people.createFaculty).mockResolvedValueOnce(created as never);
-
-    const res = await post('/api/v1/people/faculty', body, admin());
-
-    expect(res.status).toBe(201);
-    expect(await res.json()).toEqual({ faculty: created });
-    expect(people.createFaculty).toHaveBeenCalledWith(ctxFor('admin'), body);
-  });
-
-  it('rejects invalid input', async () => {
-    const res = await post(
-      '/api/v1/people/faculty',
-      { ...body, userId: 'not-a-uuid' },
-      admin()
-    );
-
-    expect(res.status).toBe(400);
-    expect(people.createFaculty).not.toHaveBeenCalled();
-  });
-
-  it('keeps profile conflicts in the 409 envelope', async () => {
-    vi.mocked(people.createFaculty).mockRejectedValueOnce(
-      conflict('User already has a faculty profile')
-    );
-
-    const res = await post('/api/v1/people/faculty', body, admin());
-
-    expect(res.status).toBe(409);
-    expect((await readJson<ApiErrorBody>(res)).error.code).toBe('CONFLICT');
-  });
-});
-
 describe('PATCH /api/v1/people/faculty/:id', () => {
   it('updates a faculty member for admins', async () => {
     const updated = { id: FACULTY_ID, department: 'CS' };
@@ -831,328 +729,6 @@ describe('PATCH /api/v1/people/faculty/:id', () => {
       { department: 'CS' },
       admin()
     );
-
-    expect(res.status).toBe(404);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Admin user management
-// ---------------------------------------------------------------------------
-
-describe('GET /api/v1/people/admin/users', () => {
-  it('lists accounts for admins with default pagination and no role filter', async () => {
-    const result = { data: [{ id: USER_ID, role: 'student' }], total: 1, page: 1, pageSize: 20 };
-    vi.mocked(people.listAdminUsers).mockResolvedValueOnce(result as never);
-
-    const res = await get('/api/v1/people/admin/users', admin());
-
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual(result);
-    expect(people.listAdminUsers).toHaveBeenCalledWith(
-      ctxFor('admin'),
-      { page: 1, pageSize: 20, q: undefined },
-      { role: undefined }
-    );
-  });
-
-  it('parses the role filter', async () => {
-    vi.mocked(people.listAdminUsers).mockResolvedValueOnce({
-      data: [],
-      total: 0,
-      page: 1,
-      pageSize: 20,
-    } as never);
-
-    const res = await get('/api/v1/people/admin/users?role=faculty', admin());
-
-    expect(res.status).toBe(200);
-    expect(people.listAdminUsers).toHaveBeenCalledWith(
-      ctxFor('admin'),
-      expect.anything(),
-      { role: 'faculty' }
-    );
-  });
-
-  it('blocks disabled admins at requireAuth', async () => {
-    vi.mocked(isUserDisabled).mockResolvedValueOnce(true);
-
-    const res = await get('/api/v1/people/admin/users', admin());
-
-    expect(res.status).toBe(403);
-    expect(await readJson<ApiErrorBody>(res)).toEqual({
-      error: {
-        code: 'ACCOUNT_DISABLED',
-        message: 'This account has been disabled. Contact an administrator.',
-        requestId: expect.stringMatching(UUID_V4),
-      },
-    });
-    expect(people.listAdminUsers).not.toHaveBeenCalled();
-  });
-});
-
-describe('PATCH /api/v1/people/admin/users/:id/role', () => {
-  it('assigns a role and passes the fabricated profile flags through (P4)', async () => {
-    const updated = {
-      id: USER_ID,
-      role: 'faculty',
-      hasStudentProfile: false,
-      hasFacultyProfile: false,
-    };
-    vi.mocked(people.setUserRole).mockResolvedValueOnce(updated as never);
-
-    const res = await patch(
-      `/api/v1/people/admin/users/${USER_ID}/role`,
-      { role: 'faculty' },
-      admin()
-    );
-
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ user: updated });
-    expect(people.setUserRole).toHaveBeenCalledWith(ctxFor('admin'), USER_ID, 'faculty');
-  });
-
-  it('blocks self-demotion with 422 SELF_DEMOTION_BLOCKED (P2)', async () => {
-    const res = await patch(
-      `/api/v1/people/admin/users/${TEST_USER.id}/role`,
-      { role: 'student' },
-      admin()
-    );
-
-    expect(res.status).toBe(422);
-    expect(await readJson<ApiErrorBody>(res)).toEqual({
-      error: {
-        code: 'SELF_DEMOTION_BLOCKED',
-        message: 'Admins cannot change their own role away from admin',
-        requestId: expect.stringMatching(UUID_V4),
-      },
-    });
-    expect(people.setUserRole).not.toHaveBeenCalled();
-  });
-
-  it('allows an admin to re-assert their own admin role', async () => {
-    vi.mocked(people.setUserRole).mockResolvedValueOnce({ id: TEST_USER.id, role: 'admin' } as never);
-
-    const res = await patch(
-      `/api/v1/people/admin/users/${TEST_USER.id}/role`,
-      { role: 'admin' },
-      admin()
-    );
-
-    expect(res.status).toBe(200);
-    expect(people.setUserRole).toHaveBeenCalledWith(ctxFor('admin'), TEST_USER.id, 'admin');
-  });
-
-  it('rejects an unknown role value', async () => {
-    const res = await patch(
-      `/api/v1/people/admin/users/${USER_ID}/role`,
-      { role: 'superadmin' },
-      admin()
-    );
-
-    expect(res.status).toBe(400);
-    expect(people.setUserRole).not.toHaveBeenCalled();
-  });
-
-  it('rejects a malformed user id', async () => {
-    const res = await patch(
-      '/api/v1/people/admin/users/not-a-uuid/role',
-      { role: 'faculty' },
-      admin()
-    );
-
-    expect(res.status).toBe(400);
-    expect(people.setUserRole).not.toHaveBeenCalled();
-  });
-
-  it('maps a missing user to 404', async () => {
-    vi.mocked(people.setUserRole).mockRejectedValueOnce(notFound('User'));
-
-    const res = await patch(
-      `/api/v1/people/admin/users/${USER_ID}/role`,
-      { role: 'faculty' },
-      admin()
-    );
-
-    expect(res.status).toBe(404);
-  });
-});
-
-describe('POST /api/v1/people/admin/users', () => {
-  const body = {
-    name: 'New Faculty',
-    email: 'new.faculty@example.com',
-    password: 'password123',
-    role: 'faculty',
-    staffId: 'STF-9',
-    department: 'CS',
-  };
-
-  it('provisions an account with the server-validated role and profile flags (P3/P4)', async () => {
-    const created = {
-      id: USER_ID,
-      name: body.name,
-      email: body.email,
-      role: 'faculty',
-      emailVerified: true,
-      createdAt: '2026-01-01T00:00:00.000Z',
-      hasStudentProfile: false,
-      hasFacultyProfile: true,
-    };
-    vi.mocked(people.createAccount).mockResolvedValueOnce(created as never);
-
-    const res = await post('/api/v1/people/admin/users', body, admin());
-
-    expect(res.status).toBe(201);
-    expect(await res.json()).toEqual({ user: created });
-    expect(people.createAccount).toHaveBeenCalledWith(ctxFor('admin'), body);
-  });
-
-  it('strips unknown client-controlled fields before provisioning (P3)', async () => {
-    vi.mocked(people.createAccount).mockResolvedValueOnce({ id: USER_ID } as never);
-
-    const res = await post(
-      '/api/v1/people/admin/users',
-      { ...body, isAdmin: true, emailVerified: true },
-      admin()
-    );
-
-    expect(res.status).toBe(201);
-    expect(people.createAccount).toHaveBeenCalledWith(ctxFor('admin'), body);
-  });
-
-  it('rejects an invalid role or short password', async () => {
-    const badRole = await post(
-      '/api/v1/people/admin/users',
-      { ...body, role: 'superadmin' },
-      admin()
-    );
-    expect(badRole.status).toBe(400);
-
-    const shortPassword = await post(
-      '/api/v1/people/admin/users',
-      { ...body, password: 'short' },
-      admin()
-    );
-    expect(shortPassword.status).toBe(400);
-
-    expect(people.createAccount).not.toHaveBeenCalled();
-  });
-
-  it('keeps duplicate-email conflicts in the 409 envelope', async () => {
-    vi.mocked(people.createAccount).mockRejectedValueOnce(
-      conflict('An account with this email already exists')
-    );
-
-    const res = await post('/api/v1/people/admin/users', body, admin());
-
-    expect(res.status).toBe(409);
-    expect((await readJson<ApiErrorBody>(res)).error.code).toBe('CONFLICT');
-  });
-});
-
-describe('POST /api/v1/people/admin/users/:id/disable', () => {
-  it('disables the account through the service (session revocation is service-side)', async () => {
-    const updated = { id: USER_ID, disabledAt: '2026-01-01T00:00:00.000Z' };
-    vi.mocked(people.setAccountDisabled).mockResolvedValueOnce(updated as never);
-
-    const res = await post(`/api/v1/people/admin/users/${USER_ID}/disable`, {}, admin());
-
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ user: updated });
-    expect(people.setAccountDisabled).toHaveBeenCalledWith(ctxFor('admin'), USER_ID, true);
-  });
-
-  it('surfaces the service self-disable guard as 422 SELF_DISABLE_BLOCKED (P2)', async () => {
-    vi.mocked(people.setAccountDisabled).mockRejectedValueOnce(
-      business('SELF_DISABLE_BLOCKED', 'You cannot disable your own account')
-    );
-
-    const res = await post(
-      `/api/v1/people/admin/users/${TEST_USER.id}/disable`,
-      {},
-      admin()
-    );
-
-    expect(res.status).toBe(422);
-    expect(await readJson<ApiErrorBody>(res)).toEqual({
-      error: {
-        code: 'SELF_DISABLE_BLOCKED',
-        message: 'You cannot disable your own account',
-        requestId: expect.stringMatching(UUID_V4),
-      },
-    });
-  });
-
-  it('rejects a malformed id', async () => {
-    const res = await post('/api/v1/people/admin/users/not-a-uuid/disable', {}, admin());
-
-    expect(res.status).toBe(400);
-    expect(people.setAccountDisabled).not.toHaveBeenCalled();
-  });
-
-  it('maps a missing user to 404', async () => {
-    vi.mocked(people.setAccountDisabled).mockRejectedValueOnce(notFound('User'));
-
-    const res = await post(`/api/v1/people/admin/users/${USER_ID}/disable`, {}, admin());
-
-    expect(res.status).toBe(404);
-  });
-});
-
-describe('POST /api/v1/people/admin/users/:id/enable', () => {
-  it('enables the account through the service', async () => {
-    const updated = { id: USER_ID, disabledAt: null };
-    vi.mocked(people.setAccountDisabled).mockResolvedValueOnce(updated as never);
-
-    const res = await post(`/api/v1/people/admin/users/${USER_ID}/enable`, {}, admin());
-
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ user: updated });
-    expect(people.setAccountDisabled).toHaveBeenCalledWith(ctxFor('admin'), USER_ID, false);
-  });
-
-  it('rejects a malformed id', async () => {
-    const res = await post('/api/v1/people/admin/users/not-a-uuid/enable', {}, admin());
-
-    expect(res.status).toBe(400);
-    expect(people.setAccountDisabled).not.toHaveBeenCalled();
-  });
-});
-
-describe('DELETE /api/v1/people/admin/users/:id', () => {
-  it('deletes the account through the service', async () => {
-    vi.mocked(people.deleteAccount).mockResolvedValueOnce(undefined);
-
-    const res = await del(`/api/v1/people/admin/users/${USER_ID}`, admin());
-
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ message: 'Account deleted' });
-    expect(people.deleteAccount).toHaveBeenCalledWith(ctxFor('admin'), USER_ID);
-  });
-
-  it('surfaces the service self-delete guard as 422 SELF_DELETE_BLOCKED (P2)', async () => {
-    vi.mocked(people.deleteAccount).mockRejectedValueOnce(
-      business('SELF_DELETE_BLOCKED', 'You cannot delete your own account')
-    );
-
-    const res = await del(`/api/v1/people/admin/users/${TEST_USER.id}`, admin());
-
-    expect(res.status).toBe(422);
-    expect((await readJson<ApiErrorBody>(res)).error.code).toBe('SELF_DELETE_BLOCKED');
-  });
-
-  it('rejects a malformed id', async () => {
-    const res = await del('/api/v1/people/admin/users/not-a-uuid', admin());
-
-    expect(res.status).toBe(400);
-    expect(people.deleteAccount).not.toHaveBeenCalled();
-  });
-
-  it('maps a missing user to 404', async () => {
-    vi.mocked(people.deleteAccount).mockRejectedValueOnce(notFound('User'));
-
-    const res = await del(`/api/v1/people/admin/users/${USER_ID}`, admin());
 
     expect(res.status).toBe(404);
   });

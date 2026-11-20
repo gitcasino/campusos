@@ -8,9 +8,16 @@ import { describe, expect, it } from 'vitest';
 import { assignment, note, result, submission } from '@campusos/db';
 import type { ListQuery } from '../lib/pagination';
 import {
-  deleteAssignment,
-  deleteNote,
+  archiveAssignmentAtomically,
+  archiveNoteAtomically,
+  archiveResultAtomically,
+  createAssignmentAtomically,
+  createNoteAtomically,
+  countSubmissionsForAssignment,
+  deleteAssignmentAtomically,
+  deleteNoteAtomically,
   deleteResult,
+  findResultByBusinessKey,
   getAssignmentById,
   getNoteById,
   getResultById,
@@ -24,12 +31,14 @@ import {
   listResults,
   listSubmissions,
   updateAssignment,
+  updateAssignmentAtomically,
   updateNote,
+  updateNoteAtomically,
   updateResult,
   updateSubmission,
   upsertSubmission,
 } from './learning';
-import { countRow, createRecordingDb, tableRow } from './recordingClient';
+import { countRow, createRecordingDb, oneRow, tableRow } from './recordingClient';
 
 const page1: ListQuery = { page: 1, pageSize: 20 };
 const isoDate = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -192,6 +201,35 @@ describe('getResultById', () => {
   });
 });
 
+describe('findResultByBusinessKey', () => {
+  it('looks up the immutable student/subject/assessment identity', async () => {
+    const { db, queries } = createRecordingDb([[resultRow()]]);
+    const row = await findResultByBusinessKey(db, {
+      studentId: 'st1',
+      subjectId: 's1',
+      assessmentType: 'exam',
+    });
+    expect(row).toMatchObject({ id: 'r1' });
+    expect(queries[0].sql).toContain(
+      'where ("result"."student_id" = $1 and "result"."subject_id" = $2 and "result"."assessment_type" = $3) limit $4'
+    );
+    expect(queries[0].params).toEqual(['st1', 's1', 'exam', 1]);
+  });
+
+  it('ignores academicTerm when matching the business key', async () => {
+    const { db, queries } = createRecordingDb([[]]);
+    await expect(findResultByBusinessKey(db, {
+      studentId: 'st1',
+      subjectId: 's1',
+      assessmentType: 'quiz',
+    })).resolves.toBeNull();
+    expect(queries[0].sql).toContain(
+      'where ("result"."student_id" = $1 and "result"."subject_id" = $2 and "result"."assessment_type" = $3) limit $4'
+    );
+    expect(queries[0].sql).not.toContain('"result"."academic_term"');
+  });
+});
+
 describe('insertResult', () => {
   it('inserts and returns the full result row', async () => {
     const { db, queries } = createRecordingDb([[resultRow()]]);
@@ -251,6 +289,26 @@ describe('deleteResult', () => {
     await deleteResult(db, 'r1');
     expect(queries[0].sql).toContain('delete from "result" where "result"."id" = $1');
     expect(queries[0].params).toEqual(['r1']);
+  });
+});
+
+describe('archiveResultAtomically', () => {
+  it('archives non-draft results under the offering and result locks', async () => {
+    const { db, queries } = createRecordingDb([
+      [],
+      [],
+      [oneRow('r1')],
+      [resultRow({ publicationState: 'archived' })],
+    ]);
+
+    const row = await archiveResultAtomically(db, 'r1');
+
+    expect(row?.publicationState).toBe('archived');
+    expect(queries).toHaveLength(4);
+    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[1].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[2].sql).toContain('update "result" as target');
+    expect(queries[2].sql).toContain('"publication_state" = \'archived\'');
   });
 });
 
@@ -351,6 +409,49 @@ describe('insertNote', () => {
   });
 });
 
+describe('createNoteAtomically', () => {
+  it('takes the offering lock and inserts only when the offering exists', async () => {
+    const { db, queries } = createRecordingDb([[], [], [oneRow('n1')], [noteRow()]]);
+
+    const row = await createNoteAtomically(db, {
+      id: 'n1',
+      title: 'Week 1 notes',
+      content: 'Content',
+      subjectId: 's1',
+      authorId: 'u1',
+      courseId: 'c1',
+      semester: 3,
+      publicationState: 'published',
+    });
+
+    expect(row).toMatchObject({ id: 'n1' });
+    expect(queries).toHaveLength(4);
+    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[1].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[2].sql).toContain('insert into "note"');
+    expect(queries[2].sql).toContain('"subject_offering" as offering');
+    expect(queries[3].sql).toContain('from "note" where "note"."id" = $1 limit $2');
+  });
+
+  it('returns null when the guarded insert matches no offering', async () => {
+    const { db, queries } = createRecordingDb([[], [], [], [noteRow()]]);
+
+    await expect(
+      createNoteAtomically(db, {
+        id: 'n1',
+        title: 'Week 1 notes',
+        content: 'Content',
+        subjectId: 's1',
+        authorId: 'u1',
+        courseId: 'c1',
+        semester: 3,
+        publicationState: 'published',
+      })
+    ).resolves.toBeNull();
+    expect(queries).toHaveLength(4);
+  });
+});
+
 describe('updateNote', () => {
   it('updates the given fields and returns the row', async () => {
     const { db, queries } = createRecordingDb([[noteRow({ title: 'New title' })]]);
@@ -374,12 +475,64 @@ describe('updateNote', () => {
   });
 });
 
-describe('deleteNote', () => {
-  it('emits only the delete statement', async () => {
-    const { db, queries } = createRecordingDb([[]]);
-    await deleteNote(db, 'n1');
-    expect(queries[0].sql).toContain('delete from "note" where "note"."id" = $1');
-    expect(queries[0].params).toEqual(['n1']);
+describe('updateNoteAtomically', () => {
+  it('updates all note fields under the offering lock', async () => {
+    const { db, queries } = createRecordingDb([[], [], [oneRow('n1')], [noteRow({ title: 'New title' })]]);
+
+    const row = await updateNoteAtomically(db, 'n1', {
+      title: 'New title',
+      content: 'Content',
+      subjectId: 's1',
+      courseId: 'c1',
+      semester: 3,
+      publicationState: 'published',
+    });
+
+    expect(row?.title).toBe('New title');
+    expect(queries).toHaveLength(4);
+    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[1].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[2].sql).toContain('update "note" as target');
+    expect(queries[2].sql).toContain('"subject_offering" as offering');
+    expect(queries[2].sql).toContain('"updated_at" = now()');
+    expect(queries[3].sql).toContain('from "note" where "note"."id" = $1 limit $2');
+  });
+});
+
+describe('deleteNoteAtomically', () => {
+  it('guards draft deletion under the offering and note locks', async () => {
+    const { db, queries } = createRecordingDb([
+      [],
+      [],
+      [oneRow('n1')],
+      [noteRow({ publicationState: 'draft' })],
+    ]);
+
+    const row = await deleteNoteAtomically(db, 'n1', 's1');
+
+    expect(row).toMatchObject({ id: 'n1' });
+    expect(queries).toHaveLength(4);
+    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[1].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[2].sql).toContain('delete from "note" as target');
+    expect(queries[2].sql).toContain('"publication_state" = \'draft\'');
+  });
+});
+
+describe('archiveNoteAtomically', () => {
+  it('archives non-draft notes under the same locks', async () => {
+    const { db, queries } = createRecordingDb([
+      [],
+      [],
+      [oneRow('n1')],
+      [noteRow({ publicationState: 'archived' })],
+    ]);
+
+    const row = await archiveNoteAtomically(db, 'n1', 's1');
+
+    expect(row?.publicationState).toBe('archived');
+    expect(queries[2].sql).toContain('update "note" as target');
+    expect(queries[2].sql).toContain('"publication_state" = \'archived\'');
   });
 });
 
@@ -477,6 +630,34 @@ describe('insertAssignment', () => {
   });
 });
 
+describe('createAssignmentAtomically', () => {
+  it('takes the offering lock and inserts only when the offering exists', async () => {
+    const { db, queries } = createRecordingDb([[], [], [oneRow('a1')], [assignmentRow()]]);
+
+    const row = await createAssignmentAtomically(db, {
+      id: 'a1',
+      title: 'HW 1',
+      description: 'Do it',
+      subjectId: 's1',
+      authorId: 'u1',
+      courseId: 'c1',
+      semester: 3,
+      issueDate: '2026-01-01',
+      dueDate: '2026-01-15',
+      maxMarks: '10.00',
+      publicationState: 'published',
+    });
+
+    expect(row).toMatchObject({ id: 'a1' });
+    expect(queries).toHaveLength(4);
+    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[1].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[2].sql).toContain('insert into "assignment"');
+    expect(queries[2].sql).toContain('"subject_offering" as offering');
+    expect(queries[3].sql).toContain('from "assignment" where "assignment"."id" = $1 limit $2');
+  });
+});
+
 describe('updateAssignment', () => {
   it('updates the given fields and returns the row', async () => {
     const { db, queries } = createRecordingDb([[assignmentRow({ title: 'HW 1 (revised)' })]]);
@@ -499,12 +680,84 @@ describe('updateAssignment', () => {
   });
 });
 
-describe('deleteAssignment', () => {
-  it('emits only the delete statement', async () => {
-    const { db, queries } = createRecordingDb([[]]);
-    await deleteAssignment(db, 'a1');
-    expect(queries[0].sql).toContain('delete from "assignment" where "assignment"."id" = $1');
+describe('updateAssignmentAtomically', () => {
+  it('updates all assignment fields under the offering lock', async () => {
+    const { db, queries } = createRecordingDb([
+      [],
+      [],
+      [oneRow('a1')],
+      [assignmentRow({ title: 'HW 1 (revised)' })],
+    ]);
+
+    const row = await updateAssignmentAtomically(db, 'a1', {
+      title: 'HW 1 (revised)',
+      description: 'Do it',
+      subjectId: 's1',
+      courseId: 'c1',
+      semester: 3,
+      issueDate: '2026-01-01',
+      dueDate: '2026-01-15',
+      maxMarks: '10.00',
+      publicationState: 'published',
+    });
+
+    expect(row?.title).toBe('HW 1 (revised)');
+    expect(queries).toHaveLength(4);
+    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[1].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[2].sql).toContain('update "assignment" as target');
+    expect(queries[2].sql).toContain('"subject_offering" as offering');
+    expect(queries[2].sql).toContain('"updated_at" = now()');
+    expect(queries[3].sql).toContain('from "assignment" where "assignment"."id" = $1 limit $2');
+  });
+});
+
+describe('countSubmissionsForAssignment', () => {
+  it('returns the submission count as a number', async () => {
+    const { db, queries } = createRecordingDb([[countRow(4)]]);
+
+    await expect(countSubmissionsForAssignment(db, 'a1')).resolves.toBe(4);
+    expect(queries[0].sql).toContain('count(*)::text');
     expect(queries[0].params).toEqual(['a1']);
+  });
+});
+
+describe('deleteAssignmentAtomically', () => {
+  it('guards draft deletion against submissions under the assignment lock', async () => {
+    const { db, queries } = createRecordingDb([
+      [],
+      [],
+      [oneRow('a1')],
+      [assignmentRow({ publicationState: 'draft' })],
+    ]);
+
+    const row = await deleteAssignmentAtomically(db, 'a1', 's1');
+
+    expect(row).toMatchObject({ id: 'a1' });
+    expect(queries).toHaveLength(4);
+    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[1].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[2].sql).toContain('delete from "assignment" as target');
+    expect(queries[2].sql).toContain('"publication_state" = \'draft\'');
+    expect(queries[2].sql).toContain('not exists (select 1 from "submission"');
+  });
+});
+
+describe('archiveAssignmentAtomically', () => {
+  it('archives non-draft assignments without submissions', async () => {
+    const { db, queries } = createRecordingDb([
+      [],
+      [],
+      [oneRow('a1')],
+      [assignmentRow({ publicationState: 'archived' })],
+    ]);
+
+    const row = await archiveAssignmentAtomically(db, 'a1', 's1');
+
+    expect(row?.publicationState).toBe('archived');
+    expect(queries[2].sql).toContain('update "assignment" as target');
+    expect(queries[2].sql).toContain('"publication_state" = \'archived\'');
+    expect(queries[2].sql).toContain('not exists (select 1 from "submission"');
   });
 });
 
@@ -590,10 +843,15 @@ describe('getSubmissionForStudent', () => {
 });
 
 describe('upsertSubmission', () => {
-  it('inserts with a conflict target and updates only the mutable columns', async () => {
+  it('guards the upsert with the assignment lock and a published-assignment check', async () => {
     const submittedAt = new Date('2026-01-14T00:00:00.000Z');
-    const { db, queries } = createRecordingDb([[submissionRow({ submittedAt })]]);
+    const { db, queries } = createRecordingDb([
+      [],
+      [['a1', 'st1']],
+      [submissionRow({ submittedAt })],
+    ]);
     const row = await upsertSubmission(db, {
+      id: 'sub1',
       assignmentId: 'a1',
       studentId: 'st1',
       content: 'my work',
@@ -601,64 +859,44 @@ describe('upsertSubmission', () => {
       status: 'submitted',
     });
     expect(row).toMatchObject({ id: 'sub1', status: 'submitted' });
-    const sqlText = queries[0].sql;
+    const sqlText = queries[1].sql;
     expect(sqlText).toContain('insert into "submission"');
-    expect(sqlText).toContain('on conflict ("assignment_id","student_id") do update set');
-    expect(sqlText).toContain('"content" = $6, "submitted_at" = $7, "status" = $8, "updated_at" = $9');
-    expect(sqlText).toContain('returning "id", "assignment_id", "student_id"');
-    expect(queries[0].params.slice(0, 5)).toEqual([
-      'a1',
-      'st1',
-      'my work',
-      submittedAt.toISOString(),
-      'submitted',
-    ]);
-    expect(queries[0].params[5]).toBe('my work');
-    expect(queries[0].params[6]).toBe(submittedAt.toISOString());
-    expect(queries[0].params[7]).toBe('submitted');
-    expect(String(queries[0].params[8])).toMatch(isoDate);
-    expect(queries[0].params).toHaveLength(9);
+    expect(sqlText).toContain('"assignment" as target');
+    expect(sqlText).toContain('"publication_state" = \'published\'');
+    expect(sqlText).toContain('on conflict ("assignment_id", "student_id") do update');
+    expect(sqlText).toContain('returning "assignment_id", "student_id"');
+    expect(queries).toHaveLength(3);
+    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
   });
 
-  it('omits undefined mutable columns from the conflict set', async () => {
-    const { db, queries } = createRecordingDb([[submissionRow({ content: null, submittedAt: null })]]);
-    await upsertSubmission(db, { assignmentId: 'a1', studentId: 'st1', status: 'not_submitted' });
-    const sqlText = queries[0].sql;
-    expect(sqlText).toContain('do update set "status" = $4, "updated_at" = $5');
-    expect(queries[0].params).toEqual(['a1', 'st1', 'not_submitted', 'not_submitted', expect.any(String)]);
-    expect(String(queries[0].params[4])).toMatch(isoDate);
-  });
+  it('returns null when the assignment is unavailable', async () => {
+    const { db, queries } = createRecordingDb([[], [], [submissionRow()]]);
 
-  it('rejects an upsert with no mutable fields without issuing a query', async () => {
-    const { db, queries } = createRecordingDb([]);
-    await expect(upsertSubmission(db, { assignmentId: 'a1', studentId: 'st1' })).rejects.toThrow(
-      'No values to set'
-    );
-    expect(queries).toHaveLength(0);
+    await expect(
+      upsertSubmission(db, { assignmentId: 'a1', studentId: 'st1', status: 'not_submitted' })
+    ).resolves.toBeNull();
+    expect(queries).toHaveLength(3);
   });
 });
 
 describe('updateSubmission', () => {
-  it('updates the given fields and returns the row', async () => {
+  it('updates under the assignment lock and returns the row', async () => {
     const { db, queries } = createRecordingDb([
+      [],
+      [submissionRow({ status: 'graded', marks: '9.00', feedback: 'good' })],
       [submissionRow({ status: 'graded', marks: '9.00', feedback: 'good' })],
     ]);
     const row = await updateSubmission(db, 'sub1', { status: 'graded', marks: '9.00', feedback: 'good' });
     expect(row).toMatchObject({ status: 'graded', marks: '9.00' });
-    expect(queries[0].sql).toContain(
-      'update "submission" set "status" = $1, "marks" = $2, "feedback" = $3, "updated_at" = $4 where "submission"."id" = $5'
-    );
-    expect(queries[0].params.slice(0, 3)).toEqual(['graded', '9.00', 'good']);
-    expect(queries[0].params[4]).toBe('sub1');
+    expect(queries).toHaveLength(3);
+    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[1].sql).toContain('update "submission" set');
+    expect(queries[1].sql).toContain('exists (select 1 from "assignment"');
   });
 
   it('returns null when the update matches no submission', async () => {
-    const { db, queries } = createRecordingDb([[]]);
+    const { db, queries } = createRecordingDb([[], [], []]);
     await expect(updateSubmission(db, 'missing', { status: 'late' })).resolves.toBeNull();
-    expect(queries).toHaveLength(1);
-    expect(queries[0].sql).toContain('update "submission" set "status" = $1, "updated_at" = $2 where "submission"."id" = $3');
-    expect(queries[0].params[0]).toBe('late');
-    expect(String(queries[0].params[1])).toMatch(isoDate);
-    expect(queries[0].params[2]).toBe('missing');
+    expect(queries).toHaveLength(3);
   });
 });

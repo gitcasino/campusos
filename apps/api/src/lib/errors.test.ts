@@ -1,7 +1,16 @@
 // Unit tests for typed application errors (spec.md section 22).
 
 import { describe, expect, it } from 'vitest';
-import { AppError, business, conflict, forbidden, isAppError, notFound, unauthorized } from './errors';
+import {
+  AppError,
+  badRequest,
+  business,
+  conflict,
+  forbidden,
+  isAppError,
+  notFound,
+  unauthorized,
+} from './errors';
 
 describe('AppError', () => {
   it('is an Error subclass named AppError', () => {
@@ -76,6 +85,16 @@ describe('conflict', () => {
   it('preserves provided details', () => {
     const err = conflict('Already enrolled', { courseCode: 'CS101' });
     expect(err.details).toEqual({ courseCode: 'CS101' });
+  });
+});
+
+describe('badRequest', () => {
+  it('carries the caller-supplied code and 400 status', () => {
+    const err = badRequest('MISSING_ASSIGNMENT', 'assignmentId query parameter is required');
+    expect(err.code).toBe('MISSING_ASSIGNMENT');
+    expect(err.status).toBe(400);
+    expect(err.message).toBe('assignmentId query parameter is required');
+    expect(err.details).toBeUndefined();
   });
 });
 

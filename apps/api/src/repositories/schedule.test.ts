@@ -1,10 +1,6 @@
 // Repository tests: timetable and exam entries (list/find/CRUD).
-//
-// Product findings captured as current (not necessarily correct) behavior:
-// 1. findTimetableConflicts' comment claims room conflicts, but the SQL has no
-//    room condition (cohort OR faculty overlap only).
-// 2. excludeId is applied client-side AFTER limit(10), so an excluded row still
-//    consumes a limit slot and is never pushed into the SQL.
+// Timetable conflict SQL is asserted by rule: faculty, room and class-section
+// overlap, with excludeId pushed into SQL before the diagnostic limit.
 
 import { describe, expect, it } from 'vitest';
 import { examEntry, timetableEntry } from '@campusos/db';
@@ -141,66 +137,64 @@ describe('listTimetableEntries', () => {
 });
 
 describe('findTimetableConflicts', () => {
-  it('queries cohort OR faculty overlap with reversed time bounds and limit 10', async () => {
+  const candidate = {
+    courseId: 'c1',
+    semester: 3,
+    subjectId: 's1',
+    facultyId: 'fa1',
+    weekday: 'monday',
+    startTime: '09:00',
+    endTime: '10:00',
+    room: 'R1',
+    academicTerm: '2026S',
+    section: 'A',
+  };
+
+  it('queries faculty, room and class-section overlap with limit 10', async () => {
     const { db, queries } = createRecordingDb([[['tt2', 'c1', 3]]]);
-    const rows = await findTimetableConflicts(db, {
-      courseId: 'c1',
-      semester: 3,
-      facultyId: 'fa1',
-      weekday: 'monday',
-      startTime: '09:00',
-      endTime: '10:00',
-      academicTerm: '2026S',
-    });
+    const rows = await findTimetableConflicts(db, candidate);
 
     expect(rows).toEqual([{ id: 'tt2', courseId: 'c1', semester: 3 }]);
     expect(queries).toHaveLength(1);
-    expect(queries[0].sql).toContain(
-      'where ((("timetable_entry"."course_id" = $1 and "timetable_entry"."semester" = $2 and "timetable_entry"."weekday"::text = $3 and "timetable_entry"."academic_term" = $4 and "timetable_entry"."start_time" < $5 and "timetable_entry"."end_time" > $6)) OR (("timetable_entry"."faculty_id" = $7 and "timetable_entry"."weekday"::text = $8 and "timetable_entry"."academic_term" = $9 and "timetable_entry"."start_time" < $10 and "timetable_entry"."end_time" > $11))) limit $12'
-    );
-    expect(queries[0].params).toEqual([
-      'c1', 3, 'monday', '2026S', '10:00', '09:00',
-      'fa1', 'monday', '2026S', '10:00', '09:00',
-      10,
-    ]);
-    // Product finding 1: no room condition despite the doc comment.
-    expect(queries[0].sql).not.toContain('room');
+    const sql = queries[0].sql;
+    expect(sql).toContain('"timetable_entry"."weekday"::text = $');
+    expect(sql).toContain('"timetable_entry"."start_time" < $');
+    expect(sql).toContain('"timetable_entry"."end_time" > $');
+    expect(sql).toContain('"timetable_entry"."faculty_id" = $');
+    expect(sql).toContain('"timetable_entry"."room" = $');
+    expect(sql).toContain('"timetable_entry"."course_id" = $');
+    expect(sql).toContain('"timetable_entry"."semester" = $');
+    expect(sql).toContain('"timetable_entry"."section" = $');
+    expect(sql).toContain('limit $');
+    expect(queries[0].params).toContain('fa1');
+    expect(queries[0].params).toContain('R1');
+    expect(queries[0].params).toContain('A');
+    expect(queries[0].params.at(-1)).toBe(10);
   });
 
-  it('filters excludeId client-side without pushing it into the SQL', async () => {
+  it('treats a missing section as the default class section', async () => {
+    const { db, queries } = createRecordingDb([[]]);
+    await findTimetableConflicts(db, { ...candidate, section: undefined });
+
+    expect(queries[0].sql).toContain('"timetable_entry"."section" is null');
+    expect(queries[0].params).not.toContain('A');
+  });
+
+  it('pushes excludeId into SQL before the limit', async () => {
     const { db, queries } = createRecordingDb([[['tt1', 'c1', 3]]]);
-    const rows = await findTimetableConflicts(db, {
-      courseId: 'c1',
-      semester: 3,
-      facultyId: 'fa1',
-      weekday: 'monday',
-      startTime: '09:00',
-      endTime: '10:00',
-      academicTerm: '2026S',
-      excludeId: 'tt1',
-    });
+    await findTimetableConflicts(db, { ...candidate, excludeId: 'tt1' });
 
-    // Product finding 2: the row is dropped after the query, not in SQL.
-    expect(rows).toEqual([]);
-    expect(queries).toHaveLength(1);
-    expect(queries[0].sql).not.toContain('tt1');
-    expect(queries[0].params).not.toContain('tt1');
-    expect(queries[0].sql).toContain('limit $12');
+    expect(queries[0].sql).toContain('"timetable_entry"."id" <> $1');
+    expect(queries[0].sql.indexOf('"timetable_entry"."id" <> $1')).toBeLessThan(
+      queries[0].sql.indexOf('limit $')
+    );
+    expect(queries[0].params[0]).toBe('tt1');
   });
 
-  it('returns all rows when no excludeId is given', async () => {
-    const { db, queries } = createRecordingDb([[['tt1', 'c1', 3], ['tt2', 'c1', 3]]]);
-    const rows = await findTimetableConflicts(db, {
-      courseId: 'c1',
-      semester: 3,
-      facultyId: 'fa1',
-      weekday: 'monday',
-      startTime: '09:00',
-      endTime: '10:00',
-      academicTerm: '2026S',
-    });
+  it('returns all matching rows when no excludeId is given', async () => {
+    const { db } = createRecordingDb([[['tt1', 'c1', 3], ['tt2', 'c1', 3]]]);
+    const rows = await findTimetableConflicts(db, candidate);
     expect(rows.map((r) => r.id)).toEqual(['tt1', 'tt2']);
-    expect(queries).toHaveLength(1);
   });
 });
 
@@ -341,11 +335,12 @@ describe('listExamEntries', () => {
 });
 
 describe('findExamConflicts', () => {
-  it('queries cohort overlap on the exam date with limit 10', async () => {
+  it('queries only published cohort overlap on the exam date with limit 10', async () => {
     const { db, queries } = createRecordingDb([[['e2']]]);
     const rows = await findExamConflicts(db, {
       courseId: 'c1',
       semester: 3,
+      subjectId: 's1',
       examDate: '2026-05-01',
       startTime: '09:00',
       endTime: '11:00',
@@ -354,33 +349,35 @@ describe('findExamConflicts', () => {
 
     expect(rows).toEqual([{ id: 'e2' }]);
     expect(queries[0].sql).toContain(
-      'where ("exam_entry"."course_id" = $1 and "exam_entry"."semester" = $2 and "exam_entry"."exam_date" = $3 and "exam_entry"."academic_term" = $4 and "exam_entry"."start_time" < $5 and "exam_entry"."end_time" > $6) limit $7'
+      'where ("exam_entry"."publication_state" = $1 and "exam_entry"."course_id" = $2 and "exam_entry"."semester" = $3 and "exam_entry"."exam_date" = $4 and "exam_entry"."academic_term" = $5 and "exam_entry"."start_time" < $6 and "exam_entry"."end_time" > $7) limit $8'
     );
-    expect(queries[0].params).toEqual(['c1', 3, '2026-05-01', '2026S', '11:00', '09:00', 10]);
+    expect(queries[0].params).toEqual(['published', 'c1', 3, '2026-05-01', '2026S', '11:00', '09:00', 10]);
   });
 
-  it('filters excludeId client-side without touching the SQL', async () => {
+  it('applies excludeId in SQL before the limit', async () => {
     const { db, queries } = createRecordingDb([[['e1']]]);
     const rows = await findExamConflicts(db, {
       courseId: 'c1',
       semester: 3,
+      subjectId: 's1',
       examDate: '2026-05-01',
       startTime: '09:00',
       endTime: '11:00',
       academicTerm: '2026S',
       excludeId: 'e1',
     });
-    expect(rows).toEqual([]);
+    expect(rows).toEqual([{ id: 'e1' }]);
     expect(queries).toHaveLength(1);
-    expect(queries[0].sql).not.toContain('e1');
-    expect(queries[0].params).not.toContain('e1');
+    expect(queries[0].sql).toContain('"exam_entry"."id" <> $8');
+    expect(queries[0].params).toContain('e1');
   });
 
-  it('returns all rows when no excludeId is given', async () => {
+  it('returns all published rows when no excludeId is given', async () => {
     const { db, queries } = createRecordingDb([[['e1'], ['e2']]]);
     const rows = await findExamConflicts(db, {
       courseId: 'c1',
       semester: 3,
+      subjectId: 's1',
       examDate: '2026-05-01',
       startTime: '09:00',
       endTime: '11:00',

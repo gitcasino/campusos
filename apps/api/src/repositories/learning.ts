@@ -1,13 +1,49 @@
 // Repository layer: results, notes, assignments, submissions.
 
-import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
-import { result, note, assignment, submission, subject, student, course, user } from '@campusos/db';
+import { and, asc, desc, eq, inArray, sql, type SQL } from 'drizzle-orm';
+import { result, note, assignment, submission, subject, student, course, user, subjectOffering } from '@campusos/db';
 import type { Database } from '../db/client';
+import { runAtomicBatch, type AtomicStatement } from '../db/batch';
+import {
+  assignmentLockStatement,
+  noteLockStatement,
+  offeringLockStatement,
+} from '../db/offeringLock';
 import { type ListQuery, offsetFor } from '../lib/pagination';
 
 // Results --------------------------------------------------------------------
 
 export type ResultRow = typeof result.$inferSelect;
+
+type ResultAssessmentType = ResultRow['assessmentType'];
+type ResultPublicationState = ResultRow['publicationState'];
+
+export interface ResultBusinessKey {
+  studentId: string;
+  subjectId: string;
+  assessmentType: ResultAssessmentType;
+}
+
+export interface ResultAtomicInsert extends ResultBusinessKey {
+  id: string;
+  academicTerm: string;
+  marksObtained: string;
+  maxMarks: string;
+  grade?: string | null;
+  publicationState?: ResultPublicationState;
+  publishedAt?: Date | null;
+}
+
+export interface ResultAtomicPatch {
+  academicTerm?: string;
+  marksObtained?: string;
+  maxMarks?: string;
+  grade?: string | null;
+  publicationState?: ResultPublicationState;
+  publishedAt?: Date | null;
+}
+
+export const RESULT_LOCK_KEY = 0x52657375;
 
 export async function listResults(
   db: Database,
@@ -59,6 +95,19 @@ export async function getResultById(db: Database, id: string) {
   return rows[0] ?? null;
 }
 
+export async function findResultByBusinessKey(db: Database, key: ResultBusinessKey) {
+  const rows = await db
+    .select()
+    .from(result)
+    .where(and(
+      eq(result.studentId, key.studentId),
+      eq(result.subjectId, key.subjectId),
+      eq(result.assessmentType, key.assessmentType)
+    ))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
 export async function insertResult(db: Database, values: typeof result.$inferInsert) {
   const [row] = await db.insert(result).values(values).returning();
   return row;
@@ -71,6 +120,188 @@ export async function updateResult(db: Database, id: string, patch: Partial<type
 
 export async function deleteResult(db: Database, id: string) {
   await db.delete(result).where(eq(result.id, id));
+}
+
+function cast(value: unknown, type: string) {
+  return sql`${value}::${sql.raw(type)}`;
+}
+
+function nullableCast(value: unknown, type: string) {
+  return value === undefined || value === null ? sql`null::${sql.raw(type)}` : cast(value, type);
+}
+
+function rowsFrom(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value;
+  const rows = (value as { rows?: unknown }).rows;
+  return Array.isArray(rows) ? rows : [];
+}
+
+function resultStudentContextExists(studentId: SQL, subjectId: SQL) {
+  const alias = sql`context_student`;
+  return sql`
+    exists (
+      select 1 from ${student} as ${alias}
+      where ${alias}."id" = ${studentId}
+        and ${alias}."program_id" is not null
+        and ${alias}."current_semester" is not null
+        and exists (
+          select 1 from ${subjectOffering} as context_offering
+          where context_offering."course_id" = ${alias}."program_id"
+            and context_offering."subject_id" = ${subjectId}
+            and context_offering."semester" = ${alias}."current_semester"
+        )
+    )
+  `;
+}
+
+function resultKeyExists(columns: { id: SQL; studentId: SQL; subjectId: SQL; assessmentType: SQL }, excludeId?: SQL) {
+  const alias = sql`existing_result`;
+  return sql`
+    exists (
+      select 1 from ${result} as ${alias}
+      where ${alias}."id" <> ${columns.id}
+        and ${alias}."student_id" = ${columns.studentId}
+        and ${alias}."subject_id" = ${columns.subjectId}
+        and ${alias}."assessment_type" = ${columns.assessmentType}
+        ${excludeId ? sql`and ${alias}."id" <> ${excludeId}` : sql.empty()}
+    )
+  `;
+}
+
+function resultCandidateColumns(patch: ResultAtomicPatch) {
+  return sql`
+    target."id" as "id",
+    target."student_id" as "student_id",
+    target."subject_id" as "subject_id",
+    coalesce(${nullableCast(patch.academicTerm, 'text')}, target."academic_term") as "academic_term",
+    target."assessment_type" as "assessment_type",
+    coalesce(${nullableCast(patch.marksObtained, 'numeric')}, target."marks_obtained") as "marks_obtained",
+    coalesce(${nullableCast(patch.maxMarks, 'numeric')}, target."max_marks") as "max_marks",
+    ${patch.grade !== undefined ? nullableCast(patch.grade, 'text') : sql`target."grade"`} as "grade",
+    ${patch.publicationState ? cast(patch.publicationState, 'publication_state') : sql`target."publication_state"`} as "publication_state",
+    ${patch.publishedAt ? cast(patch.publishedAt, 'timestamp with time zone') : sql`target."published_at"`} as "published_at"
+  `;
+}
+
+function resultCandidateRef(alias: SQL) {
+  return {
+    id: sql`${alias}."id"`,
+    studentId: sql`${alias}."student_id"`,
+    subjectId: sql`${alias}."subject_id"`,
+    academicTerm: sql`${alias}."academic_term"`,
+    assessmentType: sql`${alias}."assessment_type"`,
+    marksObtained: sql`${alias}."marks_obtained"`,
+    maxMarks: sql`${alias}."max_marks"`,
+    grade: sql`${alias}."grade"`,
+    publicationState: sql`${alias}."publication_state"`,
+    publishedAt: sql`${alias}."published_at"`,
+  };
+}
+
+export function resultLockStatement(db: Database): AtomicStatement {
+  return db.execute(sql`select pg_advisory_xact_lock(${RESULT_LOCK_KEY})`);
+}
+
+export function resultInsertStatement(db: Database, values: ResultAtomicInsert): AtomicStatement {
+  const id = cast(values.id, 'uuid');
+  const studentId = cast(values.studentId, 'uuid');
+  const subjectId = cast(values.subjectId, 'uuid');
+  const academicTerm = cast(values.academicTerm, 'text');
+  const assessmentType = cast(values.assessmentType, 'assessment_type');
+  const marksObtained = cast(values.marksObtained, 'numeric');
+  const maxMarks = cast(values.maxMarks, 'numeric');
+  const grade = nullableCast(values.grade ?? null, 'text');
+  const publicationState = cast(values.publicationState ?? 'draft', 'publication_state');
+  const publishedAt = values.publishedAt
+    ? cast(values.publishedAt, 'timestamp with time zone')
+    : sql`null::timestamp with time zone`;
+  return db.execute(sql`
+    insert into ${result} ("id", "student_id", "subject_id", "academic_term", "assessment_type", "marks_obtained", "max_marks", "grade", "publication_state", "published_at")
+    select ${id}, ${studentId}, ${subjectId}, ${academicTerm}, ${assessmentType}, ${marksObtained}, ${maxMarks}, ${grade}, ${publicationState}, ${publishedAt}
+    where ${resultStudentContextExists(studentId, subjectId)}
+      and not ${resultKeyExists({ id, studentId, subjectId, assessmentType })}
+    returning "id"
+  `);
+}
+
+export function resultUpdateStatement(db: Database, id: string, patch: ResultAtomicPatch): AtomicStatement {
+  const alias = sql`candidate`;
+  const columns = resultCandidateRef(alias);
+  return db.execute(sql`
+    with candidate as (
+      select ${resultCandidateColumns(patch)}
+      from ${result} as target
+      where target."id" = ${cast(id, 'uuid')}
+    )
+    update ${result} as target
+    set "student_id" = ${columns.studentId},
+        "subject_id" = ${columns.subjectId},
+        "academic_term" = ${columns.academicTerm},
+        "assessment_type" = ${columns.assessmentType},
+        "marks_obtained" = ${columns.marksObtained},
+        "max_marks" = ${columns.maxMarks},
+        "grade" = ${columns.grade},
+        "publication_state" = ${columns.publicationState},
+        "published_at" = ${columns.publishedAt},
+        "updated_at" = now()
+    from candidate as ${alias}
+    where target."id" = ${columns.id}
+      and ${resultStudentContextExists(columns.studentId, columns.subjectId)}
+      and not ${resultKeyExists(columns, cast(id, 'uuid'))}
+    returning target."id"
+  `);
+}
+
+export function resultDeleteStatement(db: Database, id: string): AtomicStatement {
+  return db.execute(sql`
+    delete from ${result} as target
+    where target."id" = ${cast(id, 'uuid')}
+      and target."publication_state" = 'draft'
+    returning target."id"
+  `);
+}
+
+export function resultArchiveStatement(db: Database, id: string): AtomicStatement {
+  return db.execute(sql`
+    update ${result} as target
+    set "publication_state" = 'archived',
+        "updated_at" = now()
+    where target."id" = ${cast(id, 'uuid')}
+      and target."publication_state" <> 'draft'
+    returning target."id"
+  `);
+}
+
+async function runResultWrite(db: Database, write: AtomicStatement, readBackId?: string): Promise<ResultRow | null> {
+  const statements: AtomicStatement[] = [offeringLockStatement(db), resultLockStatement(db), write];
+  if (readBackId) {
+    statements.push(db.select().from(result).where(eq(result.id, readBackId)).limit(1));
+  }
+  const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement, ...AtomicStatement[]]);
+  if (rowsFrom(results[2]).length === 0) return null;
+  if (!readBackId) return null;
+  return (rowsFrom(results[3])[0] as ResultRow | undefined) ?? null;
+}
+
+export async function createResultAtomically(db: Database, values: ResultAtomicInsert) {
+  return runResultWrite(db, resultInsertStatement(db, values), values.id);
+}
+
+export async function updateResultAtomically(db: Database, id: string, patch: ResultAtomicPatch) {
+  return runResultWrite(db, resultUpdateStatement(db, id, patch), id);
+}
+
+export async function deleteResultAtomically(db: Database, id: string) {
+  const results = await runAtomicBatch(db, [
+    offeringLockStatement(db),
+    resultLockStatement(db),
+    resultDeleteStatement(db, id),
+  ] as [AtomicStatement, AtomicStatement, AtomicStatement]);
+  return rowsFrom(results[2]).length > 0;
+}
+
+export async function archiveResultAtomically(db: Database, id: string) {
+  return runResultWrite(db, resultArchiveStatement(db, id), id);
 }
 
 // Notes ----------------------------------------------------------------------
@@ -137,8 +368,157 @@ export async function updateNote(db: Database, id: string, patch: Partial<typeof
   return row ?? null;
 }
 
-export async function deleteNote(db: Database, id: string) {
-  await db.delete(note).where(eq(note.id, id));
+
+export interface OfferingTuple {
+  courseId: string;
+  subjectId: string;
+  semester: number;
+}
+
+function offeringExists(courseId: SQL, subjectId: SQL, semester: SQL) {
+  return sql`
+    exists (
+      select 1 from ${subjectOffering} as offering
+      where offering."course_id" = ${courseId}
+        and offering."subject_id" = ${subjectId}
+        and offering."semester" = ${semester}
+    )
+  `;
+}
+
+async function runOfferingDependentWrite(
+  db: Database,
+  write: AtomicStatement,
+  readBack: AtomicStatement,
+  lifecycleLock: AtomicStatement
+): Promise<unknown | null> {
+  const results = await runAtomicBatch(db, [
+    offeringLockStatement(db),
+    lifecycleLock,
+    write,
+    readBack,
+  ] as [AtomicStatement, AtomicStatement, AtomicStatement, AtomicStatement]);
+  if (rowsFrom(results[2]).length === 0) return null;
+  return rowsFrom(results[3])[0] ?? null;
+}
+
+export interface NoteAtomicInsert extends OfferingTuple {
+  id: string;
+  title: string;
+  content: string;
+  authorId: string;
+  publicationState: NoteRow['publicationState'];
+}
+
+export interface NoteAtomicPatch extends OfferingTuple {
+  title: string;
+  content: string;
+  publicationState: NoteRow['publicationState'];
+}
+
+function noteInsertStatement(db: Database, values: NoteAtomicInsert): AtomicStatement {
+  const courseId = cast(values.courseId, 'uuid');
+  const subjectId = cast(values.subjectId, 'uuid');
+  const semester = cast(values.semester, 'integer');
+  return db.execute(sql`
+    insert into ${note} ("id", "title", "content", "subject_id", "author_id", "course_id", "semester", "publication_state")
+    select ${cast(values.id, 'uuid')}, ${cast(values.title, 'text')}, ${cast(values.content, 'text')},
+      ${subjectId}, ${cast(values.authorId, 'uuid')}, ${courseId}, ${semester},
+      ${cast(values.publicationState, 'publication_state')}
+    where ${offeringExists(courseId, subjectId, semester)}
+    returning "id"
+  `);
+}
+
+function noteUpdateStatement(db: Database, id: string, values: NoteAtomicPatch): AtomicStatement {
+  const alias = sql`candidate`;
+  const courseId = cast(values.courseId, 'uuid');
+  const subjectId = cast(values.subjectId, 'uuid');
+  const semester = cast(values.semester, 'integer');
+  return db.execute(sql`
+    with candidate as (
+      select target."id" as "id",
+        ${cast(values.title, 'text')} as "title",
+        ${cast(values.content, 'text')} as "content",
+        ${subjectId} as "subject_id",
+        ${courseId} as "course_id",
+        ${semester} as "semester",
+        ${cast(values.publicationState, 'publication_state')} as "publication_state"
+      from ${note} as target
+      where target."id" = ${cast(id, 'uuid')}
+    )
+    update ${note} as target
+    set "title" = ${alias}."title",
+        "content" = ${alias}."content",
+        "subject_id" = ${alias}."subject_id",
+        "course_id" = ${alias}."course_id",
+        "semester" = ${alias}."semester",
+        "publication_state" = ${alias}."publication_state",
+        "updated_at" = now()
+    from candidate as ${alias}
+    where target."id" = ${alias}."id"
+      and ${offeringExists(courseId, subjectId, semester)}
+    returning target."id"
+  `);
+}
+
+function noteDeleteStatement(db: Database, id: string, subjectId: string): AtomicStatement {
+  return db.execute(sql`
+    delete from ${note} as target
+    where target."id" = ${cast(id, 'uuid')}
+      and target."subject_id" = ${cast(subjectId, 'uuid')}
+      and target."publication_state" = 'draft'
+    returning target."id"
+  `);
+}
+
+function noteArchiveStatement(db: Database, id: string, subjectId: string): AtomicStatement {
+  return db.execute(sql`
+    update ${note} as target
+    set "publication_state" = 'archived',
+        "updated_at" = now()
+    where target."id" = ${cast(id, 'uuid')}
+      and target."subject_id" = ${cast(subjectId, 'uuid')}
+      and target."publication_state" <> 'draft'
+    returning target."id"
+  `);
+}
+
+export async function createNoteAtomically(db: Database, values: NoteAtomicInsert) {
+  return runOfferingDependentWrite(
+    db,
+    noteInsertStatement(db, values),
+    db.select().from(note).where(eq(note.id, values.id)).limit(1),
+    noteLockStatement(db)
+  ) as Promise<NoteRow | null>;
+}
+
+export async function updateNoteAtomically(db: Database, id: string, values: NoteAtomicPatch) {
+  return runOfferingDependentWrite(
+    db,
+    noteUpdateStatement(db, id, values),
+    db.select().from(note).where(eq(note.id, id)).limit(1),
+    noteLockStatement(db)
+  ) as Promise<NoteRow | null>;
+}
+
+export async function deleteNoteAtomically(db: Database, id: string, subjectId: string) {
+  return runOfferingDependentWrite(
+    db,
+    noteDeleteStatement(db, id, subjectId),
+    db.select({ id: sql<string>`candidate."id"` })
+      .from(sql`(select ${cast(id, 'uuid')} as "id") as candidate`),
+    noteLockStatement(db)
+  ) as Promise<NoteRow | null>;
+}
+
+export async function archiveNoteAtomically(db: Database, id: string, subjectId: string) {
+  return runOfferingDependentWrite(
+    db,
+    noteArchiveStatement(db, id, subjectId),
+    db.select().from(note).where(eq(note.id, id)).limit(1),
+    noteLockStatement(db)
+  ) as Promise<NoteRow | null>;
 }
 
 // Assignments ----------------------------------------------------------------
@@ -196,8 +576,153 @@ export async function updateAssignment(db: Database, id: string, patch: Partial<
   return row ?? null;
 }
 
-export async function deleteAssignment(db: Database, id: string) {
-  await db.delete(assignment).where(eq(assignment.id, id));
+
+export interface AssignmentAtomicInsert extends OfferingTuple {
+  id: string;
+  title: string;
+  description: string;
+  authorId: string;
+  issueDate: string;
+  dueDate: string;
+  maxMarks: string;
+  publicationState: AssignmentRow['publicationState'];
+}
+
+export interface AssignmentAtomicPatch extends OfferingTuple {
+  title: string;
+  description: string;
+  issueDate: string;
+  dueDate: string;
+  maxMarks: string;
+  publicationState: AssignmentRow['publicationState'];
+}
+
+function assignmentInsertStatement(db: Database, values: AssignmentAtomicInsert): AtomicStatement {
+  const courseId = cast(values.courseId, 'uuid');
+  const subjectId = cast(values.subjectId, 'uuid');
+  const semester = cast(values.semester, 'integer');
+  return db.execute(sql`
+    insert into ${assignment} (
+      "id", "title", "description", "subject_id", "author_id", "course_id", "semester",
+      "issue_date", "due_date", "max_marks", "publication_state"
+    )
+    select ${cast(values.id, 'uuid')}, ${cast(values.title, 'text')}, ${cast(values.description, 'text')},
+      ${subjectId}, ${cast(values.authorId, 'uuid')}, ${courseId}, ${semester},
+      ${cast(values.issueDate, 'date')}, ${cast(values.dueDate, 'date')},
+      ${cast(values.maxMarks, 'numeric(6,2)')}, ${cast(values.publicationState, 'publication_state')}
+    where ${offeringExists(courseId, subjectId, semester)}
+    returning "id"
+  `);
+}
+
+function assignmentUpdateStatement(db: Database, id: string, values: AssignmentAtomicPatch): AtomicStatement {
+  const alias = sql`candidate`;
+  const courseId = cast(values.courseId, 'uuid');
+  const subjectId = cast(values.subjectId, 'uuid');
+  const semester = cast(values.semester, 'integer');
+  return db.execute(sql`
+    with candidate as (
+      select target."id" as "id",
+        ${cast(values.title, 'text')} as "title",
+        ${cast(values.description, 'text')} as "description",
+        ${subjectId} as "subject_id",
+        ${courseId} as "course_id",
+        ${semester} as "semester",
+        ${cast(values.issueDate, 'date')} as "issue_date",
+        ${cast(values.dueDate, 'date')} as "due_date",
+        ${cast(values.maxMarks, 'numeric(6,2)')} as "max_marks",
+        ${cast(values.publicationState, 'publication_state')} as "publication_state"
+      from ${assignment} as target
+      where target."id" = ${cast(id, 'uuid')}
+    )
+    update ${assignment} as target
+    set "title" = ${alias}."title",
+        "description" = ${alias}."description",
+        "subject_id" = ${alias}."subject_id",
+        "course_id" = ${alias}."course_id",
+        "semester" = ${alias}."semester",
+        "issue_date" = ${alias}."issue_date",
+        "due_date" = ${alias}."due_date",
+        "max_marks" = ${alias}."max_marks",
+        "publication_state" = ${alias}."publication_state",
+        "updated_at" = now()
+    from candidate as ${alias}
+    where target."id" = ${alias}."id"
+      and ${offeringExists(courseId, subjectId, semester)}
+    returning target."id"
+  `);
+}
+
+function assignmentDeleteStatement(db: Database, id: string, subjectId: string): AtomicStatement {
+  return db.execute(sql`
+    delete from ${assignment} as target
+    where target."id" = ${cast(id, 'uuid')}
+      and target."subject_id" = ${cast(subjectId, 'uuid')}
+      and target."publication_state" = 'draft'
+      and not exists (select 1 from ${submission} as dependent where dependent."assignment_id" = target."id")
+    returning target."id"
+  `);
+}
+
+function assignmentArchiveStatement(db: Database, id: string, subjectId: string): AtomicStatement {
+  return db.execute(sql`
+    update ${assignment} as target
+    set "publication_state" = 'archived',
+        "updated_at" = now()
+    where target."id" = ${cast(id, 'uuid')}
+      and target."subject_id" = ${cast(subjectId, 'uuid')}
+      and target."publication_state" <> 'draft'
+      and not exists (select 1 from ${submission} as dependent where dependent."assignment_id" = target."id")
+    returning target."id"
+  `);
+}
+
+export async function createAssignmentAtomically(db: Database, values: AssignmentAtomicInsert) {
+  return runOfferingDependentWrite(
+    db,
+    assignmentInsertStatement(db, values),
+    db.select().from(assignment).where(eq(assignment.id, values.id)).limit(1),
+    assignmentLockStatement(db)
+  ) as Promise<AssignmentRow | null>;
+}
+
+export async function updateAssignmentAtomically(db: Database, id: string, values: AssignmentAtomicPatch) {
+  return runOfferingDependentWrite(
+    db,
+    assignmentUpdateStatement(db, id, values),
+    db.select().from(assignment).where(eq(assignment.id, id)).limit(1),
+    assignmentLockStatement(db)
+  ) as Promise<AssignmentRow | null>;
+}
+
+export async function countSubmissionsForAssignment(db: Database, id: string): Promise<number> {
+  const rows = rowsFrom(await db.execute(sql`
+    select count(*)::text as "count"
+    from ${submission}
+    where "assignment_id" = ${cast(id, 'uuid')}
+  `));
+  const row = rows[0] as Record<string, unknown> | unknown[] | undefined;
+  if (Array.isArray(row)) return Number(row[0] ?? 0);
+  return Number(row?.count ?? 0);
+}
+
+export async function deleteAssignmentAtomically(db: Database, id: string, subjectId: string) {
+  return runOfferingDependentWrite(
+    db,
+    assignmentDeleteStatement(db, id, subjectId),
+    db.select({ id: sql<string>`candidate."id"` })
+      .from(sql`(select ${cast(id, 'uuid')} as "id") as candidate`),
+    assignmentLockStatement(db)
+  ) as Promise<AssignmentRow | null>;
+}
+
+export async function archiveAssignmentAtomically(db: Database, id: string, subjectId: string) {
+  return runOfferingDependentWrite(
+    db,
+    assignmentArchiveStatement(db, id, subjectId),
+    db.select().from(assignment).where(eq(assignment.id, id)).limit(1),
+    assignmentLockStatement(db)
+  ) as Promise<AssignmentRow | null>;
 }
 
 // Submissions ----------------------------------------------------------------
@@ -256,25 +781,60 @@ export async function getSubmissionForStudent(db: Database, assignmentId: string
   return rows[0] ?? null;
 }
 
-export async function upsertSubmission(db: Database, values: typeof submission.$inferInsert) {
-  // Unique constraint on (assignment_id, student_id); on conflict update
-  // only mutable submission fields.
-  const [row] = await db
-    .insert(submission)
-    .values(values)
-    .onConflictDoUpdate({
-      target: [submission.assignmentId, submission.studentId],
-      set: {
-        content: values.content,
-        submittedAt: values.submittedAt,
-        status: values.status,
-      },
-    })
-    .returning();
-  return row;
+function submissionUpsertStatement(
+  db: Database,
+  values: typeof submission.$inferInsert,
+  id: string
+): AtomicStatement {
+  return db.execute(sql`
+    insert into ${submission} ("id", "assignment_id", "student_id", "content", "submitted_at", "status")
+    select ${cast(id, 'uuid')}, ${cast(values.assignmentId, 'uuid')}, ${cast(values.studentId, 'uuid')},
+      ${nullableCast(values.content, 'text')}, ${cast(values.submittedAt ?? new Date(), 'timestamptz')},
+      ${cast(values.status, 'submission_status')}
+    where exists (
+      select 1 from ${assignment} as target
+      where target."id" = ${cast(values.assignmentId, 'uuid')}
+        and target."publication_state" = 'published'
+    )
+    on conflict ("assignment_id", "student_id") do update
+    set "content" = excluded."content",
+        "submitted_at" = excluded."submitted_at",
+        "status" = excluded."status",
+        "updated_at" = now()
+    returning "assignment_id", "student_id"
+  `);
 }
 
-export async function updateSubmission(db: Database, id: string, patch: Partial<typeof submission.$inferInsert>) {
-  const [row] = await db.update(submission).set(patch).where(eq(submission.id, id)).returning();
-  return row ?? null;
+export async function upsertSubmission(
+  db: Database,
+  values: typeof submission.$inferInsert
+): Promise<SubmissionRow | null> {
+  const id = values.id ?? crypto.randomUUID();
+  const results = await runAtomicBatch(db, [
+    assignmentLockStatement(db),
+    submissionUpsertStatement(db, values, id),
+    db.select().from(submission).where(and(
+      eq(submission.assignmentId, values.assignmentId),
+      eq(submission.studentId, values.studentId)
+    )).limit(1),
+  ] as [AtomicStatement, AtomicStatement, AtomicStatement]);
+  if (rowsFrom(results[1]).length === 0) return null;
+  return (rowsFrom(results[2])[0] as SubmissionRow | undefined) ?? null;
+}
+
+export async function updateSubmission(
+  db: Database,
+  id: string,
+  patch: Partial<typeof submission.$inferInsert>
+): Promise<SubmissionRow | null> {
+  const results = await runAtomicBatch(db, [
+    assignmentLockStatement(db),
+    db.update(submission).set(patch).where(and(
+      eq(submission.id, id),
+      sql`exists (select 1 from ${assignment} where ${assignment.id} = ${submission.assignmentId})`
+    )).returning(),
+    db.select().from(submission).where(eq(submission.id, id)).limit(1),
+  ] as [AtomicStatement, AtomicStatement, AtomicStatement]);
+  if (rowsFrom(results[1]).length === 0) return null;
+  return (rowsFrom(results[2])[0] as SubmissionRow | undefined) ?? null;
 }

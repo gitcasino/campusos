@@ -2,7 +2,6 @@
 // Repositories, lib/audit, and the people lookup are mocked; lib/errors,
 // lib/pagination, and the service logic under test stay real.
 // Quirks asserted as current behavior: semester defaults via `?? 1`,
-// deleteFacultySubject has no existence pre-check (audit always written),
 // and repo getters return null at runtime while their inferred types omit it
 // (`row ?? null` on a possibly-empty array is dead code to TS) — null mocks
 // therefore use `as never`.
@@ -13,7 +12,7 @@ import { writeAudit } from '../lib/audit';
 import type { ListQuery } from '../lib/pagination';
 import * as academicRepo from '../repositories/academic';
 import * as peopleRepo from '../repositories/people';
-import type { AuthCtx } from './people';
+import type { AuthCtx } from '../lib/auth-context';
 import {
   createCourse,
   createFacultySubject,
@@ -346,13 +345,31 @@ describe('createOffering', () => {
 });
 
 describe('deleteOffering', () => {
-  it('reads, deletes, then audits offering.deleted in order', async () => {
-    vi.mocked(academicRepo.getOfferingById).mockResolvedValue({ id: 'o-1' } as never);
+  const offering = {
+    id: 'o-1',
+    courseId: 'c-1',
+    subjectId: 's-1',
+    semester: 3,
+  };
+  const zeroDependencies = {
+    notes: 0,
+    assignments: 0,
+    submissions: 0,
+    timetableEntries: 0,
+    examEntries: 0,
+    results: 0,
+  };
+
+  it('checks dependencies, deletes atomically, then audits offering.deleted in order', async () => {
+    vi.mocked(academicRepo.getOfferingById).mockResolvedValue(offering as never);
+    vi.mocked(academicRepo.countOfferingDependencies).mockResolvedValue(zeroDependencies);
+    vi.mocked(academicRepo.deleteOfferingAtomically).mockResolvedValue(true);
 
     await deleteOffering(ctx, 'o-1');
 
     expect(academicRepo.getOfferingById).toHaveBeenCalledWith(db, 'o-1');
-    expect(academicRepo.deleteOffering).toHaveBeenCalledWith(db, 'o-1');
+    expect(academicRepo.countOfferingDependencies).toHaveBeenCalledWith(db, offering);
+    expect(academicRepo.deleteOfferingAtomically).toHaveBeenCalledWith(db, 'o-1');
     expect(writeAudit).toHaveBeenCalledWith(db, {
       actorUserId: 'user-1',
       action: 'offering.deleted',
@@ -362,7 +379,8 @@ describe('deleteOffering', () => {
     });
     expectSequence(
       vi.mocked(academicRepo.getOfferingById),
-      vi.mocked(academicRepo.deleteOffering),
+      vi.mocked(academicRepo.countOfferingDependencies),
+      vi.mocked(academicRepo.deleteOfferingAtomically),
       vi.mocked(writeAudit),
     );
   });
@@ -375,7 +393,46 @@ describe('deleteOffering', () => {
       status: 404,
       message: 'Offering not found',
     });
-    expect(academicRepo.deleteOffering).not.toHaveBeenCalled();
+    expect(academicRepo.countOfferingDependencies).not.toHaveBeenCalled();
+    expect(academicRepo.deleteOfferingAtomically).not.toHaveBeenCalled();
+    expect(writeAudit).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'notes',
+    'assignments',
+    'submissions',
+    'timetableEntries',
+    'examEntries',
+    'results',
+  ] as const)('refuses deletion when %s still exist and emits no audit event', async (key) => {
+    const dependencies = { ...zeroDependencies, [key]: 1 };
+    vi.mocked(academicRepo.getOfferingById).mockResolvedValue(offering as never);
+    vi.mocked(academicRepo.countOfferingDependencies).mockResolvedValue(dependencies);
+
+    await expect(deleteOffering(ctx, 'o-1')).rejects.toMatchObject({
+      code: 'OFFERING_HAS_DEPENDENCIES',
+      status: 422,
+      message: 'Offering has dependent academic records and cannot be deleted',
+      details: { dependencies },
+    });
+
+    expect(academicRepo.deleteOfferingAtomically).not.toHaveBeenCalled();
+    expect(writeAudit).not.toHaveBeenCalled();
+  });
+
+  it('rechecks a conditional delete miss and rejects without auditing', async () => {
+    vi.mocked(academicRepo.getOfferingById)
+      .mockResolvedValueOnce(offering as never)
+      .mockResolvedValueOnce(offering as never);
+    vi.mocked(academicRepo.countOfferingDependencies).mockResolvedValue(zeroDependencies);
+    vi.mocked(academicRepo.deleteOfferingAtomically).mockResolvedValue(false);
+
+    await expect(deleteOffering(ctx, 'o-1')).rejects.toMatchObject({
+      code: 'OFFERING_WRITE_REJECTED',
+    });
+
+    expect(academicRepo.countOfferingDependencies).toHaveBeenCalledTimes(2);
     expect(writeAudit).not.toHaveBeenCalled();
   });
 });
@@ -482,9 +539,16 @@ describe('createFacultySubject', () => {
 });
 
 describe('deleteFacultySubject', () => {
-  it('deletes and audits with no existence pre-check', async () => {
+  const assignment = { id: 'fs-1', facultyId: 'f-1', subjectId: 's-1' };
+
+  it('checks dependencies, deletes atomically, then audits', async () => {
+    vi.mocked(academicRepo.getFacultySubjectById).mockResolvedValue(assignment as never);
+    vi.mocked(academicRepo.countFacultySubjectTimetableEntries).mockResolvedValue(0);
+    vi.mocked(academicRepo.deleteFacultySubject).mockResolvedValue(true);
+
     await deleteFacultySubject(ctx, 'fs-1');
 
+    expect(academicRepo.countFacultySubjectTimetableEntries).toHaveBeenCalledWith(db, 'fs-1');
     expect(academicRepo.deleteFacultySubject).toHaveBeenCalledWith(db, 'fs-1');
     expect(writeAudit).toHaveBeenCalledTimes(1);
     expect(writeAudit).toHaveBeenCalledWith(db, {
@@ -494,10 +558,50 @@ describe('deleteFacultySubject', () => {
       resourceId: 'fs-1',
       requestId: 'req-1',
     });
-    expectSequence(vi.mocked(academicRepo.deleteFacultySubject), vi.mocked(writeAudit));
-    // Quirk: nothing is read first — the audit fires even if the id never existed.
-    expect(peopleRepo.getFacultyById).not.toHaveBeenCalled();
-    expect(academicRepo.getSubjectById).not.toHaveBeenCalled();
+    expectSequence(
+      vi.mocked(academicRepo.getFacultySubjectById),
+      vi.mocked(academicRepo.countFacultySubjectTimetableEntries),
+      vi.mocked(academicRepo.deleteFacultySubject),
+      vi.mocked(writeAudit)
+    );
+  });
+
+  it('rejects deletion when timetable entries depend on the assignment', async () => {
+    vi.mocked(academicRepo.getFacultySubjectById).mockResolvedValue(assignment as never);
+    vi.mocked(academicRepo.countFacultySubjectTimetableEntries).mockResolvedValue(2);
+
+    await expect(deleteFacultySubject(ctx, 'fs-1')).rejects.toMatchObject({
+      code: 'FACULTY_SUBJECT_HAS_TIMETABLE_ENTRIES',
+      status: 422,
+      details: { timetableEntries: 2 },
+    });
+    expect(academicRepo.deleteFacultySubject).not.toHaveBeenCalled();
+    expect(writeAudit).not.toHaveBeenCalled();
+  });
+
+  it('does not audit a missing assignment', async () => {
+    vi.mocked(academicRepo.getFacultySubjectById).mockResolvedValue(null as never);
+
+    await expect(deleteFacultySubject(ctx, 'fs-1')).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+      status: 404,
+    });
+    expect(academicRepo.deleteFacultySubject).not.toHaveBeenCalled();
+    expect(writeAudit).not.toHaveBeenCalled();
+  });
+
+  it('revalidates a conditional delete miss without auditing success', async () => {
+    vi.mocked(academicRepo.getFacultySubjectById)
+      .mockResolvedValueOnce(assignment as never)
+      .mockResolvedValueOnce(assignment as never);
+    vi.mocked(academicRepo.countFacultySubjectTimetableEntries).mockResolvedValue(0);
+    vi.mocked(academicRepo.deleteFacultySubject).mockResolvedValue(false);
+
+    await expect(deleteFacultySubject(ctx, 'fs-1')).rejects.toMatchObject({
+      code: 'FACULTY_SUBJECT_DELETE_REJECTED',
+      status: 422,
+    });
+    expect(writeAudit).not.toHaveBeenCalled();
   });
 });
 

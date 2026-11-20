@@ -43,7 +43,8 @@ export const createAuth = (
     },
     emailAndPassword: {
       enabled: true,
-      requireEmailVerification: false, // Admin-mediated password reset initially per spec
+      disableSignUp: true,
+      requireEmailVerification: false,
     },
     session: {
       cookieCache: {
@@ -55,22 +56,7 @@ export const createAuth = (
         role: {
           type: 'string',
           required: true,
-          defaultValue: 'student',
-          input: false, // Client input never reaches role; the hook below sets it
-        },
-      },
-    },
-    databaseHooks: {
-      user: {
-        create: {
-          // Explicitly assigns the STUDENT role on every account creation.
-          // Public self-registration must never leave role blank and must
-          // never honor a client-supplied role (input:false above rejects
-          // client input; this hook stamps the server-side value).
-          before: async (user) => {
-            const student = { ...user, role: 'student' as const };
-            return { data: student };
-          },
+          input: false,
         },
       },
     },

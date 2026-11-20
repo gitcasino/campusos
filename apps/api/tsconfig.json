@@ -12,13 +12,11 @@
     "allowSyntheticDefaultImports": true,
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
-    "baseUrl": ".",
     "paths": {
-      "@/*": ["src/*"],
       "@campusos/db": ["../../db/src"]
     },
     "types": ["@cloudflare/workers-types"]
   },
-  "include": ["src/**/*", "wrangler.toml"],
+  "include": ["src/**/*", "integration/**/*", "vitest.integration.config.ts"],
   "exclude": ["node_modules", "dist"]
 }
