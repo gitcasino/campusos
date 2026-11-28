@@ -38,6 +38,12 @@ export function createRecordingDb(fixtures: readonly Fixture[]): RecordingDb {
   const queries: RecordedQuery[] = [];
   let cursor = 0;
   const execute = async (sql: string, params: unknown[]) => {
+    if (
+      sql.includes("set_config('statement_timeout'") ||
+      sql.includes("set_config('lock_timeout'")
+    ) {
+      return { rows: [['']] };
+    }
     const index = cursor++;
     queries.push({ sql, params });
     const fixture = fixtures[index];

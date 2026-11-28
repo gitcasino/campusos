@@ -1,11 +1,12 @@
 // Service layer: student and faculty profiles, own profile.
 // Business rules + authorization + audit chronology (spec.md 5.2/5.3/§3).
 
-import type { Student, Faculty } from '@campusos/db';
+import { sql, type SQL } from 'drizzle-orm';
+import { student, faculty, user, type Student, type Faculty } from '@campusos/db';
 import * as repo from '../repositories/people';
 import * as accountsRepo from '../repositories/accounts';
 import { runAtomicBatch, type AtomicStatement } from '../db/batch';
-import { writeAudit } from '../lib/audit';
+import { auditFromContext, auditInsertStatement } from '../lib/audit';
 import { type ListQuery } from '../lib/pagination';
 import { business, notFound } from '../lib/errors';
 import type { AuthCtx } from '../lib/auth-context';
@@ -31,6 +32,13 @@ export interface StudentPatchInput {
 export async function updateStudent(ctx: AuthCtx, id: string, patch: StudentPatchInput): Promise<Student> {
   const existing = await repo.getStudentById(ctx.db, id);
   if (!existing) throw notFound('Student');
+  const archived = patch.enrollmentStatus === 'archived' && existing.student.enrollmentStatus !== 'archived';
+  const audit = auditFromContext(ctx, {
+    action: archived ? 'student.archived' : 'student.updated',
+    resourceType: 'student',
+    resourceId: id,
+    metadata: { fields: Object.keys(patch) },
+  });
   const updated = await repo.updateStudent(ctx.db, id, {
     firstName: patch.firstName ?? undefined,
     lastName: patch.lastName ?? undefined,
@@ -41,32 +49,21 @@ export async function updateStudent(ctx: AuthCtx, id: string, patch: StudentPatc
     currentSemester: patch.currentSemester,
     admissionYear: patch.admissionYear,
     enrollmentStatus: patch.enrollmentStatus,
-  });
+  }, audit);
   if (!updated) throw notFound('Student');
-  const archived = patch.enrollmentStatus === 'archived' && existing.student.enrollmentStatus !== 'archived';
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: archived ? 'student.archived' : 'student.updated',
-    resourceType: 'student',
-    resourceId: id,
-    requestId: ctx.requestId,
-    metadata: { fields: Object.keys(patch) },
-  });
   return updated;
 }
 
 // Students cannot be physically deleted once academic records reference
 // them; archival (enrollment_status = 'archived') is the supported flow.
 export async function archiveStudent(ctx: AuthCtx, id: string): Promise<void> {
-  const updated = await repo.updateStudent(ctx.db, id, { enrollmentStatus: 'archived' });
-  if (!updated) throw notFound('Student');
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
+  const audit = auditFromContext(ctx, {
     action: 'student.archived',
     resourceType: 'student',
     resourceId: id,
-    requestId: ctx.requestId,
   });
+  const updated = await repo.updateStudent(ctx.db, id, { enrollmentStatus: 'archived' }, audit);
+  if (!updated) throw notFound('Student');
 }
 
 export async function searchStudents(ctx: AuthCtx, query: ListQuery, filter: repo.StudentFilter) {
@@ -103,15 +100,13 @@ export interface FacultyPatchInput {
 }
 
 export async function updateFaculty(ctx: AuthCtx, id: string, patch: FacultyPatchInput): Promise<Faculty> {
-  const updated = await repo.updateFaculty(ctx.db, id, patch);
-  if (!updated) throw notFound('Faculty');
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
+  const audit = auditFromContext(ctx, {
     action: 'faculty.updated',
     resourceType: 'faculty',
     resourceId: id,
-    requestId: ctx.requestId,
   });
+  const updated = await repo.updateFaculty(ctx.db, id, patch, audit);
+  if (!updated) throw notFound('Faculty');
   return updated;
 }
 
@@ -213,31 +208,44 @@ export async function updateOwnProfile(ctx: AuthCtx, userId: string, patch: Prof
   // together or not at all. The Neon HTTP batch is a single server-side
   // transaction, so a failing statement rolls the whole profile update back.
   const statements: AtomicStatement[] = [];
+  const auditGuards: SQL[] = [];
   if (Object.keys(userPatch).length > 0) {
     statements.push(accountsRepo.userProfileUpdateStatement(ctx.db, userId, userPatch));
+    auditGuards.push(sql`
+      exists (select 1 from ${user} where ${user.id} = ${userId} and ${user}."xmin" = pg_current_xact_id()::xid)
+    `);
   }
   if (Object.keys(studentPatch).length > 0 && studentLink) {
     statements.push(
       accountsRepo.studentProfileUpdateStatement(ctx.db, studentLink.id, studentPatch)
     );
+    auditGuards.push(sql`
+      exists (select 1 from ${student} where ${student.id} = ${studentLink.id} and ${student}."xmin" = pg_current_xact_id()::xid)
+    `);
   }
   if (Object.keys(facultyPatch).length > 0 && facultyLink) {
     statements.push(
       accountsRepo.facultyProfileUpdateStatement(ctx.db, facultyLink.id, facultyPatch)
     );
+    auditGuards.push(sql`
+      exists (select 1 from ${faculty} where ${faculty.id} = ${facultyLink.id} and ${faculty}."xmin" = pg_current_xact_id()::xid)
+    `);
   }
   if (statements.length > 0) {
+    statements.push(
+      auditInsertStatement(
+        ctx.db,
+        auditFromContext(ctx, {
+          action: 'profile.updated',
+          resourceType: 'user',
+          resourceId: userId,
+          metadata: { fields: touched },
+        }),
+        sql`(${sql.join(auditGuards, sql` or `)})`
+      )
+    );
     await runAtomicBatch(ctx.db, statements);
   }
-
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'profile.updated',
-    resourceType: 'user',
-    resourceId: userId,
-    requestId: ctx.requestId,
-    metadata: { fields: touched },
-  });
 
   return getOwnProfile(ctx, userId);
 }

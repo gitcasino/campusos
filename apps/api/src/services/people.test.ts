@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Faculty, Student } from '@campusos/db';
 import type { Database } from '../db/client';
 import { runAtomicBatch } from '../db/batch';
-import { writeAudit } from '../lib/audit';
+import { auditFromContext, auditInsertStatement } from '../lib/audit';
 import type { ListQuery } from '../lib/pagination';
 import type { ProfileRow } from '../repositories/accounts';
 import * as accountsRepo from '../repositories/accounts';
@@ -28,7 +28,10 @@ import {
 
 vi.mock('../repositories/people');
 vi.mock('../repositories/accounts');
-vi.mock('../lib/audit');
+vi.mock('../lib/audit', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../lib/audit')>();
+  return { ...actual, auditInsertStatement: vi.fn(() => 'audit-stmt' as never) };
+});
 vi.mock('../db/batch', () => ({ runAtomicBatch: vi.fn() }));
 
 const db = {} as Database;
@@ -143,8 +146,80 @@ function invocationOrder(fn: unknown): number[] {
   return (fn as { mock: { invocationCallOrder: number[] } }).mock.invocationCallOrder;
 }
 
+function guardText(value: unknown): string {
+  const parts: string[] = [];
+  const seen = new WeakSet<object>();
+  const walk = (chunk: unknown): void => {
+    if (typeof chunk === 'string') {
+      parts.push(chunk);
+      return;
+    }
+    if (Array.isArray(chunk)) {
+      chunk.forEach(walk);
+      return;
+    }
+    if (chunk === null || typeof chunk !== 'object' || seen.has(chunk)) return;
+    seen.add(chunk);
+    const record = chunk as { queryChunks?: unknown; value?: unknown; name?: unknown };
+    if (Array.isArray(record.queryChunks)) {
+      record.queryChunks.forEach(walk);
+      return;
+    }
+    if (record.value !== undefined) {
+      walk(record.value);
+      return;
+    }
+    if (typeof record.name === 'string') parts.push(record.name);
+  };
+  walk(value);
+  return parts.join('');
+}
+
+function guardTables(value: unknown): string[] {
+  const tables = new Set<string>();
+  const seen = new WeakSet<object>();
+  const walk = (chunk: unknown): void => {
+    if (chunk === null || typeof chunk !== 'object' || seen.has(chunk)) return;
+    seen.add(chunk);
+    const used = (chunk as { usedTables?: readonly string[] }).usedTables;
+    if (used) used.forEach((table) => tables.add(table));
+    const queryChunks = (chunk as { queryChunks?: unknown }).queryChunks;
+    if (Array.isArray(queryChunks)) queryChunks.forEach(walk);
+  };
+  walk(value);
+  return [...tables].sort();
+}
+
+function expectProfileAudit(
+  fields: string[],
+  userId = 'user-1',
+  expected: { tables: string[]; ids?: string[] } = { tables: ['user'] },
+) {
+  expect(auditInsertStatement).toHaveBeenCalledWith(
+    db,
+    expect.objectContaining({
+      ...auditFromContext({ actorUserId: 'user-1', requestId: 'req-1' }, {
+        action: 'profile.updated',
+        resourceType: 'user',
+        resourceId: userId,
+        metadata: { fields },
+      }),
+    }),
+    expect.anything(),
+  );
+  const calls = vi.mocked(auditInsertStatement).mock.calls;
+  const guard = calls[calls.length - 1]?.[2];
+  expect(guardTables(guard)).toEqual([...expected.tables].sort());
+  const text = guardText(guard);
+  expect(text.match(/pg_current_xact_id\(\)::xid/g) ?? []).toHaveLength(expected.tables.length);
+  for (const id of expected.ids ?? [userId]) {
+    expect(text).toContain(id);
+  }
+}
+
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.mocked(auditInsertStatement).mockReturnValue('audit-stmt' as never);
 });
 
 // Students --------------------------------------------------------------------
@@ -160,7 +235,7 @@ describe('updateStudent', () => {
       message: 'Student not found',
     });
     expect(peopleRepo.updateStudent).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(auditInsertStatement).not.toHaveBeenCalled();
   });
 
   it('rejects NOT_FOUND without auditing when the update matches no row', async () => {
@@ -171,7 +246,7 @@ describe('updateStudent', () => {
       code: 'NOT_FOUND',
       message: 'Student not found',
     });
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(auditInsertStatement).not.toHaveBeenCalled();
   });
 
   it('maps the patch exactly, converts dateOfBirth, and audits the touched fields', async () => {
@@ -195,19 +270,19 @@ describe('updateStudent', () => {
       currentSemester: undefined,
       admissionYear: undefined,
       enrollmentStatus: 'active',
-    });
-    expect(writeAudit).toHaveBeenCalledWith(db, {
+    }, {
       actorUserId: 'user-1',
+      requestId: 'req-1',
+      role: null,
+      outcome: 'success',
       action: 'student.updated',
       resourceType: 'student',
       resourceId: 'stu-1',
-      requestId: 'req-1',
       metadata: { fields: ['firstName', 'phone', 'dateOfBirth', 'enrollmentStatus'] },
     });
     expectSequence(
       vi.mocked(peopleRepo.getStudentById),
       vi.mocked(peopleRepo.updateStudent),
-      vi.mocked(writeAudit),
     );
     expect(updated).toBe(studentRow);
   });
@@ -221,14 +296,12 @@ describe('updateStudent', () => {
 
     await updateStudent(ctx, 'stu-1', { enrollmentStatus: 'archived' });
 
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
-      action: 'student.archived',
-      resourceType: 'student',
-      resourceId: 'stu-1',
-      requestId: 'req-1',
-      metadata: { fields: ['enrollmentStatus'] },
-    });
+    expect(peopleRepo.updateStudent).toHaveBeenCalledWith(
+      db,
+      'stu-1',
+      expect.anything(),
+      expect.objectContaining({ action: 'student.archived' }),
+    );
   });
 
   it('audits student.updated when patching an already-archived student', async () => {
@@ -243,8 +316,10 @@ describe('updateStudent', () => {
 
     await updateStudent(ctx, 'stu-1', { enrollmentStatus: 'archived' });
 
-    expect(writeAudit).toHaveBeenCalledWith(
+    expect(peopleRepo.updateStudent).toHaveBeenCalledWith(
       db,
+      'stu-1',
+      expect.anything(),
       expect.objectContaining({ action: 'student.updated' }),
     );
   });
@@ -254,7 +329,7 @@ describe('updateStudent', () => {
     vi.mocked(peopleRepo.updateStudent).mockRejectedValue(new Error('update failed'));
 
     await expect(updateStudent(ctx, 'stu-1', { firstName: 'X' })).rejects.toThrow('update failed');
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(auditInsertStatement).not.toHaveBeenCalled();
   });
 });
 
@@ -269,15 +344,16 @@ describe('archiveStudent', () => {
 
     expect(peopleRepo.updateStudent).toHaveBeenCalledWith(db, 'stu-1', {
       enrollmentStatus: 'archived',
-    });
-    expect(writeAudit).toHaveBeenCalledWith(db, {
+    }, {
       actorUserId: 'user-1',
+      requestId: 'req-1',
+      role: null,
+      outcome: 'success',
       action: 'student.archived',
       resourceType: 'student',
       resourceId: 'stu-1',
-      requestId: 'req-1',
     });
-    expectSequence(vi.mocked(peopleRepo.updateStudent), vi.mocked(writeAudit));
+    expect(auditInsertStatement).not.toHaveBeenCalled();
   });
 
   it('rejects NOT_FOUND without auditing when no row matches', async () => {
@@ -287,7 +363,7 @@ describe('archiveStudent', () => {
       code: 'NOT_FOUND',
       message: 'Student not found',
     });
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(auditInsertStatement).not.toHaveBeenCalled();
   });
 });
 
@@ -373,15 +449,16 @@ describe('updateFaculty', () => {
     expect(peopleRepo.updateFaculty).toHaveBeenCalledWith(db, 'fac-1', {
       department: 'CS',
       employmentStatus: 'on_leave',
-    });
-    expect(writeAudit).toHaveBeenCalledWith(db, {
+    }, {
       actorUserId: 'user-1',
+      requestId: 'req-1',
+      role: null,
+      outcome: 'success',
       action: 'faculty.updated',
       resourceType: 'faculty',
       resourceId: 'fac-1',
-      requestId: 'req-1',
     });
-    expectSequence(vi.mocked(peopleRepo.updateFaculty), vi.mocked(writeAudit));
+    expect(auditInsertStatement).not.toHaveBeenCalled();
     expect(updated).toBe(facultyRow);
   });
 
@@ -392,7 +469,7 @@ describe('updateFaculty', () => {
       code: 'NOT_FOUND',
       message: 'Faculty not found',
     });
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(auditInsertStatement).not.toHaveBeenCalled();
   });
 
   it('does not audit when the update fails', async () => {
@@ -401,7 +478,7 @@ describe('updateFaculty', () => {
     await expect(updateFaculty(ctx, 'fac-1', { department: 'CS' })).rejects.toThrow(
       'update failed',
     );
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(auditInsertStatement).not.toHaveBeenCalled();
   });
 });
 
@@ -497,7 +574,7 @@ describe('updateOwnProfile', () => {
     });
     expect(accountsRepo.userProfileUpdateStatement).not.toHaveBeenCalled();
     expect(runAtomicBatch).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(auditInsertStatement).not.toHaveBeenCalled();
   });
 
   it('merges the account-row and student-row changes into one batch', async () => {
@@ -528,21 +605,17 @@ describe('updateOwnProfile', () => {
     });
     expect(accountsRepo.facultyProfileUpdateStatement).not.toHaveBeenCalled();
     expect(runAtomicBatch).toHaveBeenCalledTimes(1);
-    expect(runAtomicBatch).toHaveBeenCalledWith(db, ['user-stmt', 'student-stmt']);
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
-      action: 'profile.updated',
-      resourceType: 'user',
-      resourceId: 'user-1',
-      requestId: 'req-1',
-      metadata: { fields: ['name', 'bio', 'phone', 'dateOfBirth'] },
+    expect(runAtomicBatch).toHaveBeenCalledWith(db, ['user-stmt', 'student-stmt', 'audit-stmt']);
+    expectProfileAudit(['name', 'bio', 'phone', 'dateOfBirth'], 'user-1', {
+      tables: ['user', 'student'],
+      ids: ['user-1', 'stu-1'],
     });
     expectOrdered(
       invocationOrder(accountsRepo.getProfileByUserId)[0],
       invocationOrder(accountsRepo.userProfileUpdateStatement)[0],
       invocationOrder(accountsRepo.studentProfileUpdateStatement)[0],
+      invocationOrder(auditInsertStatement)[0],
       invocationOrder(runAtomicBatch)[0],
-      invocationOrder(writeAudit)[0],
       invocationOrder(accountsRepo.getProfileByUserId)[1],
     );
     expect(accountsRepo.getProfileByUserId).toHaveBeenCalledTimes(2);
@@ -565,11 +638,11 @@ describe('updateOwnProfile', () => {
       lastName: 'Hopper',
     });
     expect(accountsRepo.studentProfileUpdateStatement).not.toHaveBeenCalled();
-    expect(runAtomicBatch).toHaveBeenCalledWith(db, ['user-stmt', 'faculty-stmt']);
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { fields: ['name'] } }),
-    );
+    expect(runAtomicBatch).toHaveBeenCalledWith(db, ['user-stmt', 'faculty-stmt', 'audit-stmt']);
+    expectProfileAudit(['name'], 'user-2', {
+      tables: ['user', 'faculty'],
+      ids: ['user-2', 'fac-1'],
+    });
   });
 
   it('keeps the auth display name in sync for profiles with no student/faculty link (admin)', async () => {
@@ -584,11 +657,8 @@ describe('updateOwnProfile', () => {
     });
     expect(accountsRepo.studentProfileUpdateStatement).not.toHaveBeenCalled();
     expect(accountsRepo.facultyProfileUpdateStatement).not.toHaveBeenCalled();
-    expect(runAtomicBatch).toHaveBeenCalledWith(db, ['user-stmt']);
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { fields: ['name'] } }),
-    );
+    expect(runAtomicBatch).toHaveBeenCalledWith(db, ['user-stmt', 'audit-stmt']);
+    expectProfileAudit(['name'], 'user-9');
   });
 
   it('derives the last name from the remaining display-name words when only firstName is patched without a link', async () => {
@@ -601,10 +671,7 @@ describe('updateOwnProfile', () => {
     expect(accountsRepo.userProfileUpdateStatement).toHaveBeenCalledWith(db, 'user-9', {
       name: 'Augusta Byron',
     });
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { fields: ['name'] } }),
-    );
+    expectProfileAudit(['name'], 'user-9');
   });
 
   it('writes only trimmed bio when no name fields are patched', async () => {
@@ -617,11 +684,8 @@ describe('updateOwnProfile', () => {
     expect(accountsRepo.userProfileUpdateStatement).toHaveBeenCalledWith(db, 'user-1', { bio: 'hi' });
     expect(accountsRepo.studentProfileUpdateStatement).not.toHaveBeenCalled();
     expect(accountsRepo.facultyProfileUpdateStatement).not.toHaveBeenCalled();
-    expect(runAtomicBatch).toHaveBeenCalledWith(db, ['user-stmt']);
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { fields: ['bio'] } }),
-    );
+    expect(runAtomicBatch).toHaveBeenCalledWith(db, ['user-stmt', 'audit-stmt']);
+    expectProfileAudit(['bio']);
   });
 
   it('clears the student phone with an empty string (|| null semantics)', async () => {
@@ -634,11 +698,8 @@ describe('updateOwnProfile', () => {
       phone: null,
     });
     expect(accountsRepo.userProfileUpdateStatement).not.toHaveBeenCalled();
-    expect(runAtomicBatch).toHaveBeenCalledWith(db, ['student-stmt']);
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { fields: ['phone'] } }),
-    );
+    expect(runAtomicBatch).toHaveBeenCalledWith(db, ['student-stmt', 'audit-stmt']);
+    expectProfileAudit(['phone'], 'user-1', { tables: ['student'], ids: ['stu-1'] });
   });
 
   it('routes phone to the faculty row', async () => {
@@ -651,11 +712,8 @@ describe('updateOwnProfile', () => {
       phone: '555',
     });
     expect(accountsRepo.studentProfileUpdateStatement).not.toHaveBeenCalled();
-    expect(runAtomicBatch).toHaveBeenCalledWith(db, ['faculty-stmt']);
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { fields: ['phone'] } }),
-    );
+    expect(runAtomicBatch).toHaveBeenCalledWith(db, ['faculty-stmt', 'audit-stmt']);
+    expectProfileAudit(['phone'], 'user-2', { tables: ['faculty'], ids: ['fac-1'] });
   });
 
   it('clears an empty faculty phone to null on the faculty row', async () => {
@@ -667,10 +725,7 @@ describe('updateOwnProfile', () => {
     expect(accountsRepo.facultyProfileUpdateStatement).toHaveBeenCalledWith(db, 'fac-1', {
       phone: null,
     });
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { fields: ['phone'] } }),
-    );
+    expectProfileAudit(['phone'], 'user-2', { tables: ['faculty'], ids: ['fac-1'] });
   });
 
   it('falls back to the account-level phone row when no profile link exists', async () => {
@@ -684,11 +739,8 @@ describe('updateOwnProfile', () => {
     });
     expect(accountsRepo.studentProfileUpdateStatement).not.toHaveBeenCalled();
     expect(accountsRepo.facultyProfileUpdateStatement).not.toHaveBeenCalled();
-    expect(runAtomicBatch).toHaveBeenCalledWith(db, ['user-stmt']);
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { fields: ['phone'] } }),
-    );
+    expect(runAtomicBatch).toHaveBeenCalledWith(db, ['user-stmt', 'audit-stmt']);
+    expectProfileAudit(['phone'], 'user-9');
   });
 
   it('clears an empty account-level phone to null when no profile link exists', async () => {
@@ -700,10 +752,7 @@ describe('updateOwnProfile', () => {
     expect(accountsRepo.userProfileUpdateStatement).toHaveBeenCalledWith(db, 'user-9', {
       phone: null,
     });
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { fields: ['phone'] } }),
-    );
+    expectProfileAudit(['phone'], 'user-9');
   });
 
   it('clears dateOfBirth with an empty string', async () => {
@@ -715,10 +764,7 @@ describe('updateOwnProfile', () => {
     expect(accountsRepo.studentProfileUpdateStatement).toHaveBeenCalledWith(db, 'stu-1', {
       dateOfBirth: null,
     });
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { fields: ['dateOfBirth'] } }),
-    );
+    expectProfileAudit(['dateOfBirth'], 'user-1', { tables: ['student'], ids: ['stu-1'] });
   });
 
   it('fails NOT_APPLICABLE for dateOfBirth on a faculty profile before any write', async () => {
@@ -735,11 +781,11 @@ describe('updateOwnProfile', () => {
     expect(accountsRepo.userProfileUpdateStatement).not.toHaveBeenCalled();
     expect(accountsRepo.facultyProfileUpdateStatement).not.toHaveBeenCalled();
     expect(runAtomicBatch).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(auditInsertStatement).not.toHaveBeenCalled();
     expect(accountsRepo.getProfileByUserId).toHaveBeenCalledTimes(1);
   });
 
-  it('audits an empty fields list when the patch touches nothing', async () => {
+  it('writes no audit when the patch touches nothing', async () => {
     const p = profileRow();
     vi.mocked(accountsRepo.getProfileByUserId).mockResolvedValue(p);
 
@@ -748,28 +794,18 @@ describe('updateOwnProfile', () => {
     expect(accountsRepo.userProfileUpdateStatement).not.toHaveBeenCalled();
     expect(accountsRepo.studentProfileUpdateStatement).not.toHaveBeenCalled();
     expect(runAtomicBatch).not.toHaveBeenCalled();
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
-      action: 'profile.updated',
-      resourceType: 'user',
-      resourceId: 'user-1',
-      requestId: 'req-1',
-      metadata: { fields: [] },
-    });
-    expectOrdered(
-      invocationOrder(accountsRepo.getProfileByUserId)[0],
-      invocationOrder(writeAudit)[0],
-      invocationOrder(accountsRepo.getProfileByUserId)[1],
-    );
+    expect(auditInsertStatement).not.toHaveBeenCalled();
+    expect(accountsRepo.getProfileByUserId).toHaveBeenCalledTimes(2);
     expect(result).toEqual({ ...p, phone: null });
   });
 
-  it('propagates a failed batch without auditing', async () => {
+  it('propagates a failed batch without a separate audit write', async () => {
     vi.mocked(accountsRepo.getProfileByUserId).mockResolvedValue(profileRow());
     vi.mocked(accountsRepo.userProfileUpdateStatement).mockReturnValue('user-stmt' as never);
     vi.mocked(runAtomicBatch).mockRejectedValue(new Error('batch failed'));
 
     await expect(updateOwnProfile(ctx, 'user-1', { bio: 'hi' })).rejects.toThrow('batch failed');
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(auditInsertStatement).toHaveBeenCalledTimes(1);
+    expect(runAtomicBatch).toHaveBeenCalledWith(db, ['user-stmt', 'audit-stmt']);
   });
 });

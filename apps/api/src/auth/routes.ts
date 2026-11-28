@@ -6,15 +6,17 @@ import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import { isAPIError } from 'better-auth/api';
 import { getCookies } from 'better-auth/cookies';
-import type { Auth, Session, User } from './config';
+import type { Auth, Session, SessionResolution, User } from './config';
 import { authMiddleware, forwardAuthCookies, requireAuth, requireRole } from './middleware';
 import { createRateLimiter } from '../lib/rateLimit';
+import { writeBestEffortAudit } from '../lib/audit';
 import { logInfo, logWarn, errorSummary } from '../lib/log';
 import type { Database } from '../db/client';
 
 type AuthVariables = {
   user?: User;
   session?: Session;
+  sessionResolution?: SessionResolution;
   requestId: string;
   db?: Database;
 };
@@ -87,13 +89,13 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
         const { getUserByEmail } = await import('../repositories/people');
         const account = await getUserByEmail(db, email);
         if (account?.disabledAt) {
-          await audit(db, {
+          await writeBestEffortAudit(db, {
             actorUserId: account.id,
             action: 'auth.failure',
             resourceType: 'user',
             resourceId: account.id,
             requestId,
-            metadata: { reason: 'account_disabled', email },
+            metadata: { reason: 'account_disabled' },
           });
           return c.json(
             {
@@ -129,7 +131,13 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
 
         const data = result.response;
         if (!data?.user) {
-          await audit(db, { actorUserId: null, action: 'auth.failure', resourceType: 'user', requestId, metadata: { email } });
+          await writeBestEffortAudit(db, {
+            actorUserId: null,
+            action: 'auth.failure',
+            resourceType: 'user',
+            requestId,
+            metadata: { reason: 'invalid_credentials' },
+          });
           return c.json(
             {
               error: {
@@ -143,7 +151,7 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
         }
 
         forwardAuthCookies(c, result.headers);
-        await audit(db, {
+        await writeBestEffortAudit(db, {
           actorUserId: data.user.id,
           action: 'user.login',
           resourceType: 'user',
@@ -158,12 +166,12 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
       } catch (err) {
         // Better Auth throws on invalid credentials; map to the stable
         // INVALID_CREDENTIALS contract instead of an opaque 500.
-        await audit(db, {
+        await writeBestEffortAudit(db, {
           actorUserId: null,
           action: 'auth.failure',
           resourceType: 'user',
           requestId,
-          metadata: { email },
+          metadata: { reason: 'invalid_credentials' },
         });
         logWarn('auth.login_failed', { requestId, ...errorSummary(err) });
         return c.json(
@@ -208,6 +216,13 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
       // Clearing cookies arrives on the signOut response headers.
       if (result?.headers) forwardAuthCookies(c, result.headers);
 
+      await writeBestEffortAudit(db, {
+        actorUserId: session.userId,
+        action: 'session.logout',
+        resourceType: 'session',
+        resourceId: session.id,
+        requestId,
+      });
       logInfo('auth.logout', { requestId, userId });
 
       return c.json({
@@ -276,7 +291,7 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
 
         forwardAuthCookies(c, result.headers);
 
-        await audit(db, {
+        await writeBestEffortAudit(db, {
           actorUserId: user.id,
           action: 'user.password_changed',
           resourceType: 'user',
@@ -295,6 +310,14 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
           providerCode === 'INVALID_PASSWORD' ||
           providerCode === 'CREDENTIAL_ACCOUNT_NOT_FOUND'
         ) {
+          await writeBestEffortAudit(db, {
+            actorUserId: user.id,
+            action: 'user.password_change_failed',
+            resourceType: 'user',
+            resourceId: user.id,
+            requestId,
+            metadata: { reason: 'invalid_current_password' },
+          });
           logWarn('auth.password_change_rejected', {
             requestId,
             userId: user.id,
@@ -316,6 +339,14 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
           providerCode === 'PASSWORD_TOO_SHORT' ||
           providerCode === 'PASSWORD_TOO_LONG'
         ) {
+          await writeBestEffortAudit(db, {
+            actorUserId: user.id,
+            action: 'user.password_change_failed',
+            resourceType: 'user',
+            resourceId: user.id,
+            requestId,
+            metadata: { reason: 'invalid_new_password' },
+          });
           logWarn('auth.password_change_rejected', {
             requestId,
             userId: user.id,
@@ -337,6 +368,14 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
           providerCode === 'SESSION_EXPIRED' ||
           providerCode === 'SESSION_NOT_FRESH'
         ) {
+          await writeBestEffortAudit(db, {
+            actorUserId: user.id,
+            action: 'user.password_change_failed',
+            resourceType: 'user',
+            resourceId: user.id,
+            requestId,
+            metadata: { reason: 'session_expired' },
+          });
           logWarn('auth.password_change_rejected', {
             requestId,
             userId: user.id,
@@ -357,6 +396,14 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
         // Provider/DB outages and session-rotation failures are not credential
         // errors. Better Auth runs the password/session rotation in a
         // transaction, so a failure here must not be reported as success.
+        await writeBestEffortAudit(db, {
+          actorUserId: user.id,
+          action: 'user.password_change_failed',
+          resourceType: 'user',
+          resourceId: user.id,
+          requestId,
+          metadata: { reason: providerCode ?? 'provider_unavailable' },
+        });
         logWarn('auth.password_change_failed', {
           requestId,
           userId: user.id,
@@ -431,6 +478,13 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
         // Fall back to removing the row directly below.
       }
       await deleteSessionById(db, id);
+      await writeBestEffortAudit(db, {
+        actorUserId: user.id,
+        action: 'session.revoked',
+        resourceType: 'session',
+        resourceId: id,
+        requestId,
+      });
       logInfo('auth.session_revoked', { requestId, userId: user.id, sessionId: id });
       return c.json({ message: 'Session revoked' });
     }
@@ -478,7 +532,7 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
         );
       }
 
-      await audit(db, {
+      await writeBestEffortAudit(db, {
         actorUserId: actor.id,
         action: 'session.revoked',
         resourceType: 'session',
@@ -582,27 +636,6 @@ function toPublicSession(session: Session) {
   };
 }
 
-// Audit helper: never blocks or fails the auth flow (spec.md §8).
-async function audit(
-  db: Database | undefined,
-  input: {
-    actorUserId: string | null;
-    action: string;
-    resourceType: string;
-    resourceId?: string | null;
-    requestId?: string | null;
-    metadata?: Record<string, unknown>;
-  }
-): Promise<void> {
-  if (!db) return;
-  try {
-    const { writeAudit } = await import('../lib/audit');
-    await writeAudit(db, input);
-  } catch (err) {
-    logWarn('audit.write_failed', { action: input.action, ...errorSummary(err) });
-  }
-}
-
 function providerErrorCode(err: unknown): string | undefined {
   if (!isAPIError(err)) return undefined;
   const body = (err as { body?: { code?: unknown } }).body;
@@ -643,13 +676,23 @@ function clearAuthCookies(c: { header: (_name: string, _value: string, _options?
 // Validation schemas (defined at bottom to avoid forward reference issues)
 
 const loginSchema = z.object({
-  email: z.string().email('Invalid email address'),
-  password: z.string().min(8, 'Password must be at least 8 characters'),
+  email: z
+    .string()
+    .trim()
+    .email('Invalid email address')
+    .transform((email) => email.toLowerCase()),
+  password: z
+    .string()
+    .min(8, 'Password must be at least 8 characters')
+    .max(128, 'Password must be at most 128 characters'),
 });
 
 const changePasswordSchema = z.object({
   currentPassword: z.string().min(1, 'Current password is required'),
-  newPassword: z.string().min(8, 'New password must be at least 8 characters'),
+  newPassword: z
+    .string()
+    .min(8, 'New password must be at least 8 characters')
+    .max(128, 'Password must be at most 128 characters'),
 });
 
 const adminSessionListQuerySchema = z.object({

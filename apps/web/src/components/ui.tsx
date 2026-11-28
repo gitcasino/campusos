@@ -194,7 +194,11 @@ export function SearchInput({ value, onChange, placeholder = 'Search…' }: { va
 
 export function LoadingBar({ show }: { show: boolean }) {
   if (!show) return null;
-  return <div className="loading-bar" aria-hidden="true" />;
+  return (
+    <div className="loading-bar" role="status" aria-live="polite">
+      <span className="sr-only">Loading…</span>
+    </div>
+  );
 }
 
 export function ErrorBanner({ message, onDismiss }: { message: string; onDismiss?: () => void }) {

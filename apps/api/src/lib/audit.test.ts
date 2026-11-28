@@ -1,19 +1,22 @@
-// Unit tests for audit log persistence (spec.md section 6). The mock sits
-// on the drizzle insert boundary (db.insert(...).values(...)); writeAudit
-// itself runs unchanged, including its failure handling.
-
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MockInstance } from 'vitest';
 import { auditEvent } from '@campusos/db';
 import type { Database } from '../db/client';
-import { writeAudit, type AuditInput } from './audit';
+import {
+  AuditPersistenceError,
+  AuditValidationError,
+  auditFromContext,
+  prepareAuditEvent,
+  writeAudit,
+  writeBestEffortAudit,
+  type AuditInput,
+} from './audit';
 
 interface InsertCall {
   table: unknown;
   row: Record<string, unknown>;
 }
 
-/** Chainable stub for the drizzle insert builder writeAudit chains on. */
 function makeDb(failWith?: Error): { db: Database; inserts: InsertCall[] } {
   const inserts: InsertCall[] = [];
   const db = {
@@ -40,104 +43,135 @@ function input(overrides: Partial<AuditInput> = {}): AuditInput {
   };
 }
 
-let consoleError: MockInstance;
+let warn: MockInstance;
 
 beforeEach(() => {
-  consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('successful persistence', () => {
-  it('inserts the actor user id into the audit_event table', async () => {
-    const { db, inserts } = makeDb();
-    await writeAudit(db, input());
-    expect(inserts).toHaveLength(1);
-    expect(inserts[0].table).toBe(auditEvent);
-    expect(inserts[0].row.actorUserId).toBe('user-42');
+describe('prepareAuditEvent', () => {
+  it('produces a deterministic id for the same request and event', () => {
+    const first = prepareAuditEvent(input());
+    const second = prepareAuditEvent(input());
+    expect(first.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(second.id).toBe(first.id);
   });
 
-  it('persists the action and resource type', async () => {
-    const { db, inserts } = makeDb();
-    await writeAudit(db, input());
-    expect(inserts[0].row.action).toBe('student.create');
-    expect(inserts[0].row.resourceType).toBe('student');
+  it('changes the id when the request id changes', () => {
+    expect(prepareAuditEvent(input()).id).not.toBe(prepareAuditEvent(input({ requestId: 'req-2' })).id);
   });
 
-  it('persists the resource id', async () => {
-    const { db, inserts } = makeDb();
-    await writeAudit(db, input({ resourceId: 'stu-99' }));
-    expect(inserts[0].row.resourceId).toBe('stu-99');
+  it('uses a random id when no request id is present', () => {
+    const first = prepareAuditEvent(input({ requestId: null }));
+    const second = prepareAuditEvent(input({ requestId: null }));
+    expect(first.id).not.toBe(second.id);
   });
 
-  it('persists the request id', async () => {
-    const { db, inserts } = makeDb();
-    await writeAudit(db, input({ requestId: 'req-99' }));
-    expect(inserts[0].row.requestId).toBe('req-99');
+  it('defaults missing resource and request ids to null', () => {
+    const event = prepareAuditEvent(input({ resourceId: undefined, requestId: undefined }));
+    expect(event.resourceId).toBeNull();
+    expect(event.requestId).toBeNull();
   });
 
-  it('defaults a missing resource id and request id to null', async () => {
-    const { db, inserts } = makeDb();
-    await writeAudit(db, input({ resourceId: undefined, requestId: undefined }));
-    expect(inserts[0].row.resourceId).toBeNull();
-    expect(inserts[0].row.requestId).toBeNull();
+  it('drops sensitive metadata keys and redacts email-like values', () => {
+    const event = prepareAuditEvent(input({
+      metadata: {
+        password: 'hunter2-not-a-real-secret',
+        token: 'secret-token',
+        email: 'student@example.edu',
+        reason: 'invalid_credentials',
+        note: 'person@example.edu',
+      },
+    }));
+    expect(event.metadata).toEqual({
+      reason: 'invalid_credentials',
+      note: '[redacted]',
+    });
   });
 
-  it('defaults missing metadata to null', async () => {
-    const { db, inserts } = makeDb();
-    await writeAudit(db, input({ metadata: undefined }));
-    expect(inserts[0].row.metadata).toBeNull();
+  it('caps oversized metadata', () => {
+    const event = prepareAuditEvent(input({
+      metadata: {
+        values: Array.from({ length: 100 }, (_, index) => `item-${index}`),
+      },
+    }));
+    expect(JSON.stringify(event.metadata)).toContain('more items');
+    expect(JSON.stringify(event.metadata).length).toBeLessThan(4096);
   });
 
-  it('preserves supplied metadata by reference', async () => {
-    const { db, inserts } = makeDb();
-    const metadata = { ip: '10.0.0.1', attempts: 2 };
-    await writeAudit(db, input({ metadata }));
-    expect(inserts[0].row.metadata).toBe(metadata);
+  it('rejects invalid actions and resource types', () => {
+    expect(() => prepareAuditEvent(input({ action: 'BAD ACTION' }))).toThrow(AuditValidationError);
+    expect(() => prepareAuditEvent(input({ resourceType: 'bad-type' }))).toThrow(AuditValidationError);
   });
 
-  it('supports a null actor user id', async () => {
-    const { db, inserts } = makeDb();
-    await writeAudit(db, input({ actorUserId: null }));
-    expect(inserts[0].row.actorUserId).toBeNull();
+  it('rejects control characters in identifiers', () => {
+    expect(() => prepareAuditEvent(input({ resourceId: 'bad\nid' }))).toThrow(AuditValidationError);
   });
 
-  it('resolves without logging on success', async () => {
-    const { db } = makeDb();
-    await expect(writeAudit(db, input())).resolves.toBeUndefined();
-    expect(consoleError).not.toHaveBeenCalled();
+  it('builds audit input from an auth context with role and outcome', () => {
+    const built = auditFromContext(
+      { actorUserId: 'user-1', requestId: 'req-7', role: 'admin' },
+      { action: 'fee.updated', resourceType: 'fee_record', resourceId: 'fee-1' }
+    );
+    expect(built).toMatchObject({
+      actorUserId: 'user-1',
+      requestId: 'req-7',
+      role: 'admin',
+      outcome: 'success',
+      action: 'fee.updated',
+    });
   });
 });
 
-describe('failure handling', () => {
-  it('catches a database insertion failure without propagating it', async () => {
-    const { db } = makeDb(new Error('insert failed'));
-    await expect(writeAudit(db, input())).resolves.toBeUndefined();
-  });
-
-  it('logs the audit failure message through console.error', async () => {
-    const { db } = makeDb(new Error('insert failed'));
+describe('writeAudit', () => {
+  it('inserts the prepared event into the audit_event table', async () => {
+    const { db, inserts } = makeDb();
+    const event = prepareAuditEvent(input());
     await writeAudit(db, input());
-    expect(consoleError).toHaveBeenCalledTimes(1);
-    expect(consoleError.mock.calls[0][0]).toBe('[audit] failed to record event');
+    expect(inserts).toHaveLength(1);
+    expect(inserts[0].table).toBe(auditEvent);
+    expect(inserts[0].row).toEqual(event);
   });
 
-  it('passes the action and the original error to the logger', async () => {
-    const failure = new Error('insert failed');
-    const { db } = makeDb(failure);
-    await writeAudit(db, input({ action: 'fee.waive' }));
-    const payload = consoleError.mock.calls[0][1] as { action: string; err: unknown };
-    expect(payload.action).toBe('fee.waive');
-    expect(payload.err).toBe(failure);
+  it('throws an opaque error when persistence fails', async () => {
+    const { db } = makeDb(new Error('insert failed with secret detail'));
+    await expect(writeAudit(db, input({ metadata: { password: 'hunter2' } }))).rejects.toThrow(AuditPersistenceError);
   });
 
-  it('never serialises metadata into the failure log', async () => {
+  it('logs a structured failure without metadata', async () => {
     const { db } = makeDb(new Error('insert failed'));
-    await writeAudit(db, input({ metadata: { password: 'hunter2-not-a-real-secret' } }));
-    const payload = consoleError.mock.calls[0][1] as Record<string, unknown>;
-    expect(Object.keys(payload).sort()).toEqual(['action', 'err']);
-    expect(JSON.stringify(consoleError.mock.calls)).not.toContain('hunter2-not-a-real-secret');
+    await expect(writeAudit(db, input({ metadata: { password: 'hunter2' } }))).rejects.toThrow();
+    expect(warn).toHaveBeenCalledTimes(1);
+    const line = String(warn.mock.calls[0][0]);
+    const payload = JSON.parse(line) as Record<string, unknown>;
+    expect(payload).toMatchObject({
+      level: 'warn',
+      event: 'audit.write_failed',
+      action: 'student.create',
+      requestId: 'req-1',
+    });
+    expect(line).not.toContain('hunter2');
+  });
+});
+
+describe('writeBestEffortAudit', () => {
+  it('returns true when the event is persisted', async () => {
+    const { db } = makeDb();
+    await expect(writeBestEffortAudit(db, input())).resolves.toBe(true);
+  });
+
+  it('logs and returns false when persistence fails', async () => {
+    const { db } = makeDb(new Error('insert failed'));
+    await expect(writeBestEffortAudit(db, input())).resolves.toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns false without logging when no database is available', async () => {
+    await expect(writeBestEffortAudit(undefined, input())).resolves.toBe(false);
+    expect(warn).not.toHaveBeenCalled();
   });
 });

@@ -4,10 +4,12 @@ import { and, asc, desc, eq, inArray, sql, type SQL } from 'drizzle-orm';
 import { result, note, assignment, submission, subject, student, course, user, subjectOffering } from '@campusos/db';
 import type { Database } from '../db/client';
 import { runAtomicBatch, type AtomicStatement } from '../db/batch';
+import { auditInsertStatement, type AuditInput } from '../lib/audit';
 import {
-  assignmentLockStatement,
-  noteLockStatement,
+  advisoryKey,
   offeringLockStatement,
+  resourceLockStatement,
+  resourceLockStatements,
 } from '../db/offeringLock';
 import { type ListQuery, offsetFor } from '../lib/pagination';
 
@@ -42,8 +44,6 @@ export interface ResultAtomicPatch {
   publicationState?: ResultPublicationState;
   publishedAt?: Date | null;
 }
-
-export const RESULT_LOCK_KEY = 0x52657375;
 
 export async function listResults(
   db: Database,
@@ -198,10 +198,6 @@ function resultCandidateRef(alias: SQL) {
   };
 }
 
-export function resultLockStatement(db: Database): AtomicStatement {
-  return db.execute(sql`select pg_advisory_xact_lock(${RESULT_LOCK_KEY})`);
-}
-
 export function resultInsertStatement(db: Database, values: ResultAtomicInsert): AtomicStatement {
   const id = cast(values.id, 'uuid');
   const studentId = cast(values.studentId, 'uuid');
@@ -272,36 +268,72 @@ export function resultArchiveStatement(db: Database, id: string): AtomicStatemen
   `);
 }
 
-async function runResultWrite(db: Database, write: AtomicStatement, readBackId?: string): Promise<ResultRow | null> {
-  const statements: AtomicStatement[] = [offeringLockStatement(db), resultLockStatement(db), write];
+async function runResultWrite(
+  db: Database,
+  write: AtomicStatement,
+  lockKey: number,
+  readBackId?: string,
+  auditStatement?: AtomicStatement
+): Promise<ResultRow | null> {
+  const statements: AtomicStatement[] = [offeringLockStatement(db), resourceLockStatement(db, lockKey), write];
   if (readBackId) {
     statements.push(db.select().from(result).where(eq(result.id, readBackId)).limit(1));
   }
+  if (auditStatement) statements.push(auditStatement);
   const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement, ...AtomicStatement[]]);
   if (rowsFrom(results[2]).length === 0) return null;
   if (!readBackId) return null;
   return (rowsFrom(results[3])[0] as ResultRow | undefined) ?? null;
 }
 
-export async function createResultAtomically(db: Database, values: ResultAtomicInsert) {
-  return runResultWrite(db, resultInsertStatement(db, values), values.id);
+export async function createResultAtomically(db: Database, values: ResultAtomicInsert, audit?: AuditInput) {
+  const auditStatement = audit
+    ? auditInsertStatement(db, audit, sql`exists (select 1 from ${result} where ${result.id} = ${cast(values.id, 'uuid')} and ${result}."xmin" = pg_current_xact_id()::xid)`)
+    : undefined;
+  return runResultWrite(
+    db,
+    resultInsertStatement(db, values),
+    advisoryKey('result', values.studentId, values.subjectId, values.assessmentType),
+    values.id,
+    auditStatement
+  );
 }
 
-export async function updateResultAtomically(db: Database, id: string, patch: ResultAtomicPatch) {
-  return runResultWrite(db, resultUpdateStatement(db, id, patch), id);
+export async function updateResultAtomically(db: Database, id: string, patch: ResultAtomicPatch, audit?: AuditInput) {
+  const stateGuard = patch.publicationState
+    ? sql`and ${result.publicationState} = ${cast(patch.publicationState, 'publication_state')}`
+    : sql.empty();
+  const auditStatement = audit
+    ? auditInsertStatement(db, audit, sql`exists (select 1 from ${result} where ${result.id} = ${cast(id, 'uuid')} and ${result}."xmin" = pg_current_xact_id()::xid) ${stateGuard}`)
+    : undefined;
+  return runResultWrite(db, resultUpdateStatement(db, id, patch), advisoryKey('result-id', id), id, auditStatement);
 }
 
-export async function deleteResultAtomically(db: Database, id: string) {
-  const results = await runAtomicBatch(db, [
+export async function deleteResultAtomically(db: Database, id: string, audit?: AuditInput) {
+  const statements: AtomicStatement[] = [
     offeringLockStatement(db),
-    resultLockStatement(db),
+    resourceLockStatement(db, advisoryKey('result-id', id)),
     resultDeleteStatement(db, id),
-  ] as [AtomicStatement, AtomicStatement, AtomicStatement]);
+  ];
+  if (audit) {
+    statements.push(auditInsertStatement(db, audit, sql`not exists (select 1 from ${result} where ${result.id} = ${cast(id, 'uuid')})`));
+  }
+  const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement, AtomicStatement]);
   return rowsFrom(results[2]).length > 0;
 }
 
-export async function archiveResultAtomically(db: Database, id: string) {
-  return runResultWrite(db, resultArchiveStatement(db, id), id);
+export async function archiveResultAtomically(db: Database, id: string, audit?: AuditInput) {
+  const auditStatement = audit
+    ? auditInsertStatement(db, audit, sql`
+        exists (
+          select 1 from ${result} as archived_result
+          where archived_result."id" = ${cast(id, 'uuid')}
+            and archived_result."publication_state" = 'archived'
+            and archived_result."xmin" = pg_current_xact_id()::xid
+        )
+      `)
+    : undefined;
+  return runResultWrite(db, resultArchiveStatement(db, id), advisoryKey('result-id', id), id, auditStatement);
 }
 
 // Notes ----------------------------------------------------------------------
@@ -341,7 +373,6 @@ export async function listNotes(
   const [{ count }] = await db
     .select({ count: sql<string>`count(*)` })
     .from(note)
-    .innerJoin(course, eq(course.id, note.courseId))
     .where(where);
   return {
     rows: rows.map((r) => ({ ...r.row, subjectCode: r.subjectCode, subjectName: r.subjectName, courseCode: r.courseCode, authorName: r.authorName })),
@@ -390,16 +421,22 @@ async function runOfferingDependentWrite(
   db: Database,
   write: AtomicStatement,
   readBack: AtomicStatement,
-  lifecycleLock: AtomicStatement
+  narrowLocks: AtomicStatement[],
+  auditStatement?: AtomicStatement
 ): Promise<unknown | null> {
-  const results = await runAtomicBatch(db, [
-    offeringLockStatement(db),
-    lifecycleLock,
-    write,
-    readBack,
-  ] as [AtomicStatement, AtomicStatement, AtomicStatement, AtomicStatement]);
-  if (rowsFrom(results[2]).length === 0) return null;
-  return rowsFrom(results[3])[0] ?? null;
+  const statements: AtomicStatement[] = [offeringLockStatement(db), ...narrowLocks, write, readBack];
+  if (auditStatement) statements.push(auditStatement);
+  const results = await runAtomicBatch(db, statements as [
+    AtomicStatement,
+    AtomicStatement,
+    AtomicStatement,
+    AtomicStatement,
+    ...AtomicStatement[],
+  ]);
+  const writeIndex = 1 + narrowLocks.length;
+  const readBackIndex = writeIndex + 1;
+  if (rowsFrom(results[writeIndex]).length === 0) return null;
+  return rowsFrom(results[readBackIndex])[0] ?? null;
 }
 
 export interface NoteAtomicInsert extends OfferingTuple {
@@ -484,40 +521,76 @@ function noteArchiveStatement(db: Database, id: string, subjectId: string): Atom
   `);
 }
 
-export async function createNoteAtomically(db: Database, values: NoteAtomicInsert) {
+export async function createNoteAtomically(db: Database, values: NoteAtomicInsert, audit?: AuditInput) {
+  const auditStatement = audit
+    ? auditInsertStatement(db, audit, sql`exists (select 1 from ${note} where ${note.id} = ${cast(values.id, 'uuid')} and ${note}."xmin" = pg_current_xact_id()::xid)`)
+    : undefined;
   return runOfferingDependentWrite(
     db,
     noteInsertStatement(db, values),
     db.select().from(note).where(eq(note.id, values.id)).limit(1),
-    noteLockStatement(db)
+    resourceLockStatements(db, [
+      advisoryKey('note', values.courseId, values.subjectId, String(values.semester)),
+      advisoryKey('note-id', values.id),
+    ]),
+    auditStatement
   ) as Promise<NoteRow | null>;
 }
 
-export async function updateNoteAtomically(db: Database, id: string, values: NoteAtomicPatch) {
+export async function updateNoteAtomically(db: Database, id: string, values: NoteAtomicPatch, audit?: AuditInput) {
+  const auditStatement = audit
+    ? auditInsertStatement(db, audit, sql`
+        exists (
+          select 1 from ${note}
+          where ${note.id} = ${cast(id, 'uuid')}
+            and ${note}."xmin" = pg_current_xact_id()::xid
+            and ${note.publicationState} = ${cast(values.publicationState, 'publication_state')}
+        )
+      `)
+    : undefined;
   return runOfferingDependentWrite(
     db,
     noteUpdateStatement(db, id, values),
     db.select().from(note).where(eq(note.id, id)).limit(1),
-    noteLockStatement(db)
+    resourceLockStatements(db, [
+      advisoryKey('note', values.courseId, values.subjectId, String(values.semester)),
+      advisoryKey('note-id', id),
+    ]),
+    auditStatement
   ) as Promise<NoteRow | null>;
 }
 
-export async function deleteNoteAtomically(db: Database, id: string, subjectId: string) {
+export async function deleteNoteAtomically(db: Database, id: string, subjectId: string, audit?: AuditInput) {
+  const auditStatement = audit
+    ? auditInsertStatement(db, audit, sql`not exists (select 1 from ${note} where ${note.id} = ${cast(id, 'uuid')})`)
+    : undefined;
   return runOfferingDependentWrite(
     db,
     noteDeleteStatement(db, id, subjectId),
     db.select({ id: sql<string>`candidate."id"` })
       .from(sql`(select ${cast(id, 'uuid')} as "id") as candidate`),
-    noteLockStatement(db)
+    [resourceLockStatement(db, advisoryKey('note-id', id))],
+    auditStatement
   ) as Promise<NoteRow | null>;
 }
 
-export async function archiveNoteAtomically(db: Database, id: string, subjectId: string) {
+export async function archiveNoteAtomically(db: Database, id: string, subjectId: string, audit?: AuditInput) {
+  const auditStatement = audit
+    ? auditInsertStatement(db, audit, sql`
+        exists (
+          select 1 from ${note} as archived_note
+          where archived_note."id" = ${cast(id, 'uuid')}
+            and archived_note."publication_state" = 'archived'
+            and archived_note."xmin" = pg_current_xact_id()::xid
+        )
+      `)
+    : undefined;
   return runOfferingDependentWrite(
     db,
     noteArchiveStatement(db, id, subjectId),
     db.select().from(note).where(eq(note.id, id)).limit(1),
-    noteLockStatement(db)
+    [resourceLockStatement(db, advisoryKey('note-id', id))],
+    auditStatement
   ) as Promise<NoteRow | null>;
 }
 
@@ -677,21 +750,42 @@ function assignmentArchiveStatement(db: Database, id: string, subjectId: string)
   `);
 }
 
-export async function createAssignmentAtomically(db: Database, values: AssignmentAtomicInsert) {
+export async function createAssignmentAtomically(db: Database, values: AssignmentAtomicInsert, audit?: AuditInput) {
+  const auditStatement = audit
+    ? auditInsertStatement(db, audit, sql`exists (select 1 from ${assignment} where ${assignment.id} = ${cast(values.id, 'uuid')} and ${assignment}."xmin" = pg_current_xact_id()::xid)`)
+    : undefined;
   return runOfferingDependentWrite(
     db,
     assignmentInsertStatement(db, values),
     db.select().from(assignment).where(eq(assignment.id, values.id)).limit(1),
-    assignmentLockStatement(db)
+    resourceLockStatements(db, [
+      advisoryKey('assignment', values.courseId, values.subjectId, String(values.semester)),
+      advisoryKey('assignment-id', values.id),
+    ]),
+    auditStatement
   ) as Promise<AssignmentRow | null>;
 }
 
-export async function updateAssignmentAtomically(db: Database, id: string, values: AssignmentAtomicPatch) {
+export async function updateAssignmentAtomically(db: Database, id: string, values: AssignmentAtomicPatch, audit?: AuditInput) {
+  const auditStatement = audit
+    ? auditInsertStatement(db, audit, sql`
+        exists (
+          select 1 from ${assignment}
+          where ${assignment.id} = ${cast(id, 'uuid')}
+            and ${assignment}."xmin" = pg_current_xact_id()::xid
+            and ${assignment.publicationState} = ${cast(values.publicationState, 'publication_state')}
+        )
+      `)
+    : undefined;
   return runOfferingDependentWrite(
     db,
     assignmentUpdateStatement(db, id, values),
     db.select().from(assignment).where(eq(assignment.id, id)).limit(1),
-    assignmentLockStatement(db)
+    resourceLockStatements(db, [
+      advisoryKey('assignment', values.courseId, values.subjectId, String(values.semester)),
+      advisoryKey('assignment-id', id),
+    ]),
+    auditStatement
   ) as Promise<AssignmentRow | null>;
 }
 
@@ -706,26 +800,43 @@ export async function countSubmissionsForAssignment(db: Database, id: string): P
   return Number(row?.count ?? 0);
 }
 
-export async function deleteAssignmentAtomically(db: Database, id: string, subjectId: string) {
+export async function deleteAssignmentAtomically(db: Database, id: string, subjectId: string, audit?: AuditInput) {
+  const auditStatement = audit
+    ? auditInsertStatement(db, audit, sql`not exists (select 1 from ${assignment} where ${assignment.id} = ${cast(id, 'uuid')})`)
+    : undefined;
   return runOfferingDependentWrite(
     db,
     assignmentDeleteStatement(db, id, subjectId),
     db.select({ id: sql<string>`candidate."id"` })
       .from(sql`(select ${cast(id, 'uuid')} as "id") as candidate`),
-    assignmentLockStatement(db)
+    [resourceLockStatement(db, advisoryKey('assignment-id', id))],
+    auditStatement
   ) as Promise<AssignmentRow | null>;
 }
 
-export async function archiveAssignmentAtomically(db: Database, id: string, subjectId: string) {
+export async function archiveAssignmentAtomically(db: Database, id: string, subjectId: string, audit?: AuditInput) {
+  const auditStatement = audit
+    ? auditInsertStatement(db, audit, sql`
+        exists (
+          select 1 from ${assignment} as archived_assignment
+          where archived_assignment."id" = ${cast(id, 'uuid')}
+            and archived_assignment."publication_state" = 'archived'
+            and archived_assignment."xmin" = pg_current_xact_id()::xid
+        )
+      `)
+    : undefined;
   return runOfferingDependentWrite(
     db,
     assignmentArchiveStatement(db, id, subjectId),
     db.select().from(assignment).where(eq(assignment.id, id)).limit(1),
-    assignmentLockStatement(db)
+    [resourceLockStatement(db, advisoryKey('assignment-id', id))],
+    auditStatement
   ) as Promise<AssignmentRow | null>;
 }
 
 // Submissions ----------------------------------------------------------------
+
+export const EDITABLE_SUBMISSION_STATUSES = ['not_submitted', 'submitted', 'late'] as const;
 
 export type SubmissionRow = typeof submission.$inferSelect;
 
@@ -801,40 +912,80 @@ function submissionUpsertStatement(
         "submitted_at" = excluded."submitted_at",
         "status" = excluded."status",
         "updated_at" = now()
+    where ${submission}."status" in (${sql.join(
+      EDITABLE_SUBMISSION_STATUSES.map((status) => sql`${status}::submission_status`),
+      sql`, `
+    )})
     returning "assignment_id", "student_id"
   `);
 }
 
 export async function upsertSubmission(
   db: Database,
-  values: typeof submission.$inferInsert
+  values: typeof submission.$inferInsert,
+  audit?: AuditInput
 ): Promise<SubmissionRow | null> {
   const id = values.id ?? crypto.randomUUID();
-  const results = await runAtomicBatch(db, [
-    assignmentLockStatement(db),
+  const statements: AtomicStatement[] = [
+    ...resourceLockStatements(db, [
+      advisoryKey('assignment-id', values.assignmentId),
+      advisoryKey('submission', values.assignmentId, values.studentId),
+    ]),
     submissionUpsertStatement(db, values, id),
     db.select().from(submission).where(and(
       eq(submission.assignmentId, values.assignmentId),
       eq(submission.studentId, values.studentId)
     )).limit(1),
-  ] as [AtomicStatement, AtomicStatement, AtomicStatement]);
-  if (rowsFrom(results[1]).length === 0) return null;
-  return (rowsFrom(results[2])[0] as SubmissionRow | undefined) ?? null;
+  ];
+  if (audit) {
+    statements.push(auditInsertStatement(db, audit, sql`
+      exists (
+        select 1 from ${submission}
+        where ${submission.assignmentId} = ${cast(values.assignmentId, 'uuid')}
+          and ${submission.studentId} = ${cast(values.studentId, 'uuid')}
+          and ${submission}."xmin" = pg_current_xact_id()::xid
+      )
+    `));
+  }
+  const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement, AtomicStatement, AtomicStatement, ...AtomicStatement[]]);
+  if (rowsFrom(results[2]).length === 0) return null;
+  return (rowsFrom(results[3])[0] as SubmissionRow | undefined) ?? null;
 }
 
 export async function updateSubmission(
   db: Database,
   id: string,
-  patch: Partial<typeof submission.$inferInsert>
+  patch: Partial<typeof submission.$inferInsert>,
+  audit?: AuditInput
 ): Promise<SubmissionRow | null> {
-  const results = await runAtomicBatch(db, [
-    assignmentLockStatement(db),
+  const stateGuard = patch.status
+    ? sql`and ${submission.status} = ${cast(patch.status, 'submission_status')}`
+    : sql.empty();
+  const [existing] = await db
+    .select({ assignmentId: submission.assignmentId, studentId: submission.studentId })
+    .from(submission)
+    .where(eq(submission.id, id))
+    .limit(1);
+  const lockKeys = existing
+    ? [
+      advisoryKey('assignment-id', existing.assignmentId),
+      advisoryKey('submission', existing.assignmentId, existing.studentId),
+    ]
+    : [advisoryKey('submission-id', id)];
+  const statements: AtomicStatement[] = [
+    ...resourceLockStatements(db, lockKeys),
     db.update(submission).set(patch).where(and(
       eq(submission.id, id),
       sql`exists (select 1 from ${assignment} where ${assignment.id} = ${submission.assignmentId})`
     )).returning(),
     db.select().from(submission).where(eq(submission.id, id)).limit(1),
-  ] as [AtomicStatement, AtomicStatement, AtomicStatement]);
-  if (rowsFrom(results[1]).length === 0) return null;
-  return (rowsFrom(results[2])[0] as SubmissionRow | undefined) ?? null;
+  ];
+  if (audit) {
+    statements.push(auditInsertStatement(db, audit, sql`
+      exists (select 1 from ${submission} where ${submission.id} = ${cast(id, 'uuid')} and ${submission}."xmin" = pg_current_xact_id()::xid ${stateGuard})
+    `));
+  }
+  const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement, AtomicStatement, AtomicStatement, ...AtomicStatement[]]);
+  if (rowsFrom(results[2]).length === 0) return null;
+  return (rowsFrom(results[3])[0] as SubmissionRow | undefined) ?? null;
 }

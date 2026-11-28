@@ -10,12 +10,13 @@
 // Two consequences shape the callers:
 // - the batch is non-interactive, so every value a later statement depends
 //   on has to be generated before the batch is sent;
-// - audit events are deliberately not part of the batch: spec.md §5.12
-//   requires a failed audit write not to roll back a successful business
-//   action, so audit writes stay best-effort and outside the transaction.
+// - mandatory audit events are part of the batch so a failed audit write
+//   rolls the business write back and a rolled-back write leaves no audit.
 
+import { sql } from 'drizzle-orm';
 import type { BatchItem, BatchResponse } from 'drizzle-orm/batch';
 import type { Database } from './client';
+import { DATABASE_DEADLINES } from '../lib/timeouts';
 
 /** One statement of an atomic batch. */
 export type AtomicStatement = BatchItem<'pg'>;
@@ -23,23 +24,51 @@ export type AtomicStatement = BatchItem<'pg'>;
 /** Per-statement results of an atomic batch, in submission order. */
 export type AtomicResults<T extends readonly AtomicStatement[]> = BatchResponse<T>;
 
+export interface DatabaseDeadlines {
+  readonly statementMs: number;
+  readonly lockMs: number;
+}
+
 /**
  * Runs every statement as one atomic write: a single Neon HTTP transaction
  * request, all statements committed together or none of them.
  */
 export async function runAtomicBatch<T extends readonly AtomicStatement[]>(
   db: Database,
-  statements: T
+  statements: T,
+  deadlines: DatabaseDeadlines = DATABASE_DEADLINES
 ): Promise<AtomicResults<T>> {
   if (statements.length === 0) {
     throw new Error('runAtomicBatch requires at least one statement');
   }
+  for (const value of [deadlines.statementMs, deadlines.lockMs]) {
+    if (!Number.isInteger(value) || value <= 0) {
+      throw new Error('Database deadlines must be positive integers');
+    }
+  }
+
+  const controlSource = sql.raw('(select 1) as campusos_deadline_control');
+  const controls = [
+    db
+      .select({
+        value: sql<string>`set_config('statement_timeout', ${String(deadlines.statementMs)} || 'ms', true)`,
+      })
+      .from(controlSource),
+    db
+      .select({
+        value: sql<string>`set_config('lock_timeout', ${String(deadlines.lockMs)} || 'ms', true)`,
+      })
+      .from(controlSource),
+  ] as unknown as AtomicStatement[];
+
   // The driver's generic signature expects a non-empty tuple of one single
   // statement type; the runtime contract it implements is the one documented
   // above, and the statements are built by the same query builders that
   // produce single-statement execution.
   const results = await db.batch(
-    statements as unknown as Readonly<[BatchItem<'pg'>, ...BatchItem<'pg'>[]]>
+    [...controls, ...statements] as unknown as Readonly<
+      [BatchItem<'pg'>, ...BatchItem<'pg'>[]]
+    >
   );
-  return results as unknown as AtomicResults<T>;
+  return results.slice(controls.length) as unknown as AtomicResults<T>;
 }

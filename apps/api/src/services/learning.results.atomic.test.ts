@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { result } from '@campusos/db';
 import type { AuthCtx } from '../lib/auth-context';
-import { writeAudit } from '../lib/audit';
 import * as academicRepo from '../repositories/academic';
 import * as peopleRepo from '../repositories/people';
 import {
@@ -18,7 +17,6 @@ import { createResult, deleteResult, updateResult, type ResultInput } from './le
 
 vi.mock('../repositories/academic');
 vi.mock('../repositories/people');
-vi.mock('../lib/audit');
 
 const RESULT_ID = '11111111-1111-4111-8111-111111111111';
 const STUDENT_ID = '22222222-2222-4222-8222-222222222222';
@@ -76,20 +74,14 @@ function idResult() {
 
 describe('result writes at the Neon HTTP boundary', () => {
   let stub: NeonFetchStub | undefined;
-  let auditAtRequestCount: number | undefined;
 
   beforeEach(() => {
     vi.resetAllMocks();
-    auditAtRequestCount = undefined;
     vi.mocked(peopleRepo.getStudentById).mockResolvedValue({
       student: { id: STUDENT_ID, programId: COURSE_ID, currentSemester: 3 },
       programName: 'BCA',
     } as never);
     vi.mocked(academicRepo.listOfferings).mockResolvedValue({ rows: [], total: 1 } as never);
-    vi.mocked(writeAudit).mockImplementation(() => {
-      auditAtRequestCount = stub?.requests.length;
-      return Promise.resolve(undefined as never);
-    });
   });
 
   afterEach(() => {
@@ -97,10 +89,10 @@ describe('result writes at the Neon HTTP boundary', () => {
     stub = undefined;
   });
 
-  it('takes the lock before a guarded insert and audits after commit', async () => {
+  it('takes the lock before a guarded insert and audits in the same batch', async () => {
     stub = createNeonFetchDb([
       () => neonResponse(emptyResult()),
-      () => neonBatchResponse([rawResult(), rawResult(), idResult(), resultResult()]),
+      () => neonBatchResponse([rawResult(), rawResult(), idResult(), resultResult(), rawResult()]),
     ]);
     const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
 
@@ -108,7 +100,7 @@ describe('result writes at the Neon HTTP boundary', () => {
 
     expect(stub.batches).toHaveLength(1);
     const statements = stub.batches[0].body.queries ?? [];
-    expect(statements).toHaveLength(4);
+    expect(statements).toHaveLength(5);
     expect(statements[0].query).toContain('pg_advisory_xact_lock');
     expect(statements[1].query).toContain('pg_advisory_xact_lock');
     expect(statements[2].query).toContain('insert into "result"');
@@ -117,15 +109,15 @@ describe('result writes at the Neon HTTP boundary', () => {
     expect(statements[2].query).toContain('existing_result."student_id"');
     expect(statements[2].query).toContain('existing_result."subject_id"');
     expect(statements[2].query).toContain('existing_result."assessment_type"');
+    expect(statements[4].query).toContain('insert into "audit_event"');
+    expect(statements[4].query).toContain('exists (select 1 from "result" where "result"."id"');
     expect(stub.requests).toHaveLength(2);
-    expect(writeAudit).toHaveBeenCalledTimes(1);
-    expect(auditAtRequestCount).toBe(2);
   });
 
   it('maps a conditional insert miss to a duplicate and emits no audit event', async () => {
     stub = createNeonFetchDb([
       () => neonResponse(emptyResult()),
-      () => neonBatchResponse([rawResult(), rawResult(), rawResult(), resultResult()]),
+      () => neonBatchResponse([rawResult(), rawResult(), rawResult(), resultResult(), rawResult()]),
       () => neonResponse(resultResult()),
     ]);
     const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
@@ -136,15 +128,17 @@ describe('result writes at the Neon HTTP boundary', () => {
     });
 
     expect(stub.batches).toHaveLength(1);
+    const statements = stub.batches[0].body.queries ?? [];
+    expect(statements).toHaveLength(5);
+    expect(statements[4].query).toContain('insert into "audit_event"');
+    expect(statements[4].query).toContain('exists (select 1 from "result" where "result"."id"');
     expect(stub.requests).toHaveLength(3);
-    expect(writeAudit).not.toHaveBeenCalled();
-    expect(auditAtRequestCount).toBeUndefined();
   });
 
   it('updates under the lock with relationship and duplicate guards', async () => {
     stub = createNeonFetchDb([
       () => neonResponse(resultResult()),
-      () => neonBatchResponse([rawResult(), rawResult(), idResult(), resultResult({ marksObtained: '90.00', grade: 'A' })]),
+      () => neonBatchResponse([rawResult(), rawResult(), idResult(), resultResult({ marksObtained: '90.00', grade: 'A' }), rawResult()]),
     ]);
     const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
 
@@ -152,7 +146,7 @@ describe('result writes at the Neon HTTP boundary', () => {
 
     expect(stub.batches).toHaveLength(1);
     const statements = stub.batches[0].body.queries ?? [];
-    expect(statements).toHaveLength(4);
+    expect(statements).toHaveLength(5);
     expect(statements[0].query).toContain('pg_advisory_xact_lock');
     expect(statements[1].query).toContain('pg_advisory_xact_lock');
     expect(statements[2].query).toContain('update "result" as target');
@@ -160,14 +154,14 @@ describe('result writes at the Neon HTTP boundary', () => {
     expect(statements[2].query).toContain('"subject_offering" as context_offering');
     expect(statements[2].query).toContain('existing_result."student_id"');
     expect(statements[2].query).toContain('"updated_at" = now()');
-    expect(writeAudit).toHaveBeenCalledTimes(1);
-    expect(auditAtRequestCount).toBe(2);
+    expect(statements[4].query).toContain('insert into "audit_event"');
+    expect(statements[4].query).toContain('exists (select 1 from "result" where "result"."id"');
   });
 
   it('revalidates a conditional update miss and emits no audit event', async () => {
     stub = createNeonFetchDb([
       () => neonResponse(resultResult()),
-      () => neonBatchResponse([rawResult(), rawResult(), rawResult(), resultResult()]),
+      () => neonBatchResponse([rawResult(), rawResult(), rawResult(), resultResult(), rawResult()]),
       () => neonResponse(resultResult()),
     ]);
     const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
@@ -177,16 +171,18 @@ describe('result writes at the Neon HTTP boundary', () => {
     });
 
     expect(stub.batches).toHaveLength(1);
-    expect(stub.batches[0].body.queries?.[0].query).toContain('pg_advisory_xact_lock');
-    expect(stub.batches[0].body.queries?.[1].query).toContain('pg_advisory_xact_lock');
-    expect(writeAudit).not.toHaveBeenCalled();
-    expect(auditAtRequestCount).toBeUndefined();
+    const statements = stub.batches[0].body.queries ?? [];
+    expect(statements).toHaveLength(5);
+    expect(statements[0].query).toContain('pg_advisory_xact_lock');
+    expect(statements[1].query).toContain('pg_advisory_xact_lock');
+    expect(statements[4].query).toContain('insert into "audit_event"');
+    expect(statements[4].query).toContain('exists (select 1 from "result" where "result"."id"');
   });
 
-  it('deletes drafts under the same lock and audits only after the batch', async () => {
+  it('deletes drafts under the same lock and audits inside the batch', async () => {
     stub = createNeonFetchDb([
       () => neonResponse(resultResult()),
-      () => neonBatchResponse([rawResult(), rawResult(), idResult()]),
+      () => neonBatchResponse([rawResult(), rawResult(), idResult(), rawResult()]),
     ]);
     const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
 
@@ -194,30 +190,30 @@ describe('result writes at the Neon HTTP boundary', () => {
 
     expect(stub.batches).toHaveLength(1);
     const statements = stub.batches[0].body.queries ?? [];
-    expect(statements).toHaveLength(3);
+    expect(statements).toHaveLength(4);
     expect(statements[0].query).toContain('pg_advisory_xact_lock');
     expect(statements[1].query).toContain('pg_advisory_xact_lock');
     expect(statements[2].query).toContain('delete from "result" as target');
     expect(statements[2].query).toContain('"publication_state" = \'draft\'');
+    expect(statements[3].query).toContain('insert into "audit_event"');
+    expect(statements[3].query).toContain('not exists (select 1 from "result" where "result"."id"');
     expect(stub.requests).toHaveLength(2);
-    expect(writeAudit).toHaveBeenCalledTimes(1);
-    expect(writeAudit).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ action: 'result.deleted' }));
-    expect(auditAtRequestCount).toBe(2);
   });
 
   it('archives published results under the same lock and audits result.archived', async () => {
     stub = createNeonFetchDb([
       () => neonResponse(resultResult({ publicationState: 'published' })),
-      () => neonBatchResponse([rawResult(), rawResult(), idResult(), resultResult({ publicationState: 'archived' })]),
+      () => neonBatchResponse([rawResult(), rawResult(), idResult(), resultResult({ publicationState: 'archived' }), rawResult()]),
     ]);
     const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
 
     await deleteResult(ctx, RESULT_ID);
 
     const statements = stub.batches[0].body.queries ?? [];
-    expect(statements).toHaveLength(4);
+    expect(statements).toHaveLength(5);
     expect(statements[2].query).toContain('update "result" as target');
     expect(statements[2].query).toContain('"publication_state" = \'archived\'');
-    expect(writeAudit).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ action: 'result.archived' }));
+    expect(statements[4].query).toContain('insert into "audit_event"');
+    expect(statements[4].query).toContain('"publication_state" = \'archived\'');
   });
 });

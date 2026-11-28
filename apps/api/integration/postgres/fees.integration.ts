@@ -1,6 +1,7 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
-import { feeRecord } from '@campusos/db';
+import { auditEvent, feeRecord } from '@campusos/db';
+import type { Database } from '../../src/db/client';
 import { findFeeByBusinessKey, getFeeById } from '../../src/repositories/ops';
 import { createFee, deleteFee, patchFee, type FeeInput } from '../../src/services/ops';
 import { createSession, withSessions } from './db';
@@ -8,6 +9,10 @@ import { adminCtx, countAuditEvents, seedBase } from './fixtures';
 
 function errorCode(reason: unknown) {
   return typeof reason === 'object' && reason !== null && 'code' in reason ? String((reason as { code: unknown }).code) : undefined;
+}
+
+function auditRowsForRequest(db: Database, requestId: string) {
+  return db.select().from(auditEvent).where(eq(auditEvent.requestId, requestId));
 }
 
 describe('fee integrity at the PostgreSQL boundary', () => {
@@ -24,6 +29,7 @@ describe('fee integrity at the PostgreSQL boundary', () => {
       };
 
       let winnerId = '';
+      let losingRequestId = '';
       await withSessions(2, async ([first, second]) => {
         const outcomes = await Promise.allSettled([
           createFee(adminCtx(first.db, fixture, 'req-fee-a'), input),
@@ -37,6 +43,7 @@ describe('fee integrity at the PostgreSQL boundary', () => {
         winnerId = winner.value.id;
         expect(errorCode(rejected.reason)).toBe('DUPLICATE_FEE');
         expect(rejected.reason).toMatchObject({ details: { existingFeeId: winnerId } });
+        losingRequestId = outcomes[0].status === 'fulfilled' ? 'req-fee-b' : 'req-fee-a';
       });
 
       const rows = await seeder.db.select().from(feeRecord).where(and(
@@ -53,6 +60,7 @@ describe('fee integrity at the PostgreSQL boundary', () => {
         status: 'unpaid',
       });
       expect(await countAuditEvents(seeder.db, 'fee.created', winnerId)).toBe(1);
+      expect(await auditRowsForRequest(seeder.db, losingRequestId)).toEqual([]);
     } finally {
       await seeder.close();
     }
@@ -70,6 +78,7 @@ describe('fee integrity at the PostgreSQL boundary', () => {
         dueDate: '2999-12-31',
       });
 
+      let losingRequestId = '';
       await withSessions(2, async ([first, second]) => {
         const outcomes = await Promise.allSettled([
           patchFee(adminCtx(first.db, fixture, 'req-pay-a'), created.id, { addPayment: 60 }),
@@ -79,6 +88,7 @@ describe('fee integrity at the PostgreSQL boundary', () => {
         expect(outcomes.filter((outcome) => outcome.status === 'fulfilled')).toHaveLength(1);
         expect(outcomes.filter((outcome) => outcome.status === 'rejected')).toHaveLength(1);
         expect(errorCode((outcomes.find((outcome) => outcome.status === 'rejected') as PromiseRejectedResult).reason)).toBe('PAID_EXCEEDS_DUE');
+        losingRequestId = outcomes[0].status === 'fulfilled' ? 'req-pay-b' : 'req-pay-a';
       });
 
       let row = await getFeeById(seeder.db, created.id);
@@ -105,9 +115,60 @@ describe('fee integrity at the PostgreSQL boundary', () => {
         feeType: 'library',
         academicTerm: fixture.academicTerm,
       })).toMatchObject({ amountDue: '50.00', amountPaid: '0.00', status: 'overdue' });
-      expect(await countAuditEvents(seeder.db, 'fee.updated', created.id)).toBe(2);
-    } finally {
-      await seeder.close();
-    }
-  });
-});
+       expect(await countAuditEvents(seeder.db, 'fee.updated', created.id)).toBe(2);
+       expect(await auditRowsForRequest(seeder.db, losingRequestId)).toEqual([]);
+     } finally {
+       await seeder.close();
+     }
+   });
+
+   it('rolls back a fee write when its guarded audit fails', async () => {
+     const session = createSession();
+     try {
+       const fixture = await seedBase(session.db);
+       const input: FeeInput = {
+         studentId: fixture.studentId,
+         feeType: 'tuition',
+         academicTerm: fixture.academicTerm,
+         amountDue: 100,
+         dueDate: '2999-12-31',
+       };
+
+       await session.db.execute(sql`
+         create or replace function fail_fee_audit() returns trigger language plpgsql as $$
+         begin
+           if new.request_id = 'req-fee-audit-failure' then
+             raise exception 'forced audit failure';
+           end if;
+           return new;
+         end;
+         $$
+       `);
+       await session.db.execute(sql`
+         create trigger fail_fee_audit before insert on audit_event
+         for each row execute function fail_fee_audit()
+       `);
+
+       await expect(
+         createFee(adminCtx(session.db, fixture, 'req-fee-audit-failure'), input)
+       ).rejects.toThrow(/forced audit failure/);
+
+       expect(await findFeeByBusinessKey(session.db, {
+         studentId: fixture.studentId,
+         feeType: input.feeType,
+         academicTerm: input.academicTerm,
+       })).toBeNull();
+       expect(await auditRowsForRequest(session.db, 'req-fee-audit-failure')).toEqual([]);
+
+       await session.db.execute(sql`drop trigger if exists fail_fee_audit on audit_event`);
+       await session.db.execute(sql`drop function if exists fail_fee_audit()`);
+
+       const successful = await createFee(adminCtx(session.db, fixture, 'req-fee-audit-success'), input);
+       expect(await countAuditEvents(session.db, 'fee.created', successful.id)).toBe(1);
+     } finally {
+       await session.db.execute(sql`drop trigger if exists fail_fee_audit on audit_event`);
+       await session.db.execute(sql`drop function if exists fail_fee_audit()`);
+       await session.close();
+     }
+   });
+ });

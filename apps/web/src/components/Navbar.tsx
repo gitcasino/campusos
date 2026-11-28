@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { get } from '../api/client';
+import { get, isAbortError } from '../api/client';
 import type { SearchRow } from '../api/types';
 
 interface NavbarProps {
@@ -34,15 +34,16 @@ export function Navbar({ title, breadcrumb, searchPlaceholder = 'Search anything
     const trimmed = query.trim();
     if (trimmed.length < 2) return;
     let cancelled = false;
+    const controller = new AbortController();
     const timer = window.setTimeout(() => {
-      get<{ results: SearchRow[] }>(`/api/v1/ops/search?q=${encodeURIComponent(trimmed)}`)
+      get<{ results: SearchRow[] }>(`/api/v1/ops/search?q=${encodeURIComponent(trimmed)}`, { signal: controller.signal })
         .then((response) => {
           if (cancelled) return;
           setResults(response.results);
           setActiveIndex(-1);
         })
-        .catch(() => {
-          if (cancelled) return;
+        .catch((err: unknown) => {
+          if (cancelled || isAbortError(err)) return;
           setResults([]);
           setActiveIndex(-1);
         })
@@ -52,6 +53,7 @@ export function Navbar({ title, breadcrumb, searchPlaceholder = 'Search anything
     }, 250);
     return () => {
       cancelled = true;
+      controller.abort();
       window.clearTimeout(timer);
     };
   }, [query]);

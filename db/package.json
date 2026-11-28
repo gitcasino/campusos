@@ -9,6 +9,8 @@
     "db:migrate": "drizzle-kit migrate",
     "db:studio": "drizzle-kit studio",
     "db:seed": "tsx scripts/seed.ts",
+    "validate:migrations": "tsx scripts/validate-migrations.ts",
+    "validate:migrations:static": "tsx scripts/validate-migrations.ts --static",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

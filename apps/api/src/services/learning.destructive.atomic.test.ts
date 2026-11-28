@@ -1,12 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { assignment, note, submission } from '@campusos/db';
-import {
-  ASSIGNMENT_LOCK_KEY,
-  NOTE_LOCK_KEY,
-  OFFERING_LOCK_KEY,
-} from '../db/offeringLock';
+import { ADVISORY_GLOBAL_NAMESPACE, ADVISORY_RESOURCE_NAMESPACE, advisoryKey, OFFERING_LOCK_KEY } from '../db/offeringLock';
 import type { AuthCtx } from '../lib/auth-context';
-import { writeAudit } from '../lib/audit';
 import * as scope from '../lib/scope';
 import {
   createNeonFetchDb,
@@ -20,7 +15,6 @@ import {
 import { tableRow } from '../repositories/recordingClient';
 import { deleteAssignment, deleteNote, upsertOwnSubmission } from './learning';
 
-vi.mock('../lib/audit');
 vi.mock('../lib/scope');
 
 const NOTE_ID = '11111111-1111-4111-8111-111111111111';
@@ -120,15 +114,9 @@ function emptyResult() {
 
 describe('learning destructive writes at the Neon HTTP boundary', () => {
   let stub: NeonFetchStub | undefined;
-  let auditAtRequestCount: number | undefined;
 
   beforeEach(() => {
     vi.resetAllMocks();
-    auditAtRequestCount = undefined;
-    vi.mocked(writeAudit).mockImplementation(() => {
-      auditAtRequestCount = stub?.requests.length;
-      return Promise.resolve(undefined as never);
-    });
   });
 
   afterEach(() => {
@@ -144,6 +132,7 @@ describe('learning destructive writes at the Neon HTTP boundary', () => {
         rawResult(),
         idResult(NOTE_ID),
         neonResult(tableFields(note), [noteRow()]),
+        rawResult(),
       ]),
     ]);
     const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
@@ -151,13 +140,13 @@ describe('learning destructive writes at the Neon HTTP boundary', () => {
     await deleteNote(ctx, 'user-1', NOTE_ID);
 
     const statements = stub.batches[0].body.queries ?? [];
-    expect(statements).toHaveLength(4);
-    expect(statements[0].params).toEqual([String(OFFERING_LOCK_KEY)]);
-    expect(statements[1].params).toEqual([String(NOTE_LOCK_KEY)]);
+    expect(statements).toHaveLength(5);
+    expect(statements[0].params).toEqual([String(ADVISORY_GLOBAL_NAMESPACE), String(OFFERING_LOCK_KEY)]);
+    expect(statements[1].params).toEqual([String(ADVISORY_RESOURCE_NAMESPACE), String(advisoryKey('note-id', NOTE_ID))]);
     expect(statements[2].query).toContain('delete from "note" as target');
     expect(statements[2].query).toContain('"publication_state" = \'draft\'');
-    expect(writeAudit).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ action: 'note.deleted' }));
-    expect(auditAtRequestCount).toBe(2);
+    expect(statements[4].query).toContain('insert into "audit_event"');
+    expect(statements[4].query).toContain('not exists (select 1 from "note" where "note"."id"');
   });
 
   it('archives published notes instead of deleting them', async () => {
@@ -177,7 +166,8 @@ describe('learning destructive writes at the Neon HTTP boundary', () => {
     const statements = stub.batches[0].body.queries ?? [];
     expect(statements[2].query).toContain('update "note" as target');
     expect(statements[2].query).toContain('"publication_state" = \'archived\'');
-    expect(writeAudit).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ action: 'note.archived' }));
+    expect(statements[4].query).toContain('insert into "audit_event"');
+    expect(statements[4].query).toContain('"publication_state" = \'archived\'');
   });
 
   it('rejects assignment deletion when submissions exist', async () => {
@@ -192,7 +182,6 @@ describe('learning destructive writes at the Neon HTTP boundary', () => {
       details: { submissions: 1 },
     });
     expect(stub.batches).toHaveLength(0);
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('deletes draft assignments under the offering and assignment locks', async () => {
@@ -204,6 +193,7 @@ describe('learning destructive writes at the Neon HTTP boundary', () => {
         rawResult(),
         idResult(ASSIGNMENT_ID),
         neonResult(tableFields(assignment), [assignmentRow()]),
+        rawResult(),
       ]),
     ]);
     const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
@@ -211,22 +201,25 @@ describe('learning destructive writes at the Neon HTTP boundary', () => {
     await deleteAssignment(ctx, 'user-1', ASSIGNMENT_ID);
 
     const statements = stub.batches[0].body.queries ?? [];
-    expect(statements).toHaveLength(4);
-    expect(statements[0].params).toEqual([String(OFFERING_LOCK_KEY)]);
-    expect(statements[1].params).toEqual([String(ASSIGNMENT_LOCK_KEY)]);
+    expect(statements).toHaveLength(5);
+    expect(statements[0].params).toEqual([String(ADVISORY_GLOBAL_NAMESPACE), String(OFFERING_LOCK_KEY)]);
+    expect(statements[1].params).toEqual([String(ADVISORY_RESOURCE_NAMESPACE), String(advisoryKey('assignment-id', ASSIGNMENT_ID))]);
     expect(statements[2].query).toContain('delete from "assignment" as target');
     expect(statements[2].query).toContain('not exists (select 1 from "submission"');
-    expect(auditAtRequestCount).toBe(3);
+    expect(statements[4].query).toContain('insert into "audit_event"');
+    expect(statements[4].query).toContain('not exists (select 1 from "assignment" where "assignment"."id"');
   });
 
-  it('takes the assignment lock when a student submits', async () => {
+  it('takes sorted assignment and submission locks when a student submits', async () => {
     stub = createNeonFetchDb([
       () => neonResponse(neonResult(tableFields(assignment), [assignmentRow('published')])),
       () => neonResponse(emptyResult()),
       () => neonBatchResponse([
         rawResult(),
+        rawResult(),
         submissionKeyResult(),
         neonResult(tableFields(submission), [submissionRow()]),
+        rawResult(),
       ]),
     ]);
     const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'student' };
@@ -240,9 +233,14 @@ describe('learning destructive writes at the Neon HTTP boundary', () => {
 
     expect(stub.batches).toHaveLength(1);
     const statements = stub.batches[0].body.queries ?? [];
-    expect(statements[0].params).toEqual([String(ASSIGNMENT_LOCK_KEY)]);
-    expect(statements[1].query).toContain('insert into "submission"');
-    expect(statements[1].query).toContain('"publication_state" = \'published\'');
-    expect(writeAudit).not.toHaveBeenCalled();
+    const narrowKeys = [
+      advisoryKey('assignment-id', ASSIGNMENT_ID),
+      advisoryKey('submission', ASSIGNMENT_ID, STUDENT_ID),
+    ].sort((left, right) => left - right);
+    expect(statements[0].params).toEqual([String(ADVISORY_RESOURCE_NAMESPACE), String(narrowKeys[0])]);
+    expect(statements[1].params).toEqual([String(ADVISORY_RESOURCE_NAMESPACE), String(narrowKeys[1])]);
+    expect(statements[2].query).toContain('insert into "submission"');
+    expect(statements[2].query).toContain('"publication_state" = \'published\'');
+    expect(statements[4].query).toContain('insert into "audit_event"');
   });
 });

@@ -28,8 +28,8 @@ export function TimetablePage() {
 
   const isAdmin = user?.role === 'admin';
 
-  const courses = useResource<Course>('/api/v1/academic/courses');
-  const subjects = useResource<Subject>('/api/v1/academic/subjects', { filters: { isActive: 'true' } });
+  const courses = useResource<Course>('/api/v1/academic/courses', { enabled: isAdmin });
+  const subjects = useResource<Subject>('/api/v1/academic/subjects', { filters: { isActive: 'true' }, enabled: isAdmin });
   const faculty = useResource<FacultyMember>('/api/v1/people/faculty', { enabled: isAdmin });
 
   // Role scoping is enforced by the API; the student's own cohort timetable
@@ -107,7 +107,7 @@ export function TimetablePage() {
         }
       />
 
-      <LoadingBar show={timetable.loading} />
+      <LoadingBar show={timetable.loading || (isAdmin && (courses.loading || subjects.loading || faculty.loading))} />
       {error ? <ErrorBanner message={error} onDismiss={() => setError(null)} /> : null}
 
       <TableCard<TimetableEntry>

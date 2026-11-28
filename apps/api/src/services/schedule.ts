@@ -8,7 +8,7 @@ import type { Database } from '../db/client';
 import * as scheduleRepo from '../repositories/schedule';
 import * as academicRepo from '../repositories/academic';
 import * as scope from '../lib/scope';
-import { writeAudit } from '../lib/audit';
+import { auditFromContext } from '../lib/audit';
 import { type ListQuery } from '../lib/pagination';
 import { business, forbidden, notFound } from '../lib/errors';
 import type { AuthCtx } from '../lib/auth-context';
@@ -87,21 +87,20 @@ async function assertTimetableWritable(db: Database, candidate: scheduleRepo.Tim
 export async function createTimetableEntry(ctx: AuthCtx, input: TimetableInput): Promise<TimetableEntry> {
   validateTimetableInput(input);
   await assertTimetableWritable(ctx.db, input);
+  const id = crypto.randomUUID();
   const created = await scheduleRepo.createTimetableEntryAtomically(ctx.db, {
-    id: crypto.randomUUID(),
+    id,
     ...input,
-  });
+  }, auditFromContext(ctx, {
+    action: 'timetable_entry.created',
+    resourceType: 'timetable_entry',
+    resourceId: id,
+    outcome: 'success',
+  }));
   if (!created) {
     await assertTimetableWritable(ctx.db, input);
     throw business('TIMETABLE_CONFLICT', TIMETABLE_CONFLICT_MESSAGE, { conflicts: [] });
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'timetable_entry.created',
-    resourceType: 'timetable_entry',
-    resourceId: created.id,
-    requestId: ctx.requestId,
-  });
   return created;
 }
 
@@ -132,7 +131,12 @@ export async function updateTimetableEntry(ctx: AuthCtx, id: string, patch: Part
   };
   validateTimetableInput(merged);
   await assertTimetableWritable(ctx.db, { ...merged, excludeId: id });
-  const updated = await scheduleRepo.updateTimetableEntryAtomically(ctx.db, id, patch);
+  const updated = await scheduleRepo.updateTimetableEntryAtomically(ctx.db, id, patch, auditFromContext(ctx, {
+    action: 'timetable_entry.updated',
+    resourceType: 'timetable_entry',
+    resourceId: id,
+    outcome: 'success',
+  }));
   if (!updated) {
     const current = await scheduleRepo.getTimetableEntryById(ctx.db, id);
     if (!current) throw notFound('Timetable entry');
@@ -151,30 +155,21 @@ export async function updateTimetableEntry(ctx: AuthCtx, id: string, patch: Part
     });
     throw business('TIMETABLE_CONFLICT', TIMETABLE_CONFLICT_MESSAGE, { conflicts: [] });
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'timetable_entry.updated',
-    resourceType: 'timetable_entry',
-    resourceId: id,
-    requestId: ctx.requestId,
-  });
   return updated;
 }
 
 export async function deleteTimetableEntry(ctx: AuthCtx, id: string) {
-  const deleted = await scheduleRepo.deleteTimetableEntryAtomically(ctx.db, id);
+  const deleted = await scheduleRepo.deleteTimetableEntryAtomically(ctx.db, id, auditFromContext(ctx, {
+    action: 'timetable_entry.deleted',
+    resourceType: 'timetable_entry',
+    resourceId: id,
+    outcome: 'success',
+  }));
   if (!deleted) {
     const existing = await scheduleRepo.getTimetableEntryById(ctx.db, id);
     if (!existing) throw notFound('Timetable entry');
     throw business('TIMETABLE_CONFLICT', TIMETABLE_CONFLICT_MESSAGE, { conflicts: [] });
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'timetable_entry.deleted',
-    resourceType: 'timetable_entry',
-    resourceId: id,
-    requestId: ctx.requestId,
-  });
 }
 
 // Exam timetable -------------------------------------------------------------
@@ -234,21 +229,20 @@ export async function createExamEntry(ctx: AuthCtx, input: ExamInput): Promise<E
   assertTimeOrder(input.startTime, input.endTime, 'Exam entry');
   const candidate = examCandidate(input);
   await assertExamWritable(ctx.db, candidate, EXAM_CONFLICT_MESSAGE);
+  const id = crypto.randomUUID();
   const created = await scheduleRepo.createExamEntryAtomically(ctx.db, {
-    id: crypto.randomUUID(),
+    id,
     ...input,
-  });
+  }, auditFromContext(ctx, {
+    action: 'exam_entry.created',
+    resourceType: 'exam_entry',
+    resourceId: id,
+    outcome: 'success',
+  }));
   if (!created) {
     await assertExamWritable(ctx.db, candidate, EXAM_CONFLICT_MESSAGE);
     throw business('EXAM_CONFLICT', EXAM_CONFLICT_MESSAGE, { conflicts: [] });
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'exam_entry.created',
-    resourceType: 'exam_entry',
-    resourceId: created.id,
-    requestId: ctx.requestId,
-  });
   return created;
 }
 
@@ -268,18 +262,16 @@ export async function updateExamEntry(ctx: AuthCtx, id: string, patch: Partial<E
   assertTimeOrder(merged.startTime, merged.endTime, 'Exam entry');
   const candidate = examCandidate(merged, id);
   await assertExamWritable(ctx.db, candidate, EXAM_CONFLICT_MESSAGE);
-  const updated = await scheduleRepo.updateExamEntryAtomically(ctx.db, id, patch);
+  const updated = await scheduleRepo.updateExamEntryAtomically(ctx.db, id, patch, auditFromContext(ctx, {
+    action: 'exam_entry.updated',
+    resourceType: 'exam_entry',
+    resourceId: id,
+    outcome: 'success',
+  }));
   if (!updated) {
     await assertExamWritable(ctx.db, candidate, EXAM_CONFLICT_MESSAGE);
     throw notFound('Exam entry');
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'exam_entry.updated',
-    resourceType: 'exam_entry',
-    resourceId: id,
-    requestId: ctx.requestId,
-  });
   return updated;
 }
 
@@ -291,38 +283,34 @@ export async function publishExamEntry(ctx: AuthCtx, id: string, state: 'draft' 
   if (state === 'published') {
     await assertExamWritable(ctx.db, candidate, EXAM_PUBLISH_CONFLICT_MESSAGE);
   }
-  const updated = await scheduleRepo.publishExamEntryAtomically(ctx.db, id, state);
+  const updated = await scheduleRepo.publishExamEntryAtomically(ctx.db, id, state, auditFromContext(ctx, {
+    action: 'exam_entry.published',
+    resourceType: 'exam_entry',
+    resourceId: id,
+    outcome: 'success',
+    metadata: { state },
+  }));
   if (!updated) {
     if (state === 'published') {
       await assertExamWritable(ctx.db, candidate, EXAM_PUBLISH_CONFLICT_MESSAGE);
     }
     throw notFound('Exam entry');
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'exam_entry.published',
-    resourceType: 'exam_entry',
-    resourceId: id,
-    requestId: ctx.requestId,
-    metadata: { state },
-  });
   return updated;
 }
 
 export async function deleteExamEntry(ctx: AuthCtx, id: string) {
-  const deleted = await scheduleRepo.deleteExamEntryAtomically(ctx.db, id);
+  const deleted = await scheduleRepo.deleteExamEntryAtomically(ctx.db, id, auditFromContext(ctx, {
+    action: 'exam_entry.deleted',
+    resourceType: 'exam_entry',
+    resourceId: id,
+    outcome: 'success',
+  }));
   if (!deleted) {
     const existing = await scheduleRepo.getExamEntryById(ctx.db, id);
     if (!existing) throw notFound('Exam entry');
     throw business('EXAM_PUBLISHED', 'Unpublish the exam entry before deleting it');
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'exam_entry.deleted',
-    resourceType: 'exam_entry',
-    resourceId: id,
-    requestId: ctx.requestId,
-  });
 }
 
 // Faculty scope ---------------------------------------------------------------

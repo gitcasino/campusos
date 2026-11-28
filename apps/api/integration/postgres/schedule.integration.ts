@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
-import { examEntry, timetableEntry } from '@campusos/db';
+import { auditEvent, examEntry, timetableEntry } from '@campusos/db';
 import {
   createTimetableEntryAtomically,
   getExamEntryById,
@@ -51,14 +51,14 @@ describe('exam lifecycle at the PostgreSQL boundary', () => {
       const other = await seeder.db.select().from(examEntry).where(eq(examEntry.id, secondId));
       const states = [published[0]?.publicationState, other[0]?.publicationState].sort();
       expect(states).toEqual(['draft', 'published']);
-      expect(await countAuditEvents(seeder.db, 'exam_entry.published')).toBe(1);
 
       const publishedId = published[0]?.publicationState === 'published' ? firstId : secondId;
       const draftId = publishedId === firstId ? secondId : firstId;
+      expect(await countAuditEvents(seeder.db, 'exam_entry.published', publishedId)).toBe(1);
 
       await expect(publishExamEntry(adminCtx(seeder.db, fixture, 'req-late'), draftId, 'published')).rejects.toMatchObject({ code: 'EXAM_CONFLICT' });
       expect((await getExamEntryById(seeder.db, draftId))?.publicationState).toBe('draft');
-      expect(await countAuditEvents(seeder.db, 'exam_entry.published')).toBe(1);
+      expect(await countAuditEvents(seeder.db, 'exam_entry.published', publishedId)).toBe(1);
 
       await expect(deleteExamEntry(adminCtx(seeder.db, fixture, 'req-delete'), publishedId)).rejects.toMatchObject({ code: 'EXAM_PUBLISHED' });
       expect(await getExamEntryById(seeder.db, publishedId)).not.toBeNull();
@@ -98,8 +98,82 @@ describe('exam lifecycle at the PostgreSQL boundary', () => {
 
       const rows = await session.db.select().from(examEntry).where(eq(examEntry.courseId, fixture.courseId));
       expect(rows).toHaveLength(1);
-      expect(await countAuditEvents(session.db, 'exam_entry.created')).toBe(1);
+      expect(await countAuditEvents(session.db, 'exam_entry.created', created.id)).toBe(1);
     } finally {
+      await session.close();
+    }
+  });
+
+  it('rolls back an exam write when its audit statement fails and audits only successful writes', async () => {
+    const session = createSession();
+    try {
+      const fixture = await seedBase(session.db);
+      const candidate = {
+        courseId: fixture.courseId,
+        semester: fixture.semester,
+        subjectId: fixture.subjectId,
+        examDate: '2026-12-03',
+        startTime: '15:00',
+        endTime: '16:00',
+        academicTerm: fixture.academicTerm,
+      };
+
+      await session.db.execute(sql`
+        create or replace function fail_schedule_audit() returns trigger language plpgsql as $$
+        begin
+          if new.action = 'exam_entry.created' then
+            raise exception 'forced audit failure';
+          end if;
+          return new;
+        end;
+        $$
+      `);
+      await session.db.execute(sql`
+        create trigger fail_schedule_audit before insert on audit_event
+        for each row execute function fail_schedule_audit()
+      `);
+
+      await expect(
+        createExamEntry(adminCtx(session.db, fixture, 'req-schedule-audit-failure'), {
+          ...candidate,
+          venue: 'Room 1',
+        })
+      ).rejects.toThrow(/forced audit failure/);
+
+      const rolledBack = await session.db.select().from(examEntry).where(and(
+        eq(examEntry.courseId, fixture.courseId),
+        eq(examEntry.examDate, candidate.examDate),
+      ));
+      expect(rolledBack).toEqual([]);
+      const failedAuditRows = await session.db
+        .select()
+        .from(auditEvent)
+        .where(eq(auditEvent.requestId, 'req-schedule-audit-failure'));
+      expect(failedAuditRows).toEqual([]);
+
+      await session.db.execute(sql`drop trigger if exists fail_schedule_audit on audit_event`);
+      await session.db.execute(sql`drop function if exists fail_schedule_audit()`);
+
+      const successful = await createExamEntry(adminCtx(session.db, fixture, 'req-schedule-audit-success'), {
+        ...candidate,
+        venue: 'Room 1',
+      });
+      expect(await countAuditEvents(session.db, 'exam_entry.created', successful.id)).toBe(1);
+
+      await publishExamEntry(adminCtx(session.db, fixture, 'req-schedule-audit-publish'), successful.id, 'published');
+      await expect(createExamEntry(adminCtx(session.db, fixture, 'req-schedule-audit-conflict'), {
+        ...candidate,
+        subjectId: fixture.secondSubjectId,
+        venue: 'Room 2',
+      })).rejects.toMatchObject({ code: 'EXAM_CONFLICT' });
+      const rejectedAuditRows = await session.db
+        .select()
+        .from(auditEvent)
+        .where(eq(auditEvent.requestId, 'req-schedule-audit-conflict'));
+      expect(rejectedAuditRows).toEqual([]);
+    } finally {
+      await session.db.execute(sql`drop trigger if exists fail_schedule_audit on audit_event`);
+      await session.db.execute(sql`drop function if exists fail_schedule_audit()`);
       await session.close();
     }
   });
@@ -206,7 +280,7 @@ describe('timetable conflicts at the PostgreSQL boundary', () => {
 
       const rows = await seeder.db.select().from(timetableEntry).where(eq(timetableEntry.academicTerm, fixture.academicTerm));
       expect(rows).toHaveLength(1);
-      expect(await countAuditEvents(seeder.db, 'timetable_entry.created')).toBe(1);
+      expect(await countAuditEvents(seeder.db, 'timetable_entry.created', rows[0]?.id)).toBe(1);
     } finally {
       await seeder.close();
     }

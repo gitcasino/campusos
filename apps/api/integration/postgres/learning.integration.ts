@@ -1,6 +1,6 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
-import { assignment, result, submission } from '@campusos/db';
+import { assignment, auditEvent, result, submission } from '@campusos/db';
 import { getAssignmentById, getNoteById } from '../../src/repositories/learning';
 import { createAssignment, createNote, createResult, deleteAssignment, deleteNote, upsertOwnSubmission } from '../../src/services/learning';
 import { createSession, withSessions } from './db';
@@ -195,6 +195,73 @@ describe('learning integrity at the PostgreSQL boundary', () => {
       expect(await countAuditEvents(session.db, 'assignment.archived', created.id)).toBe(0);
       expect(await countAuditEvents(session.db, 'assignment.deleted', created.id)).toBe(0);
     } finally {
+      await session.close();
+    }
+  });
+
+  it('rolls back a result write when its audit statement fails and audits only successful writes', async () => {
+    const session = createSession();
+    try {
+      const fixture = await seedBase(session.db);
+      const input = {
+        studentId: fixture.studentId,
+        subjectId: fixture.subjectId,
+        academicTerm: fixture.academicTerm,
+        assessmentType: 'exam' as const,
+        marksObtained: 84,
+        maxMarks: 100,
+      };
+
+      await session.db.execute(sql`
+        create or replace function fail_learning_audit() returns trigger language plpgsql as $$
+        begin
+          if new.action = 'result.created' then
+            raise exception 'forced audit failure';
+          end if;
+          return new;
+        end;
+        $$
+      `);
+      await session.db.execute(sql`
+        create trigger fail_learning_audit before insert on audit_event
+        for each row execute function fail_learning_audit()
+      `);
+
+      await expect(
+        createResult(adminCtx(session.db, fixture, 'req-audit-failure'), input)
+      ).rejects.toThrow(/forced audit failure/);
+
+      const rolledBack = await session.db.select().from(result).where(and(
+        eq(result.studentId, fixture.studentId),
+        eq(result.subjectId, fixture.subjectId),
+        eq(result.assessmentType, 'exam'),
+      ));
+      expect(rolledBack).toEqual([]);
+      const failedAuditRows = await session.db
+        .select()
+        .from(auditEvent)
+        .where(eq(auditEvent.requestId, 'req-audit-failure'));
+      expect(failedAuditRows).toEqual([]);
+
+      await session.db.execute(sql`drop trigger if exists fail_learning_audit on audit_event`);
+      await session.db.execute(sql`drop function if exists fail_learning_audit()`);
+
+      const successful = await createResult(adminCtx(session.db, fixture, 'req-audit-success'), input);
+      expect(await countAuditEvents(session.db, 'result.created', successful.id)).toBe(1);
+
+      await expect(
+        createResult(adminCtx(session.db, fixture, 'req-audit-duplicate'), input)
+      ).rejects.toMatchObject({ code: 'DUPLICATE_RESULT' });
+
+      expect(await countAuditEvents(session.db, 'result.created', successful.id)).toBe(1);
+      const duplicateAuditRows = await session.db
+        .select()
+        .from(auditEvent)
+        .where(eq(auditEvent.requestId, 'req-audit-duplicate'));
+      expect(duplicateAuditRows).toEqual([]);
+    } finally {
+      await session.db.execute(sql`drop trigger if exists fail_learning_audit on audit_event`);
+      await session.db.execute(sql`drop function if exists fail_learning_audit()`);
       await session.close();
     }
   });

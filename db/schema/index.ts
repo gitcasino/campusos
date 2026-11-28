@@ -26,6 +26,7 @@ import {
   numeric,
   jsonb,
   pgEnum,
+  unique,
   uniqueIndex,
   index,
   check,
@@ -290,6 +291,7 @@ export const result = pgTable('result', {
   createdAt: timestamp('created_at', { mode: 'date' }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { mode: 'date' }).defaultNow().notNull().$onUpdate(() => new Date()),
 }, (table) => ({
+  studentSubjectAssessmentUnique: unique('result_student_subject_assessment_unique').on(table.studentId, table.subjectId, table.assessmentType),
   studentTermIdx: index('result_student_term_idx').on(table.studentId, table.academicTerm),
   subjectIdx: index('result_subject_idx').on(table.subjectId),
   publicationStateIdx: index('result_publication_state_idx').on(table.publicationState),
@@ -402,6 +404,7 @@ export const feeRecord = pgTable('fee_record', {
   createdAt: timestamp('created_at', { mode: 'date' }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { mode: 'date' }).defaultNow().notNull().$onUpdate(() => new Date()),
 }, (table) => ({
+  studentTypeTermUnique: unique('fee_student_type_term_unique').on(table.studentId, table.feeType, table.academicTerm),
   studentTermIdx: index('fee_record_student_term_idx').on(table.studentId, table.academicTerm),
   statusIdx: index('fee_record_status_idx').on(table.status),
   dueDateIdx: index('fee_record_due_date_idx').on(table.dueDate),

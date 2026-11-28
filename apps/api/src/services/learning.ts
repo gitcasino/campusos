@@ -7,7 +7,7 @@ import { assertOfferingContext } from './academic';
 import * as peopleRepo from '../repositories/people';
 import * as learningRepo from '../repositories/learning';
 import * as scope from '../lib/scope';
-import { writeAudit } from '../lib/audit';
+import { auditFromContext } from '../lib/audit';
 import { computeGrade } from '../lib/grades';
 import { type ListQuery } from '../lib/pagination';
 import { business, conflict, forbidden, notFound } from '../lib/errors';
@@ -92,29 +92,28 @@ export async function createResult(ctx: AuthCtx, input: ResultInput): Promise<Re
   await assertStudentOfferingContext(ctx.db, key.studentId, key.subjectId);
   const duplicate = await learningRepo.findResultByBusinessKey(ctx.db, key);
   if (duplicate) throw duplicateResultError(duplicate.id);
+  const id = crypto.randomUUID();
   const created = await learningRepo.createResultAtomically(ctx.db, {
-    id: crypto.randomUUID(),
+    id,
     ...input,
     marksObtained: String(input.marksObtained),
     maxMarks: String(input.maxMarks),
     // Grade is derived centrally when not entered manually (spec.md §5.8).
     grade: input.grade ?? computeGrade(input.marksObtained, input.maxMarks),
     publicationState: 'draft',
-  });
+  }, auditFromContext(ctx, {
+    action: 'result.created',
+    resourceType: 'result',
+    resourceId: id,
+    outcome: 'success',
+    metadata: { studentId: input.studentId, subjectId: input.subjectId },
+  }));
   if (!created) {
     const duplicateAfter = await learningRepo.findResultByBusinessKey(ctx.db, key);
     if (duplicateAfter) throw duplicateResultError(duplicateAfter.id);
     await assertStudentOfferingContext(ctx.db, key.studentId, key.subjectId);
     throw business('RESULT_WRITE_REJECTED', 'Result could not be created');
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'result.created',
-    resourceType: 'result',
-    resourceId: created.id,
-    requestId: ctx.requestId,
-    metadata: { studentId: input.studentId, subjectId: input.subjectId },
-  });
   return created;
 }
 
@@ -155,23 +154,21 @@ export async function updateResult(ctx: AuthCtx, id: string, patch: Partial<Resu
     grade: grade ?? undefined,
     publicationState: patch.publicationState,
     publishedAt: patch.publicationState === 'published' && !wasPublished ? new Date() : existing.publishedAt,
-  });
+  }, auditFromContext(ctx, {
+    action: 'result.updated',
+    resourceType: 'result',
+    resourceId: id,
+    outcome: 'success',
+    metadata: {
+      published: patch.publicationState === 'published' && !wasPublished ? true : undefined,
+    },
+  }));
   if (!updated) {
     const current = await learningRepo.getResultById(ctx.db, id);
     if (!current) throw notFound('Result');
     await assertStudentOfferingContext(ctx.db, current.studentId, current.subjectId);
     throw business('RESULT_WRITE_REJECTED', 'Result could not be updated');
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'result.updated',
-    resourceType: 'result',
-    resourceId: id,
-    requestId: ctx.requestId,
-    metadata: {
-      published: patch.publicationState === 'published' && !wasPublished ? true : undefined,
-    },
-  });
   return updated;
 }
 
@@ -185,29 +182,21 @@ export async function deleteResult(ctx: AuthCtx, id: string) {
   if (!current) throw notFound('Result');
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (current.publicationState === 'draft') {
-      const deleted = await learningRepo.deleteResultAtomically(ctx.db, id);
-      if (deleted) {
-        await writeAudit(ctx.db, {
-          actorUserId: ctx.actorUserId,
-          action: 'result.deleted',
-          resourceType: 'result',
-          resourceId: id,
-          requestId: ctx.requestId,
-        });
-        return;
-      }
+      const deleted = await learningRepo.deleteResultAtomically(ctx.db, id, auditFromContext(ctx, {
+        action: 'result.deleted',
+        resourceType: 'result',
+        resourceId: id,
+        outcome: 'success',
+      }));
+      if (deleted) return;
     } else {
-      const archived = await learningRepo.archiveResultAtomically(ctx.db, id);
-      if (archived) {
-        await writeAudit(ctx.db, {
-          actorUserId: ctx.actorUserId,
-          action: 'result.archived',
-          resourceType: 'result',
-          resourceId: id,
-          requestId: ctx.requestId,
-        });
-        return;
-      }
+      const archived = await learningRepo.archiveResultAtomically(ctx.db, id, auditFromContext(ctx, {
+        action: 'result.archived',
+        resourceType: 'result',
+        resourceId: id,
+        outcome: 'success',
+      }));
+      if (archived) return;
     }
     current = await learningRepo.getResultById(ctx.db, id);
     if (!current) throw notFound('Result');
@@ -245,25 +234,24 @@ async function createNoteIn(ctx: AuthCtx, userId: string, input: NoteInput): Pro
     semester: input.semester,
   };
   await assertOfferingContext(ctx.db, context);
+  const id = crypto.randomUUID();
   const created = await learningRepo.createNoteAtomically(ctx.db, {
-    id: crypto.randomUUID(),
+    id,
     title: input.title,
     content: input.content,
     authorId: userId,
     publicationState: input.publicationState ?? 'draft',
     ...context,
-  });
+  }, auditFromContext(ctx, {
+    action: 'note.created',
+    resourceType: 'note',
+    resourceId: id,
+    outcome: 'success',
+  }));
   if (!created) {
     await assertOfferingContext(ctx.db, context);
     throw business('NOTE_WRITE_REJECTED', 'Note could not be created');
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'note.created',
-    resourceType: 'note',
-    resourceId: created.id,
-    requestId: ctx.requestId,
-  });
   return created;
 }
 
@@ -298,7 +286,12 @@ export async function updateNote(ctx: AuthCtx, userId: string, id: string, patch
     content: merged.content,
     publicationState: merged.publicationState ?? 'draft',
     ...context,
-  });
+  }, auditFromContext(ctx, {
+    action: 'note.updated',
+    resourceType: 'note',
+    resourceId: id,
+    outcome: 'success',
+  }));
   if (!updated) {
     const current = await learningRepo.getNoteById(ctx.db, id);
     if (!current) throw notFound('Note');
@@ -309,13 +302,6 @@ export async function updateNote(ctx: AuthCtx, userId: string, id: string, patch
     });
     throw business('NOTE_WRITE_REJECTED', 'Note could not be updated');
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'note.updated',
-    resourceType: 'note',
-    resourceId: id,
-    requestId: ctx.requestId,
-  });
   return updated;
 }
 
@@ -325,29 +311,21 @@ export async function deleteNote(ctx: AuthCtx, userId: string, id: string) {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     await assertCanManageSubject(ctx, userId, current.subjectId);
     if (current.publicationState === 'draft') {
-      const deleted = await learningRepo.deleteNoteAtomically(ctx.db, id, current.subjectId);
-      if (deleted) {
-        await writeAudit(ctx.db, {
-          actorUserId: ctx.actorUserId,
-          action: 'note.deleted',
-          resourceType: 'note',
-          resourceId: id,
-          requestId: ctx.requestId,
-        });
-        return;
-      }
+      const deleted = await learningRepo.deleteNoteAtomically(ctx.db, id, current.subjectId, auditFromContext(ctx, {
+        action: 'note.deleted',
+        resourceType: 'note',
+        resourceId: id,
+        outcome: 'success',
+      }));
+      if (deleted) return;
     } else {
-      const archived = await learningRepo.archiveNoteAtomically(ctx.db, id, current.subjectId);
-      if (archived) {
-        await writeAudit(ctx.db, {
-          actorUserId: ctx.actorUserId,
-          action: 'note.archived',
-          resourceType: 'note',
-          resourceId: id,
-          requestId: ctx.requestId,
-        });
-        return;
-      }
+      const archived = await learningRepo.archiveNoteAtomically(ctx.db, id, current.subjectId, auditFromContext(ctx, {
+        action: 'note.archived',
+        resourceType: 'note',
+        resourceId: id,
+        outcome: 'success',
+      }));
+      if (archived) return;
     }
     current = await learningRepo.getNoteById(ctx.db, id);
     if (!current) throw notFound('Note');
@@ -385,8 +363,9 @@ export async function createAssignment(ctx: AuthCtx, userId: string, input: Assi
     semester: input.semester,
   };
   await assertOfferingContext(ctx.db, context);
+  const id = crypto.randomUUID();
   const created = await learningRepo.createAssignmentAtomically(ctx.db, {
-    id: crypto.randomUUID(),
+    id,
     title: input.title,
     description: input.description,
     authorId: userId,
@@ -395,19 +374,17 @@ export async function createAssignment(ctx: AuthCtx, userId: string, input: Assi
     maxMarks: String(input.maxMarks),
     publicationState: input.publicationState ?? 'draft',
     ...context,
-  });
+  }, auditFromContext(ctx, {
+    action: 'assignment.created',
+    resourceType: 'assignment',
+    resourceId: id,
+    outcome: 'success',
+    metadata: { subjectId: input.subjectId, courseId: input.courseId, semester: input.semester },
+  }));
   if (!created) {
     await assertOfferingContext(ctx.db, context);
     throw business('ASSIGNMENT_WRITE_REJECTED', 'Assignment could not be created');
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'assignment.created',
-    resourceType: 'assignment',
-    resourceId: created.id,
-    requestId: ctx.requestId,
-    metadata: { subjectId: input.subjectId, courseId: input.courseId, semester: input.semester },
-  });
   return created;
 }
 
@@ -445,7 +422,12 @@ export async function updateAssignment(ctx: AuthCtx, userId: string, id: string,
     maxMarks: String(merged.maxMarks),
     publicationState: merged.publicationState ?? 'draft',
     ...context,
-  });
+  }, auditFromContext(ctx, {
+    action: 'assignment.updated',
+    resourceType: 'assignment',
+    resourceId: id,
+    outcome: 'success',
+  }));
   if (!updated) {
     const current = await learningRepo.getAssignmentById(ctx.db, id);
     if (!current) throw notFound('Assignment');
@@ -456,13 +438,6 @@ export async function updateAssignment(ctx: AuthCtx, userId: string, id: string,
     });
     throw business('ASSIGNMENT_WRITE_REJECTED', 'Assignment could not be updated');
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'assignment.updated',
-    resourceType: 'assignment',
-    resourceId: id,
-    requestId: ctx.requestId,
-  });
   return updated;
 }
 
@@ -477,29 +452,21 @@ export async function deleteAssignment(ctx: AuthCtx, userId: string, id: string)
   for (let attempt = 0; attempt < 3; attempt += 1) {
     await assertCanManageSubject(ctx, userId, current.subjectId);
     if (current.publicationState === 'draft') {
-      const deleted = await learningRepo.deleteAssignmentAtomically(ctx.db, id, current.subjectId);
-      if (deleted) {
-        await writeAudit(ctx.db, {
-          actorUserId: ctx.actorUserId,
-          action: 'assignment.deleted',
-          resourceType: 'assignment',
-          resourceId: id,
-          requestId: ctx.requestId,
-        });
-        return;
-      }
+      const deleted = await learningRepo.deleteAssignmentAtomically(ctx.db, id, current.subjectId, auditFromContext(ctx, {
+        action: 'assignment.deleted',
+        resourceType: 'assignment',
+        resourceId: id,
+        outcome: 'success',
+      }));
+      if (deleted) return;
     } else {
-      const archived = await learningRepo.archiveAssignmentAtomically(ctx.db, id, current.subjectId);
-      if (archived) {
-        await writeAudit(ctx.db, {
-          actorUserId: ctx.actorUserId,
-          action: 'assignment.archived',
-          resourceType: 'assignment',
-          resourceId: id,
-          requestId: ctx.requestId,
-        });
-        return;
-      }
+      const archived = await learningRepo.archiveAssignmentAtomically(ctx.db, id, current.subjectId, auditFromContext(ctx, {
+        action: 'assignment.archived',
+        resourceType: 'assignment',
+        resourceId: id,
+        outcome: 'success',
+      }));
+      if (archived) return;
     }
     const currentSubmissions = await learningRepo.countSubmissionsForAssignment(ctx.db, id);
     if (currentSubmissions > 0) {
@@ -519,7 +486,15 @@ export interface SubmissionInput {
   content?: string;
 }
 
-const LOCKED = ['graded', 'returned'];
+const EDITABLE_SUBMISSION_STATUSES = ['not_submitted', 'submitted', 'late'] as const;
+
+function isEditableSubmission(status: string) {
+  return (EDITABLE_SUBMISSION_STATUSES as readonly string[]).includes(status);
+}
+
+function lockedSubmissionError(status: string) {
+  return conflict('Submission already graded and cannot be changed', { status });
+}
 
 function submissionStatusFor(now: Date, dueDate: string): 'submitted' | 'late' {
   const due = new Date(`${dueDate}T23:59:59.999Z`);
@@ -549,22 +524,33 @@ export async function upsertOwnSubmission(
     throw notFound('Assignment');
   }
   const existing = await learningRepo.getSubmissionForStudent(ctx.db, assignmentId, studentId);
-  if (existing && LOCKED.includes(existing.status)) {
-    throw conflict('Submission already graded and cannot be changed', { status: existing.status });
+  if (existing && !isEditableSubmission(existing.status)) {
+    throw lockedSubmissionError(existing.status);
   }
   if (!input.content || input.content.trim().length === 0) {
     throw business('SUBMISSION_EMPTY', 'Submission content is required');
   }
   const status = submissionStatusFor(new Date(), assignment.dueDate);
+  const id = crypto.randomUUID();
   const row = await learningRepo.upsertSubmission(ctx.db, {
-    id: crypto.randomUUID(),
+    id,
     assignmentId,
     studentId,
     content: input.content,
     submittedAt: new Date(),
     status,
-  });
+  }, auditFromContext(ctx, {
+    action: existing ? 'submission.updated' : 'submission.created',
+    resourceType: 'submission',
+    resourceId: existing?.id ?? id,
+    outcome: 'success',
+    metadata: { fields: ['content', 'status'] },
+  }));
   if (!row) {
+    const currentSubmission = await learningRepo.getSubmissionForStudent(ctx.db, assignmentId, studentId);
+    if (currentSubmission && !isEditableSubmission(currentSubmission.status)) {
+      throw lockedSubmissionError(currentSubmission.status);
+    }
     const current = await learningRepo.getAssignmentById(ctx.db, assignmentId);
     if (!current) throw notFound('Assignment');
     if (current.publicationState !== 'published') throw forbidden('Assignment is not published');
@@ -600,7 +586,13 @@ export async function gradeSubmission(
     feedback: input.feedback,
     gradedAt: new Date(),
     status: input.return ? 'returned' : 'graded',
-  });
+  }, auditFromContext(ctx, {
+    action: 'submission.graded',
+    resourceType: 'submission',
+    resourceId: submissionId,
+    outcome: 'success',
+    metadata: { marks: input.marks, returned: input.return },
+  }));
   if (!updated) {
     const current = await learningRepo.getSubmissionById(ctx.db, submissionId);
     if (!current) throw notFound('Submission');
@@ -608,14 +600,6 @@ export async function gradeSubmission(
     if (!currentAssignment) throw notFound('Assignment');
     throw business('SUBMISSION_WRITE_REJECTED', 'Submission could not be graded');
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'submission.graded',
-    resourceType: 'submission',
-    resourceId: submissionId,
-    requestId: ctx.requestId,
-    metadata: { marks: input.marks, returned: input.return },
-  });
   return updated;
 }
 

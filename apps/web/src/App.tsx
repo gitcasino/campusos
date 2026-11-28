@@ -1,25 +1,27 @@
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { lazy } from 'react';
 import type { ReactNode } from 'react';
+import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './hooks/useAuth';
 import { Layout } from './components/Layout';
 import { Login } from './pages/Login';
 import { Dashboard } from './pages/Dashboard';
-import { AssistantPage } from './pages/Assistant';
-import { ReportsPage } from './pages/Reports';
-import { StudentsPage } from './pages/Students';
-import { FacultyPage } from './pages/Faculty';
-import { CatalogPage } from './pages/Catalog';
-import { OfferingsPage } from './pages/Offerings';
-import { TimetablePage } from './pages/Timetable';
-import { ExamsPage } from './pages/Exams';
-import { ResultsPage } from './pages/Results';
-import { NotesPage } from './pages/Notes';
-import { AssignmentsPage } from './pages/Assignments';
-import { SubmissionsPage } from './pages/Submissions';
-import { CircularsPage } from './pages/Circulars';
-import { FeesPage } from './pages/Fees';
-import { AuditPage } from './pages/Audit';
-import { Settings } from './pages/Settings';
+
+const AssistantPage = lazy(() => import('./pages/Assistant').then(({ AssistantPage }) => ({ default: AssistantPage })));
+const ReportsPage = lazy(() => import('./pages/Reports').then(({ ReportsPage }) => ({ default: ReportsPage })));
+const StudentsPage = lazy(() => import('./pages/Students').then(({ StudentsPage }) => ({ default: StudentsPage })));
+const FacultyPage = lazy(() => import('./pages/Faculty').then(({ FacultyPage }) => ({ default: FacultyPage })));
+const CatalogPage = lazy(() => import('./pages/Catalog').then(({ CatalogPage }) => ({ default: CatalogPage })));
+const OfferingsPage = lazy(() => import('./pages/Offerings').then(({ OfferingsPage }) => ({ default: OfferingsPage })));
+const TimetablePage = lazy(() => import('./pages/Timetable').then(({ TimetablePage }) => ({ default: TimetablePage })));
+const ExamsPage = lazy(() => import('./pages/Exams').then(({ ExamsPage }) => ({ default: ExamsPage })));
+const ResultsPage = lazy(() => import('./pages/Results').then(({ ResultsPage }) => ({ default: ResultsPage })));
+const NotesPage = lazy(() => import('./pages/Notes').then(({ NotesPage }) => ({ default: NotesPage })));
+const AssignmentsPage = lazy(() => import('./pages/Assignments').then(({ AssignmentsPage }) => ({ default: AssignmentsPage })));
+const SubmissionsPage = lazy(() => import('./pages/Submissions').then(({ SubmissionsPage }) => ({ default: SubmissionsPage })));
+const CircularsPage = lazy(() => import('./pages/Circulars').then(({ CircularsPage }) => ({ default: CircularsPage })));
+const FeesPage = lazy(() => import('./pages/Fees').then(({ FeesPage }) => ({ default: FeesPage })));
+const AuditPage = lazy(() => import('./pages/Audit').then(({ AuditPage }) => ({ default: AuditPage })));
+const Settings = lazy(() => import('./pages/Settings').then(({ Settings }) => ({ default: Settings })));
 
 /*
  * UI-level route guards for usability (spec.md 10.4 + section 4.2/4.3).
@@ -45,7 +47,7 @@ function RequireAuth({ children }: { children: ReactNode }) {
   const { user, isLoading } = useAuth();
 
   if (isLoading) {
-    return null;
+    return <span role="status" aria-live="polite" className="sr-only">Checking your session…</span>;
   }
   return user ? <>{children}</> : <Navigate to="/login" replace />;
 }
@@ -54,7 +56,7 @@ function RequireRole({ roles, children }: { roles: Role[]; children: ReactNode }
   const { user, isLoading } = useAuth();
 
   if (isLoading) {
-    return null;
+    return <span role="status" aria-live="polite" className="sr-only">Checking your access…</span>;
   }
   if (!user || !roles.includes(user.role)) {
     return <Navigate to="/" replace />;

@@ -5,8 +5,11 @@ import { drizzle } from 'drizzle-orm/neon-http';
 import { neon } from '@neondatabase/serverless';
 import * as schema from '@campusos/db';
 
-export function createDbClient(databaseUrl: string) {
-  const sql = neon(databaseUrl);
+export function createDbClient(databaseUrl: string, signal?: AbortSignal) {
+  const sql = neon(
+    databaseUrl,
+    signal ? { fetchOptions: { signal } } : undefined
+  );
   return drizzle(sql, { schema });
 }
 

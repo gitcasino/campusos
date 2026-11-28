@@ -168,6 +168,53 @@ describe('updateStudent', () => {
   });
 });
 
+describe('updateStudent with audit', () => {
+  const audit = {
+    actorUserId: 'u1',
+    action: 'student.updated',
+    resourceType: 'student',
+    resourceId: 'st1',
+    requestId: 'req-1',
+    metadata: { fields: ['firstName'] },
+  };
+
+  it('appends a guarded audit insert to the same batch and returns the row', async () => {
+    const { db, queries } = createRecordingDb([
+      [studentRow({ firstName: 'Grace' })],
+      [],
+    ]);
+
+    const row = await updateStudent(db, 'st1', { firstName: 'Grace' }, audit);
+
+    expect(row).toMatchObject({ id: 'st1', firstName: 'Grace' });
+    expect(queries).toHaveLength(2);
+    expect(queries[0].sql).toContain('update "student" set "first_name" = $1');
+    expect(queries[1].sql).toContain('insert into "audit_event"');
+    expect(queries[1].sql).toContain('exists (select 1 from "student" where "student"."id" = $');
+  });
+
+  it('propagates a failed audit statement without a separate audit write', async () => {
+    const { db, queries } = createRecordingDb([
+      [studentRow()],
+      new Error('audit insert failed'),
+    ]);
+
+    await expect(updateStudent(db, 'st1', { firstName: 'Grace' }, audit)).rejects.toThrow(
+      'audit insert failed'
+    );
+    expect(queries).toHaveLength(2);
+    expect(queries[1].sql).toContain('insert into "audit_event"');
+  });
+
+  it('returns null when the update matches no student', async () => {
+    const { db, queries } = createRecordingDb([[], []]);
+
+    await expect(updateStudent(db, 'missing', { firstName: 'X' }, audit)).resolves.toBeNull();
+    expect(queries).toHaveLength(2);
+    expect(queries[1].sql).toContain('exists (select 1 from "student" where "student"."id" = $');
+  });
+});
+
 describe('listFaculty', () => {
   it('applies department, status, and search filters', async () => {
     const { db, queries } = createRecordingDb([[facultyRow()], [countRow(9)]]);
@@ -235,6 +282,31 @@ describe('updateFaculty', () => {
   });
 });
 
+describe('updateFaculty with audit', () => {
+  const audit = {
+    actorUserId: 'u2',
+    action: 'faculty.updated',
+    resourceType: 'faculty',
+    resourceId: 'fa1',
+    requestId: 'req-2',
+  };
+
+  it('appends a guarded audit insert to the same batch and returns the row', async () => {
+    const { db, queries } = createRecordingDb([
+      [facultyRow({ department: 'ECE' })],
+      [],
+    ]);
+
+    const row = await updateFaculty(db, 'fa1', { department: 'ECE' }, audit);
+
+    expect(row).toMatchObject({ id: 'fa1', department: 'ECE' });
+    expect(queries).toHaveLength(2);
+    expect(queries[0].sql).toContain('update "faculty" set "department" = $1');
+    expect(queries[1].sql).toContain('insert into "audit_event"');
+    expect(queries[1].sql).toContain('exists (select 1 from "faculty" where "faculty"."id" = $');
+  });
+});
+
 describe('getUserById', () => {
   it('returns the user row', async () => {
     const { db, queries } = createRecordingDb([
@@ -259,16 +331,16 @@ describe('getUserByEmail', () => {
     const { db, queries } = createRecordingDb([
       [tableRow(user, { id: 'u1', name: 'Ada', email: 'ada@example.com', emailVerified: true, image: null, role: 'student', bio: null, phone: null, disabledAt: null, createdAt, updatedAt })],
     ]);
-    await expect(getUserByEmail(db, 'ada@example.com')).resolves.toMatchObject({ id: 'u1' });
-    expect(queries[0].sql).toContain('where "user"."email" = $1 limit $2');
+    await expect(getUserByEmail(db, ' ADA@EXAMPLE.COM ')).resolves.toMatchObject({ id: 'u1' });
+    expect(queries[0].sql).toContain('where lower("user"."email") = $1 limit $2');
     expect(queries[0].params).toEqual(['ada@example.com', 1]);
   });
 
   it('returns null when no user has that email', async () => {
     const { db, queries } = createRecordingDb([[]]);
-    await expect(getUserByEmail(db, 'nobody@example.com')).resolves.toBeNull();
+    await expect(getUserByEmail(db, 'NOBODY@EXAMPLE.COM')).resolves.toBeNull();
     expect(queries).toHaveLength(1);
-    expect(queries[0].sql).toContain('where "user"."email" = $1 limit $2');
+    expect(queries[0].sql).toContain('where lower("user"."email") = $1 limit $2');
     expect(queries[0].params).toEqual(['nobody@example.com', 1]);
   });
 });

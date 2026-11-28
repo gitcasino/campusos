@@ -2,7 +2,10 @@ import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
-import campusLogo from '../../../../assets/campusos_logo.png';
+import logo102Webp from '../assets/campusos_logo_102.webp';
+import logo204Webp from '../assets/campusos_logo_204.webp';
+import logo102Png from '../assets/campusos_logo_102.png';
+import logo204Png from '../assets/campusos_logo_204.png';
 
 /*
  * Login page. Form submissions go to the CampusOS auth API through useAuth
@@ -43,7 +46,17 @@ export function Login() {
         <div className="login-card">
           <div className="login-header">
             <div className="login-logo">
-              <img src={campusLogo} alt="CampusOS logo" />
+              <picture>
+                <source type="image/webp" srcSet={`${logo102Webp} 102w, ${logo204Webp} 204w`} sizes="102px" />
+                <img
+                  src={logo102Png}
+                  srcSet={`${logo102Png} 102w, ${logo204Png} 204w`}
+                  sizes="102px"
+                  width={102}
+                  height={112}
+                  alt="CampusOS logo"
+                />
+              </picture>
             </div>
             <h1 className="login-title">Welcome Back</h1>
             <p className="login-subtitle">Sign in to continue to CampusOS</p>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { Outlet, useLocation, Link } from 'react-router-dom';
 import { Sidebar } from './Sidebar';
 import { Navbar } from './Navbar';
@@ -252,12 +252,15 @@ export function Layout() {
 
   return (
     <>
+      <a className="skip-link" href="#mainContent">Skip to main content</a>
       <div className="dashboard">
         <Sidebar isOpen={sidebarOpen} onClose={() => setSidebarOpen(false)} />
 
         <main className="main-content">
           <Navbar title={meta.title} breadcrumb={meta.breadcrumb} searchPlaceholder={meta.searchPlaceholder} />
-          <Outlet />
+          <Suspense fallback={<span role="status" aria-live="polite" className="sr-only">Loading page…</span>}>
+            <Outlet />
+          </Suspense>
           <footer className="site-footer">
             <p>Copyright © 2026 CampusOS · College Management System</p>
           </footer>

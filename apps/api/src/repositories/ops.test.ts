@@ -6,28 +6,35 @@
 
 import { describe, expect, it } from 'vitest';
 import { circular, feeRecord } from '@campusos/db';
+import { ADVISORY_RESOURCE_NAMESPACE, advisoryKey } from '../db/offeringLock';
+import { auditFromContext, prepareAuditEvent } from '../lib/audit';
 import type { ListQuery } from '../lib/pagination';
 import {
   archiveCircular,
+  createFeeAtomically,
   dashboardMetrics,
   deleteCircular,
+  deleteFeeAtomically,
   deleteFeeRecord,
   findFeeByBusinessKey,
   getCircularById,
   getFeeById,
+  getVisibleCircularById,
   insertCircular,
   insertFee,
   listAuditEvents,
   listCirculars,
   listFees,
+  listPublishedCircularFeeds,
   pendingGradingCount,
   draftResultCount,
   reportAggregates,
   upcomingAssignmentsForSubjects,
   updateCircular,
   updateFee,
+  updateFeeAtomically,
 } from './ops';
-import { countRow, createRecordingDb, tableRow } from './recordingClient';
+import { countRow, createRecordingDb, oneRow, tableRow } from './recordingClient';
 
 const page1: ListQuery = { page: 1, pageSize: 20 };
 const isoDate = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -77,33 +84,34 @@ describe('listCirculars', () => {
     expect(page.total).toBe(2);
     expect(queries[0].sql).toContain('inner join "user" on "user"."id" = "circular"."author_id"');
     expect(queries[0].sql).toContain(
-      'where ("circular"."title" ilike $1 and "circular"."state" = $2 and ("circular"."expires_at" is null or "circular"."expires_at" > $3))'
+      'where (("circular"."published_at" is null or "circular"."published_at" <= now()) and "circular"."title" ilike $1 and "circular"."state" = $2 and ("circular"."expires_at" is null or "circular"."expires_at" > now()))'
     );
     expect(queries[0].sql).toContain(
-      'order by "circular"."published_at" desc, "circular"."created_at" desc limit $4'
+      'order by "circular"."published_at" desc, "circular"."created_at" desc limit $3'
     );
-    expect(queries[0].params[0]).toBe('%ann%');
-    expect(queries[0].params[1]).toBe('published');
-    expect(String(queries[0].params[2])).toMatch(isoDate);
-    expect(queries[0].params[3]).toBe(20);
+    expect(queries[0].params).toEqual(['%ann%', 'published', 20]);
     expect(queries[1].sql).toContain('select count(*) from "circular"');
     expect(queries[1].sql).not.toContain('join');
-    expect(String(queries[1].params[2])).toMatch(isoDate);
+    expect(queries[1].params).toEqual(['%ann%', 'published']);
   });
 
   it('filters by an explicit state', async () => {
     const { db, queries } = createRecordingDb([[], [countRow(0)]]);
     const page = await listCirculars(db, page1, { state: 'draft' });
     expect(page).toEqual({ rows: [], total: 0 });
-    expect(queries[0].sql).toContain('where "circular"."state" = $1');
+    expect(queries[0].sql).toContain(
+      'where (("circular"."published_at" is null or "circular"."published_at" <= now()) and "circular"."state" = $1)'
+    );
     expect(queries[0].params).toEqual(['draft', 20]);
     expect(queries[1].params).toEqual(['draft']);
   });
 
-  it('lists unfiltered circulars on page one', async () => {
+  it('lists unfiltered circulars on page one but still excludes future publication times', async () => {
     const { db, queries } = createRecordingDb([[], [countRow(0)]]);
     await listCirculars(db, page1);
-    expect(queries[0].sql).not.toContain('where');
+    expect(queries[0].sql).toContain(
+      'where ("circular"."published_at" is null or "circular"."published_at" <= now())'
+    );
     expect(queries[0].params).toEqual([20]);
   });
 });
@@ -121,6 +129,34 @@ describe('getCircularById', () => {
     expect(queries).toHaveLength(1);
     expect(queries[0].sql).toContain('where "circular"."id" = $1 limit $2');
     expect(queries[0].params).toEqual(['missing', 1]);
+  });
+});
+
+describe('getVisibleCircularById', () => {
+  it('requires an id and a publication time that has arrived', async () => {
+    const { db, queries } = createRecordingDb([[circularRow()]]);
+    await expect(getVisibleCircularById(db, 'cir1')).resolves.toMatchObject({ id: 'cir1' });
+    expect(queries[0].sql).toContain(
+      'where ("circular"."id" = $1 and "circular"."state" = $2 and ("circular"."published_at" is null or "circular"."published_at" <= now()) and ("circular"."expires_at" is null or "circular"."expires_at" > now())) limit $3'
+    );
+    expect(queries[0].params).toEqual(['cir1', 'published', 1]);
+  });
+});
+
+describe('listPublishedCircularFeeds', () => {
+  it('uses the shared DB-time publication and expiry predicates', async () => {
+    const publishedAt = new Date('2026-03-01T00:00:00.000Z');
+    const { db, queries } = createRecordingDb([
+      [oneRow('circular', 'Annual day', publishedAt, null)],
+    ]);
+    await expect(listPublishedCircularFeeds(db)).resolves.toEqual([
+      { kind: 'circular', title: 'Annual day', publishedAt, expiresAt: null },
+    ]);
+    expect(queries[0].sql).toContain(
+      'where ("circular"."state" = $1 and ("circular"."published_at" is null or "circular"."published_at" <= now()) and ("circular"."expires_at" is null or "circular"."expires_at" > now()))'
+    );
+    expect(queries[0].sql).toContain('order by "circular"."published_at" desc limit $2');
+    expect(queries[0].params).toEqual(['published', 6]);
   });
 });
 
@@ -148,7 +184,7 @@ describe('updateCircular', () => {
     const row = await updateCircular(db, 'cir1', { state: 'archived' });
     expect(row?.state).toBe('archived');
     expect(queries).toHaveLength(2);
-    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[0].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, advisoryKey('circular', 'cir1')]);
     expect(queries[1].sql).toContain(
       'update "circular" set "state" = $1, "updated_at" = $2 where "circular"."id" = $3'
     );
@@ -172,7 +208,7 @@ describe('deleteCircular', () => {
     const { db, queries } = createRecordingDb([[], [circularRow({ state: 'draft' })]]);
     await expect(deleteCircular(db, 'cir1')).resolves.toMatchObject({ id: 'cir1' });
     expect(queries).toHaveLength(2);
-    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[0].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, advisoryKey('circular', 'cir1')]);
     expect(queries[1].sql).toContain('delete from "circular"');
     expect(queries[1].sql).toContain('"circular"."state" = \'draft\'');
     expect(queries[1].params).toEqual(['cir1']);
@@ -552,5 +588,157 @@ describe('reportAggregates', () => {
     expect(queries[1].params).toEqual([]);
     expect(queries[2].sql).toContain('where "result"."publication_state" = $1 group by');
     expect(queries[2].params).toEqual(['published', 10]);
+  });
+});
+
+describe('audited atomic ops writes', () => {
+  const audit = auditFromContext(
+    { actorUserId: 'u1', requestId: 'req-1', role: 'admin' },
+    { action: 'circular.created', resourceType: 'circular', resourceId: 'cir1', outcome: 'success' }
+  );
+  const feeAudit = auditFromContext(
+    { actorUserId: 'u1', requestId: 'req-1', role: 'admin' },
+    { action: 'fee.updated', resourceType: 'fee_record', resourceId: 'f1', outcome: 'success' }
+  );
+
+  it('appends a deterministic guarded audit statement to a circular insert', async () => {
+    const { db, queries } = createRecordingDb([[circularRow({ id: 'cir1' })], []]);
+
+    await expect(insertCircular(db, {
+      id: 'cir1',
+      title: 'Notice',
+      body: 'Body',
+      authorId: 'u1',
+      state: 'draft',
+    }, audit)).resolves.toMatchObject({ id: 'cir1' });
+
+    expect(queries).toHaveLength(2);
+    expect(queries[0].sql).toContain('insert into "circular"');
+    expect(queries[1].sql).toContain('insert into "audit_event"');
+    expect(queries[1].sql).toContain('exists (select 1 from "circular" where "circular"."id"');
+    expect(queries[1].sql).toContain('pg_current_xact_id()::xid');
+    expect(queries[1].params[0]).toBe(prepareAuditEvent(audit).id);
+  });
+
+  it('propagates a failing audit statement from the same circular insert batch', async () => {
+    const { db, queries } = createRecordingDb([[circularRow({ id: 'cir1' })], new Error('audit down')]);
+
+    await expect(insertCircular(db, {
+      id: 'cir1',
+      title: 'Notice',
+      body: 'Body',
+      authorId: 'u1',
+      state: 'draft',
+    }, audit)).rejects.toThrow('audit down');
+
+    expect(queries).toHaveLength(2);
+    expect(queries[0].sql).toContain('insert into "circular"');
+    expect(queries[1].sql).toContain('insert into "audit_event"');
+  });
+
+  it('guards circular updates on the row and archives on the archived state', async () => {
+    const { db, queries } = createRecordingDb([[], [circularRow({ id: 'cir1' })], []]);
+    await updateCircular(db, 'cir1', { title: 'New' }, { ...audit, action: 'circular.updated' });
+    expect(queries[2].sql).toContain('exists (select 1 from "circular" where "circular"."id"');
+    expect(queries[2].sql).toContain('pg_current_xact_id()::xid');
+
+    const { db: archiveDb, queries: archiveQueries } = createRecordingDb([[], [circularRow({ id: 'cir1' })], []]);
+    await archiveCircular(archiveDb, 'cir1', { ...audit, action: 'circular.archived' });
+    expect(archiveQueries[2].sql).toContain('archived_circular."state" = \'archived\'');
+    expect(archiveQueries[2].sql).toContain('pg_current_xact_id()::xid');
+  });
+
+  it('guards circular deletes on the row being gone', async () => {
+    const { db, queries } = createRecordingDb([[], [circularRow({ id: 'cir1' })], []]);
+    await expect(deleteCircular(db, 'cir1', { ...audit, action: 'circular.deleted' })).resolves.toMatchObject({ id: 'cir1' });
+    expect(queries[2].sql).toContain('not exists (select 1 from "circular" where "circular"."id"');
+  });
+
+  it('appends a guarded audit after the fee read-back', async () => {
+    const { db, queries } = createRecordingDb([[], [oneRow('f1')], [feeRow()], []]);
+
+    await expect(createFeeAtomically(db, {
+      id: 'f1',
+      studentId: 'st1',
+      feeType: 'tuition',
+      academicTerm: '2026S',
+      amountDue: '1000.00',
+      amountPaid: '0',
+      dueDate: '2026-04-01',
+      status: 'unpaid',
+    }, { ...feeAudit, action: 'fee.created' })).resolves.toMatchObject({ id: 'f1' });
+
+    expect(queries).toHaveLength(4);
+    expect(queries[0].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, advisoryKey('fee', 'st1', 'tuition', '2026S')]);
+    expect(queries[3].sql).toContain('insert into "audit_event"');
+    expect(queries[3].sql).toContain('exists (select 1 from "fee_record" where "fee_record"."id"');
+    expect(queries[3].sql).toContain('pg_current_xact_id()::xid');
+    expect(queries[3].params[0]).toBe(prepareAuditEvent({ ...feeAudit, action: 'fee.created' }).id);
+  });
+
+  it('mirrors the fee optimistic concurrency preconditions in the audit guard', async () => {
+    const { db, queries } = createRecordingDb([[], [oneRow('f1')], [feeRow()], []]);
+
+    await expect(updateFeeAtomically(db, 'f1', {
+      amountPaid: '500.00',
+      expectedAmountDue: '1000.00',
+      expectedAmountPaid: '400.00',
+      expectedPaymentReference: null,
+      expectedDueDate: '2026-04-01',
+      expectedStatus: 'partially_paid',
+    }, feeAudit)).resolves.toMatchObject({ id: 'f1' });
+
+    expect(queries).toHaveLength(4);
+    expect(queries[0].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, advisoryKey('fee-id', 'f1')]);
+    expect(queries[3].sql).toContain('insert into "audit_event"');
+    expect(queries[3].sql).toContain('audited_fee."amount_due"');
+    expect(queries[3].sql).toContain('audited_fee."amount_paid"');
+    expect(queries[3].sql).toContain('audited_fee."payment_reference" is null');
+    expect(queries[3].sql).toContain('audited_fee."due_date"');
+    expect(queries[3].sql).toContain('audited_fee."status"');
+    expect(queries[3].sql).toContain('pg_current_xact_id()::xid');
+  });
+
+  it('guards the audit statement when a conditional fee write misses', async () => {
+    const { db, queries } = createRecordingDb([[], [], [feeRow()], []]);
+
+    await expect(updateFeeAtomically(db, 'f1', {
+      amountPaid: '500.00',
+      expectedAmountDue: '1000.00',
+      expectedAmountPaid: '1.00',
+      expectedPaymentReference: null,
+      expectedDueDate: '2026-04-01',
+      expectedStatus: 'partially_paid',
+    }, feeAudit)).resolves.toBeNull();
+
+    expect(queries).toHaveLength(4);
+    expect(queries[3].sql).toContain('audited_fee."amount_paid"');
+    expect(queries[3].sql).toContain('pg_current_xact_id()::xid');
+  });
+
+  it('propagates a failing fee audit statement from the same batch', async () => {
+    const { db, queries } = createRecordingDb([[], [oneRow('f1')], [feeRow()], new Error('audit down')]);
+
+    await expect(createFeeAtomically(db, {
+      id: 'f1',
+      studentId: 'st1',
+      feeType: 'tuition',
+      academicTerm: '2026S',
+      amountDue: '1000.00',
+      amountPaid: '0',
+      dueDate: '2026-04-01',
+      status: 'unpaid',
+    }, { ...feeAudit, action: 'fee.created' })).rejects.toThrow('audit down');
+
+    expect(queries).toHaveLength(4);
+    expect(queries[1].sql).toContain('insert into "fee_record"');
+    expect(queries[3].sql).toContain('insert into "audit_event"');
+  });
+
+  it('guards fee deletes on the row being gone', async () => {
+    const { db, queries } = createRecordingDb([[], [oneRow('f1')], []]);
+    await expect(deleteFeeAtomically(db, 'f1', { ...feeAudit, action: 'fee.deleted' })).resolves.toBe(true);
+    expect(queries[0].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, advisoryKey('fee-id', 'f1')]);
+    expect(queries[2].sql).toContain('not exists (select 1 from "fee_record" where "fee_record"."id"');
   });
 });

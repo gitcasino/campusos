@@ -1,6 +1,6 @@
 // Batch 4C — service-layer tests for services/ops.ts.
-// All repository modules, lib/scope, and lib/audit are mocked; lib/errors and
-// lib/pagination stay real, service logic stays real.
+// All repository modules and lib/scope are mocked; lib/errors,
+// lib/pagination and lib/audit stay real, service logic stays real.
 // Clock control: patchFee overdue math, circular publish timestamps, and the
 // facultyDashboard weekday use fake Date timers, restored after every test.
 // Quirks asserted as current behavior:
@@ -10,13 +10,11 @@
 // - deleteFee guard needs BOTH a non-unpaid status AND amountPaid > 0
 //   (unpaid rows with payments, and paid rows with zero, are deletable);
 // - createCircular keeps an explicit publishedAt even in draft state;
-// - updateCircular has no null check: a race miss still audits with
-//   metadata.state undefined and returns the non-null-asserted null;
 // - globalSearch default role is student (nullish coalescing).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Database } from '../db/client';
-import { writeAudit } from '../lib/audit';
+import { auditFromContext } from '../lib/audit';
 import type { ListQuery } from '../lib/pagination';
 import * as academicRepo from '../repositories/academic';
 import * as learningRepo from '../repositories/learning';
@@ -51,7 +49,6 @@ vi.mock('../repositories/schedule');
 vi.mock('../repositories/people');
 vi.mock('../repositories/academic');
 vi.mock('../lib/scope');
-vi.mock('../lib/audit');
 
 const db = {} as Database;
 const ctx: AuthCtx = { db, actorUserId: 'user-1', requestId: 'req-1' };
@@ -64,6 +61,10 @@ function expectSequence(...mocks: Array<{ mock: { invocationCallOrder: number[] 
   for (let i = 1; i < orders.length; i++) {
     expect(orders[i]).toBeGreaterThan(orders[i - 1]);
   }
+}
+
+function audited(action: string) {
+  return expect.objectContaining({ action, outcome: 'success' });
 }
 
 function freezeClock() {
@@ -100,7 +101,6 @@ describe('createFee', () => {
       message: 'Amount due cannot be negative',
     });
     expect(opsRepo.createFeeAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('normalizes amountDue via toFixed(2), seeds amountPaid/status, and audits with the raw number', async () => {
@@ -125,16 +125,16 @@ describe('createFee', () => {
       dueDate: '2026-12-31',
       paymentReference: 'REF-9',
       status: 'unpaid',
-    });
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    }, expect.objectContaining({ action: 'fee.created', outcome: 'success' }));
+    const call = vi.mocked(opsRepo.createFeeAtomically).mock.calls[0];
+    const id = String(call[1].id);
+    expect(call[2]).toEqual(auditFromContext(ctx, {
       action: 'fee.created',
       resourceType: 'fee_record',
-      resourceId: 'fee-1',
-      requestId: 'req-1',
+      resourceId: id,
+      outcome: 'success',
       metadata: { studentId: 'stu-1', amountDue: 1000.567 },
-    });
-    expectSequence(vi.mocked(opsRepo.createFeeAtomically), vi.mocked(writeAudit));
+    }));
   });
 
   it('propagates insert failures without auditing', async () => {
@@ -142,7 +142,6 @@ describe('createFee', () => {
     vi.mocked(opsRepo.createFeeAtomically).mockRejectedValue(err);
 
     await expect(createFee(ctx, input)).rejects.toBe(err);
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('rejects a duplicate student/fee type/term before writing', async () => {
@@ -154,7 +153,6 @@ describe('createFee', () => {
       details: { existingFeeId: 'fee-existing' },
     });
     expect(opsRepo.createFeeAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('maps a conditional insert miss to a duplicate and skips the audit', async () => {
@@ -168,7 +166,6 @@ describe('createFee', () => {
       details: { existingFeeId: 'fee-existing' },
     });
     expect(opsRepo.findFeeByBusinessKey).toHaveBeenCalledTimes(2);
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 });
 
@@ -199,7 +196,6 @@ describe('patchFee', () => {
       message: 'Fee record not found',
     });
     expect(opsRepo.updateFeeAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('rejects a non-positive addPayment before any mutation', async () => {
@@ -211,7 +207,6 @@ describe('patchFee', () => {
       message: 'Payment amount must be positive',
     });
     expect(opsRepo.updateFeeAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('lets an explicit amountPaid override addPayment, applies reference, and audits before/after mutation in order', async () => {
@@ -232,19 +227,18 @@ describe('patchFee', () => {
         dueDate: '2026-12-31',
         status: 'partially_paid',
       }),
+      audited('fee.updated'),
     );
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    expect(vi.mocked(opsRepo.updateFeeAtomically).mock.calls[0][3]).toEqual(auditFromContext(ctx, {
       action: 'fee.updated',
       resourceType: 'fee_record',
       resourceId: 'fee-1',
-      requestId: 'req-1',
+      outcome: 'success',
       metadata: { paid: 50, status: 'partially_paid' },
-    });
+    }));
     expectSequence(
       vi.mocked(opsRepo.getFeeById),
       vi.mocked(opsRepo.updateFeeAtomically),
-      vi.mocked(writeAudit),
     );
   });
 
@@ -257,7 +251,6 @@ describe('patchFee', () => {
       message: 'Amount paid cannot be negative',
     });
     expect(opsRepo.updateFeeAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('rejects a payment exceeding the amount due', async () => {
@@ -269,7 +262,6 @@ describe('patchFee', () => {
       message: 'Amount paid cannot exceed the amount due',
     });
     expect(opsRepo.updateFeeAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('rounds the accumulated float to two decimals for storage while auditing the raw sum', async () => {
@@ -281,14 +273,12 @@ describe('patchFee', () => {
     expect(opsRepo.updateFeeAtomically).toHaveBeenCalledWith(
       db,
       'fee-1',
-      expect.objectContaining({ amountPaid: '0.30' }),
-    );
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({
-        metadata: { paid: 0.1 + 0.2, status: 'partially_paid' },
-      }),
-    );
+       expect.objectContaining({ amountPaid: '0.30' }),
+       audited('fee.updated'),
+     );
+    expect(vi.mocked(opsRepo.updateFeeAtomically).mock.calls[0][3]).toEqual(expect.objectContaining({
+      metadata: { paid: 0.1 + 0.2, status: 'partially_paid' },
+    }));
   });
 
   it('derives paid when the outstanding balance reaches zero', async () => {
@@ -306,11 +296,11 @@ describe('patchFee', () => {
         dueDate: '2026-12-31',
         status: 'paid',
       }),
+      audited('fee.updated'),
     );
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { paid: 100, status: 'paid' } }),
-    );
+    expect(vi.mocked(opsRepo.updateFeeAtomically).mock.calls[0][3]).toEqual(expect.objectContaining({
+      metadata: { paid: 100, status: 'paid' },
+    }));
   });
 
   it('derives unpaid for a future due date with nothing paid', async () => {
@@ -328,11 +318,11 @@ describe('patchFee', () => {
         dueDate: '2026-12-31',
         status: 'unpaid',
       }),
+      audited('fee.updated'),
     );
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { paid: 0, status: 'unpaid' } }),
-    );
+    expect(vi.mocked(opsRepo.updateFeeAtomically).mock.calls[0][3]).toEqual(expect.objectContaining({
+      metadata: { paid: 0, status: 'unpaid' },
+    }));
   });
 
   it('derives partially_paid for a future due date with a partial payment', async () => {
@@ -344,12 +334,12 @@ describe('patchFee', () => {
     expect(opsRepo.updateFeeAtomically).toHaveBeenCalledWith(
       db,
       'fee-1',
-      expect.objectContaining({ status: 'partially_paid' }),
-    );
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { paid: 40, status: 'partially_paid' } }),
-    );
+       expect.objectContaining({ status: 'partially_paid' }),
+       audited('fee.updated'),
+     );
+     expect(vi.mocked(opsRepo.updateFeeAtomically).mock.calls[0][3]).toEqual(expect.objectContaining({
+       metadata: { paid: 40, status: 'partially_paid' },
+     }));
   });
 
   it('derives overdue for a past due date with a partial payment', async () => {
@@ -365,12 +355,12 @@ describe('patchFee', () => {
     expect(opsRepo.updateFeeAtomically).toHaveBeenCalledWith(
       db,
       'fee-1',
-      expect.objectContaining({ dueDate: '2026-01-15', status: 'overdue' }),
-    );
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { paid: 40, status: 'overdue' } }),
-    );
+       expect.objectContaining({ dueDate: '2026-01-15', status: 'overdue' }),
+       audited('fee.updated'),
+     );
+     expect(vi.mocked(opsRepo.updateFeeAtomically).mock.calls[0][3]).toEqual(expect.objectContaining({
+       metadata: { paid: 40, status: 'overdue' },
+     }));
   });
 
   it.each([
@@ -398,9 +388,10 @@ describe('patchFee', () => {
     expect(opsRepo.updateFeeAtomically).toHaveBeenCalledWith(
       db,
       'fee-1',
-      expect.objectContaining({ status: expected }),
-    );
-  });
+       expect.objectContaining({ status: expected }),
+       audited('fee.updated'),
+     );
+   });
 
   it('transitions an overdue fee back to partially_paid when dueDate moves into the future', async () => {
     vi.mocked(opsRepo.getFeeById).mockResolvedValue(
@@ -421,6 +412,7 @@ describe('patchFee', () => {
         dueDate: '2026-12-31',
         status: 'partially_paid',
       }),
+      audited('fee.updated'),
     );
   });
 
@@ -441,6 +433,7 @@ describe('patchFee', () => {
         dueDate: '2026-01-15',
         status: 'overdue',
       }),
+      audited('fee.updated'),
     );
   });
 
@@ -463,11 +456,11 @@ describe('patchFee', () => {
         dueDate: '2026-01-15',
         status: 'overdue',
       }),
+      audited('fee.updated'),
     );
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { paid: 40, status: 'overdue' } }),
-    );
+    expect(vi.mocked(opsRepo.updateFeeAtomically).mock.calls[0][3]).toEqual(expect.objectContaining({
+      metadata: { paid: 40, status: 'overdue' },
+    }));
   });
 
   it('rejects an inconsistent stored balance before mutating', async () => {
@@ -481,7 +474,6 @@ describe('patchFee', () => {
       message: 'Amount paid cannot exceed the amount due',
     });
     expect(opsRepo.updateFeeAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('maps a conditional update miss after a concurrent payment to PAID_EXCEEDS_DUE and skips the audit', async () => {
@@ -496,7 +488,6 @@ describe('patchFee', () => {
       message: 'Amount paid cannot exceed the amount due',
     });
     expect(opsRepo.updateFeeAtomically).toHaveBeenCalledTimes(1);
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('throws NOT_FOUND when the update matches no row and skips the audit', async () => {
@@ -511,7 +502,6 @@ describe('patchFee', () => {
       message: 'Fee record not found',
     });
     expect(opsRepo.updateFeeAtomically).toHaveBeenCalledTimes(1);
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 });
 
@@ -529,23 +519,23 @@ describe('deleteFee', () => {
   it('deletes atomically then audits fee.deleted', async () => {
     await deleteFee(ctx, 'fee-1');
 
-    expect(opsRepo.deleteFeeAtomically).toHaveBeenCalledWith(db, 'fee-1');
-    expect(opsRepo.getFeeById).not.toHaveBeenCalled();
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    expect(opsRepo.deleteFeeAtomically).toHaveBeenCalledWith(db, 'fee-1', auditFromContext(ctx, {
       action: 'fee.deleted',
       resourceType: 'fee_record',
       resourceId: 'fee-1',
-      requestId: 'req-1',
-    });
-    expectSequence(vi.mocked(opsRepo.deleteFeeAtomically), vi.mocked(writeAudit));
+      outcome: 'success',
+    }));
+    expect(opsRepo.getFeeById).not.toHaveBeenCalled();
   });
 
   it('quirk: an unpaid fee with recorded payments is still deletable (guard checks status first)', async () => {
     await deleteFee(ctx, 'fee-1');
 
-    expect(opsRepo.deleteFeeAtomically).toHaveBeenCalledWith(db, 'fee-1');
-    expect(writeAudit).toHaveBeenCalledTimes(1);
+    expect(opsRepo.deleteFeeAtomically).toHaveBeenCalledWith(db, 'fee-1', expect.objectContaining({
+      action: 'fee.deleted',
+      resourceId: 'fee-1',
+      outcome: 'success',
+    }));
   });
 
   it.each(['partially_paid', 'overdue', 'paid'] as const)(
@@ -562,15 +552,17 @@ describe('deleteFee', () => {
         message: 'Fee records with recorded payments cannot be deleted',
       });
       expect(opsRepo.getFeeById).toHaveBeenCalledWith(db, 'fee-1');
-      expect(writeAudit).not.toHaveBeenCalled();
     },
   );
 
   it('quirk: a paid fee with zero recorded amount is deletable (guard also needs amountPaid > 0)', async () => {
     await deleteFee(ctx, 'fee-1');
 
-    expect(opsRepo.deleteFeeAtomically).toHaveBeenCalledWith(db, 'fee-1');
-    expect(writeAudit).toHaveBeenCalledTimes(1);
+    expect(opsRepo.deleteFeeAtomically).toHaveBeenCalledWith(db, 'fee-1', expect.objectContaining({
+      action: 'fee.deleted',
+      resourceId: 'fee-1',
+      outcome: 'success',
+    }));
   });
 
   it('throws NOT_FOUND for a missing fee after a conditional delete miss and skips the audit', async () => {
@@ -583,7 +575,6 @@ describe('deleteFee', () => {
       message: 'Fee record not found',
     });
     expect(opsRepo.getFeeById).toHaveBeenCalledWith(db, 'missing');
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 });
 
@@ -597,7 +588,6 @@ describe('listFees / getOwnFees / listAudit', () => {
 
     expect(out).toEqual({ data: rows, total: 4, page: 2, pageSize: 10 });
     expect(opsRepo.listFees).toHaveBeenCalledWith(db, query, filter);
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('getOwnFees narrows the filter to the given studentId', async () => {
@@ -618,7 +608,6 @@ describe('listFees / getOwnFees / listAudit', () => {
 
     expect(out).toEqual({ data: rows, total: 2, page: 2, pageSize: 10 });
     expect(opsRepo.listAuditEvents).toHaveBeenCalledWith(db, query, filter);
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 });
 
@@ -635,21 +624,22 @@ describe('circulars', () => {
 
     expect(out).toEqual(created);
     expect(opsRepo.insertCircular).toHaveBeenCalledWith(db, {
+      id: expect.any(String),
       title: 'Title',
       body: 'Body',
       authorId: 'user-1',
       state: 'draft',
       publishedAt: undefined,
       expiresAt: undefined,
-    });
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    }, audited('circular.created'));
+    const call = vi.mocked(opsRepo.insertCircular).mock.calls[0];
+    const id = String(call[1].id);
+    expect(call[2]).toEqual(auditFromContext(ctx, {
       action: 'circular.created',
       resourceType: 'circular',
-      resourceId: 'cir-1',
-      requestId: 'req-1',
-    });
-    expectSequence(vi.mocked(opsRepo.insertCircular), vi.mocked(writeAudit));
+      resourceId: id,
+      outcome: 'success',
+    }));
   });
 
   it('createCircular published without an explicit date stamps publishedAt with now', async () => {
@@ -660,8 +650,9 @@ describe('circulars', () => {
 
     expect(opsRepo.insertCircular).toHaveBeenCalledWith(
       db,
-      expect.objectContaining({ state: 'published', publishedAt: new Date(FROZEN_NOW) }),
-    );
+       expect.objectContaining({ state: 'published', publishedAt: new Date(FROZEN_NOW) }),
+       audited('circular.created'),
+     );
   });
 
   it('quirk: an explicit publishedAt/expiresAt is kept even when state stays draft', async () => {
@@ -676,21 +667,21 @@ describe('circulars', () => {
     });
 
     expect(opsRepo.insertCircular).toHaveBeenCalledWith(db, {
+      id: expect.any(String),
       title: 'Title',
       body: 'Body',
       authorId: 'user-1',
       state: 'draft',
       publishedAt: new Date('2026-07-01T00:00:00.000Z'),
-      expiresAt: new Date('2026-08-01T00:00:00.000Z'),
-    });
-  });
+       expiresAt: new Date('2026-08-01T00:00:00.000Z'),
+     }, audited('circular.created'));
+   });
 
   it('createCircular propagates insert failures without auditing', async () => {
     const err = new Error('db down');
     vi.mocked(opsRepo.insertCircular).mockRejectedValue(err);
 
     await expect(createCircular(ctx, { title: 'T', body: 'B' })).rejects.toBe(err);
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('updateCircular throws NOT_FOUND for a missing circular without mutating or auditing', async () => {
@@ -702,7 +693,6 @@ describe('circulars', () => {
       message: 'Circular not found',
     });
     expect(opsRepo.updateCircular).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('updateCircular publishing transition stamps publishedAt with now, passes undefined for absent patch keys, and audits with state', async () => {
@@ -725,20 +715,18 @@ describe('circulars', () => {
       body: undefined,
       state: 'published',
       publishedAt: new Date(FROZEN_NOW),
-      expiresAt: undefined,
-    });
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
-      action: 'circular.updated',
-      resourceType: 'circular',
-      resourceId: 'cir-1',
-      requestId: 'req-1',
-      metadata: { state: 'published' },
-    });
+       expiresAt: undefined,
+     }, audited('circular.updated'));
+     expect(vi.mocked(opsRepo.updateCircular).mock.calls[0][3]).toEqual(auditFromContext(ctx, {
+       action: 'circular.updated',
+       resourceType: 'circular',
+       resourceId: 'cir-1',
+       outcome: 'success',
+       metadata: { state: 'published' },
+     }));
     expectSequence(
       vi.mocked(opsRepo.getCircularById),
       vi.mocked(opsRepo.updateCircular),
-      vi.mocked(writeAudit),
     );
   });
 
@@ -763,7 +751,7 @@ describe('circulars', () => {
       state: undefined,
       publishedAt: undefined,
       expiresAt: new Date('2026-08-01T00:00:00.000Z'),
-    });
+    }, audited('circular.updated'));
   });
 
   it('updateCircular converts an explicit patch.publishedAt instead of stamping now', async () => {
@@ -782,8 +770,9 @@ describe('circulars', () => {
     expect(opsRepo.updateCircular).toHaveBeenCalledWith(
       db,
       'cir-1',
-      expect.objectContaining({ publishedAt: new Date('2026-07-01T00:00:00.000Z') }),
-    );
+       expect.objectContaining({ publishedAt: new Date('2026-07-01T00:00:00.000Z') }),
+       audited('circular.updated'),
+     );
   });
 
   it('updateCircular does not reset an existing publishedAt when the state changes', async () => {
@@ -802,7 +791,7 @@ describe('circulars', () => {
       state: 'archived',
       publishedAt: undefined,
       expiresAt: undefined,
-    });
+    }, audited('circular.updated'));
   });
 
   it('updateCircular revalidates a conditional miss before auditing', async () => {
@@ -816,7 +805,6 @@ describe('circulars', () => {
       status: 404,
       message: 'Circular not found',
     });
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('deleteCircular throws NOT_FOUND for a missing circular', async () => {
@@ -828,7 +816,6 @@ describe('circulars', () => {
       message: 'Circular not found',
     });
     expect(opsRepo.deleteCircular).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 
   it('deleteCircular deletes drafts and audits circular.deleted in order', async () => {
@@ -837,18 +824,15 @@ describe('circulars', () => {
 
     await deleteCircular(ctx, 'cir-1');
 
-    expect(opsRepo.deleteCircular).toHaveBeenCalledWith(db, 'cir-1');
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    expect(opsRepo.deleteCircular).toHaveBeenCalledWith(db, 'cir-1', auditFromContext(ctx, {
       action: 'circular.deleted',
       resourceType: 'circular',
       resourceId: 'cir-1',
-      requestId: 'req-1',
-    });
+      outcome: 'success',
+    }));
     expectSequence(
       vi.mocked(opsRepo.getCircularById),
       vi.mocked(opsRepo.deleteCircular),
-      vi.mocked(writeAudit),
     );
   });
 
@@ -858,12 +842,13 @@ describe('circulars', () => {
 
     await deleteCircular(ctx, 'cir-1');
 
-    expect(opsRepo.archiveCircular).toHaveBeenCalledWith(db, 'cir-1');
+    expect(opsRepo.archiveCircular).toHaveBeenCalledWith(db, 'cir-1', auditFromContext(ctx, {
+      action: 'circular.archived',
+      resourceType: 'circular',
+      resourceId: 'cir-1',
+      outcome: 'success',
+    }));
     expect(opsRepo.deleteCircular).not.toHaveBeenCalled();
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ action: 'circular.archived' }),
-    );
   });
 
   it('listCirculars delegates filter through and returns the page envelope', async () => {
@@ -875,7 +860,6 @@ describe('circulars', () => {
 
     expect(out).toEqual({ data: rows, total: 1, page: 2, pageSize: 10 });
     expect(opsRepo.listCirculars).toHaveBeenCalledWith(db, query, filter);
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 });
 
@@ -917,11 +901,13 @@ describe('adminDashboard', () => {
 });
 
 describe('facultyDashboard', () => {
-  const subjects = [{ subjectId: 's-1', subjectCode: 'CS101', subjectName: 'Intro' }];
+  const subjects = [
+    { subjectId: 's-1', subjectCode: 'CS101', subjectName: 'Intro' },
+    { subjectId: 's-2', subjectCode: 'CS102', subjectName: 'Data Structures' },
+  ];
 
   it('derives today weekday, fetches classes, flattens rows, and passes counts through', async () => {
     freezeClock();
-    vi.mocked(academicRepo.subjectIdsForFaculty).mockResolvedValue(['s-1', 's-2']);
     vi.mocked(academicRepo.subjectsForFaculty).mockResolvedValue(subjects as never);
     vi.mocked(scheduleRepo.listTimetableEntries).mockResolvedValue({
       rows: [
@@ -976,8 +962,8 @@ describe('facultyDashboard', () => {
       upcomingAssignments: [{ id: 'a-1', subjectCode: 'CS101' }],
       recentCirculars: [{ id: 'cir-1' }],
     });
-    expect(academicRepo.subjectIdsForFaculty).toHaveBeenCalledWith(db, 'f-1');
     expect(academicRepo.subjectsForFaculty).toHaveBeenCalledWith(db, 'f-1');
+    expect(academicRepo.subjectIdsForFaculty).not.toHaveBeenCalled();
     expect(scheduleRepo.listTimetableEntries).toHaveBeenCalledWith(
       db,
       { page: 1, pageSize: 10, q: undefined },
@@ -992,7 +978,6 @@ describe('facultyDashboard', () => {
       { state: 'published' },
     );
     expectSequence(
-      vi.mocked(academicRepo.subjectIdsForFaculty),
       vi.mocked(academicRepo.subjectsForFaculty),
       vi.mocked(scheduleRepo.listTimetableEntries),
       vi.mocked(opsRepo.pendingGradingCount),
@@ -1003,7 +988,6 @@ describe('facultyDashboard', () => {
   });
 
   it('skips the timetable query for a faculty with no subjects but still runs the counts', async () => {
-    vi.mocked(academicRepo.subjectIdsForFaculty).mockResolvedValue([]);
     vi.mocked(academicRepo.subjectsForFaculty).mockResolvedValue([] as never);
     vi.mocked(opsRepo.pendingGradingCount).mockResolvedValue(0);
     vi.mocked(opsRepo.draftResultCount).mockResolvedValue(0);
@@ -1022,6 +1006,7 @@ describe('facultyDashboard', () => {
       recentCirculars: [],
     });
     expect(scheduleRepo.listTimetableEntries).not.toHaveBeenCalled();
+    expect(academicRepo.subjectIdsForFaculty).not.toHaveBeenCalled();
     expect(opsRepo.pendingGradingCount).toHaveBeenCalledWith(db, []);
     expect(opsRepo.draftResultCount).toHaveBeenCalledWith(db, []);
     expect(opsRepo.upcomingAssignmentsForSubjects).toHaveBeenCalledWith(db, [], 5);
@@ -1242,8 +1227,7 @@ describe('globalSearch', () => {
 
   it('student with a cohort searches published assignments and notes for that cohort', async () => {
     const studentCtx: AuthCtx = { ...ctx, role: 'student' };
-    vi.mocked(scopeLib.studentIdForUser).mockResolvedValue('stu-1');
-    vi.mocked(peopleRepo.getStudentById).mockResolvedValue({
+    vi.mocked(peopleRepo.getStudentByUserId).mockResolvedValue({
       student: { programId: 'c-1', currentSemester: 3 },
     } as never);
     vi.mocked(learningRepo.listAssignments).mockResolvedValue({
@@ -1266,8 +1250,9 @@ describe('globalSearch', () => {
       { type: 'note', label: 'Lecture note', detail: 'CS101', to: '/notes' },
       { type: 'circular', label: 'Notice', detail: 'published', to: '/circulars' },
     ]);
-    expect(scopeLib.studentIdForUser).toHaveBeenCalledWith(db, 'user-1');
-    expect(peopleRepo.getStudentById).toHaveBeenCalledWith(db, 'stu-1');
+    expect(peopleRepo.getStudentByUserId).toHaveBeenCalledWith(db, 'user-1');
+    expect(scopeLib.studentIdForUser).not.toHaveBeenCalled();
+    expect(peopleRepo.getStudentById).not.toHaveBeenCalled();
     expect(learningRepo.listAssignments).toHaveBeenCalledWith(
       db,
       { page: 1, pageSize: 4, q: 'cs' },
@@ -1289,8 +1274,7 @@ describe('globalSearch', () => {
     expect(academicRepo.listCourses).not.toHaveBeenCalled();
     expect(academicRepo.listSubjects).not.toHaveBeenCalled();
     expectSequence(
-      vi.mocked(scopeLib.studentIdForUser),
-      vi.mocked(peopleRepo.getStudentById),
+      vi.mocked(peopleRepo.getStudentByUserId),
       vi.mocked(learningRepo.listAssignments),
       vi.mocked(learningRepo.listNotes),
       vi.mocked(opsRepo.listCirculars),
@@ -1299,7 +1283,7 @@ describe('globalSearch', () => {
 
   it('student with no student profile falls back to circulars only', async () => {
     const studentCtx: AuthCtx = { ...ctx, role: 'student' };
-    vi.mocked(scopeLib.studentIdForUser).mockResolvedValue(null);
+    vi.mocked(peopleRepo.getStudentByUserId).mockResolvedValue(null as never);
     vi.mocked(opsRepo.listCirculars).mockResolvedValue({
       rows: [{ title: 'Notice', state: 'published' }],
       total: 1,
@@ -1310,7 +1294,9 @@ describe('globalSearch', () => {
     expect(out).toEqual([
       { type: 'circular', label: 'Notice', detail: 'published', to: '/circulars' },
     ]);
+    expect(peopleRepo.getStudentByUserId).toHaveBeenCalledWith(db, 'user-1');
     expect(peopleRepo.getStudentById).not.toHaveBeenCalled();
+    expect(scopeLib.studentIdForUser).not.toHaveBeenCalled();
     expect(learningRepo.listAssignments).not.toHaveBeenCalled();
     expect(learningRepo.listNotes).not.toHaveBeenCalled();
     expect(opsRepo.listCirculars).toHaveBeenCalledWith(
@@ -1322,8 +1308,7 @@ describe('globalSearch', () => {
 
   it('student without cohort information skips assignment and note searches', async () => {
     const studentCtx: AuthCtx = { ...ctx, role: 'student' };
-    vi.mocked(scopeLib.studentIdForUser).mockResolvedValue('stu-1');
-    vi.mocked(peopleRepo.getStudentById).mockResolvedValue({
+    vi.mocked(peopleRepo.getStudentByUserId).mockResolvedValue({
       student: { programId: null, currentSemester: null },
     } as never);
     vi.mocked(opsRepo.listCirculars).mockResolvedValue({ rows: [], total: 0 });
@@ -1331,7 +1316,8 @@ describe('globalSearch', () => {
     const out = await globalSearch(studentCtx, 'cs');
 
     expect(out).toEqual([]);
-    expect(peopleRepo.getStudentById).toHaveBeenCalledWith(db, 'stu-1');
+    expect(peopleRepo.getStudentByUserId).toHaveBeenCalledWith(db, 'user-1');
+    expect(scopeLib.studentIdForUser).not.toHaveBeenCalled();
     expect(learningRepo.listAssignments).not.toHaveBeenCalled();
     expect(learningRepo.listNotes).not.toHaveBeenCalled();
     expect(opsRepo.listCirculars).toHaveBeenCalledTimes(1);
@@ -1339,13 +1325,13 @@ describe('globalSearch', () => {
 
   it('a null role defaults to the student search path', async () => {
     const defaultCtx: AuthCtx = { ...ctx, role: null };
-    vi.mocked(scopeLib.studentIdForUser).mockResolvedValue(null);
+    vi.mocked(peopleRepo.getStudentByUserId).mockResolvedValue(null as never);
     vi.mocked(opsRepo.listCirculars).mockResolvedValue({ rows: [], total: 0 });
 
     const out = await globalSearch(defaultCtx, 'cs');
 
     expect(out).toEqual([]);
-    expect(scopeLib.studentIdForUser).toHaveBeenCalledWith(db, 'user-1');
+    expect(peopleRepo.getStudentByUserId).toHaveBeenCalledWith(db, 'user-1');
     expect(peopleRepo.listStudents).not.toHaveBeenCalled();
     expect(peopleRepo.listFaculty).not.toHaveBeenCalled();
     expect(academicRepo.listCourses).not.toHaveBeenCalled();

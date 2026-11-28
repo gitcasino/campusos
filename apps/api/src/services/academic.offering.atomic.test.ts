@@ -1,8 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { assignment, note, subjectOffering } from '@campusos/db';
-import { ASSIGNMENT_LOCK_KEY, NOTE_LOCK_KEY, OFFERING_LOCK_KEY } from '../db/offeringLock';
+import { ADVISORY_GLOBAL_NAMESPACE, ADVISORY_RESOURCE_NAMESPACE, advisoryKey, OFFERING_LOCK_KEY } from '../db/offeringLock';
 import type { AuthCtx } from '../lib/auth-context';
-import { writeAudit } from '../lib/audit';
 import {
   createNeonFetchDb,
   neonBatchResponse,
@@ -21,8 +20,6 @@ vi.mock('./academic', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./academic')>();
   return { ...actual, assertOfferingContext: vi.fn() };
 });
-vi.mock('../lib/audit');
-
 const OFFERING_ID = '11111111-1111-4111-8111-111111111111';
 const COURSE_ID = '22222222-2222-4222-8222-222222222222';
 const SUBJECT_ID = '33333333-3333-4333-8333-333333333333';
@@ -115,30 +112,24 @@ function dependencyCounts(notes = 0) {
 
 describe('offering integrity at the Neon HTTP boundary', () => {
   let stub: NeonFetchStub | undefined;
-  let auditAtRequestCount: number | undefined;
   const ctx: AuthCtx = { db: {} as never, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
 
   beforeEach(() => {
     vi.resetAllMocks();
-    auditAtRequestCount = undefined;
     vi.mocked(assertOfferingContext).mockResolvedValue(undefined);
-    vi.mocked(writeAudit).mockImplementation(() => {
-      auditAtRequestCount = stub?.requests.length;
-      return Promise.resolve(undefined as never);
-    });
   });
 
   afterEach(() => {
     if (stub) restoreNeonFetch(stub);
     stub = undefined;
+    vi.restoreAllMocks();
   });
 
-  it('deletes an offering under the shared lock only when no dependent exists', async () => {
+  it('deletes an offering under the shared lock with a guarded audit in the same batch', async () => {
     stub = createNeonFetchDb([
       () => neonResponse(neonResult(tableFields(subjectOffering), [offeringRow()])),
       () => neonResponse(dependencyCounts()),
-      () => neonBatchResponse([rawResult(), idResult(OFFERING_ID)]),
-      () => neonResponse(emptyResult()),
+      () => neonBatchResponse([rawResult(), idResult(OFFERING_ID), rawResult()]),
     ]);
     const localCtx: AuthCtx = { ...ctx, db: stub.db };
 
@@ -146,12 +137,13 @@ describe('offering integrity at the Neon HTTP boundary', () => {
 
     expect(stub.batches).toHaveLength(1);
     const statements = stub.batches[0].body.queries ?? [];
-    expect(statements).toHaveLength(2);
-    expect(statements[0].params).toEqual([String(OFFERING_LOCK_KEY)]);
+    expect(statements).toHaveLength(3);
+    expect(statements[0].params).toEqual([String(ADVISORY_GLOBAL_NAMESPACE), String(OFFERING_LOCK_KEY)]);
     expect(statements[1].query).toContain('delete from "subject_offering" as target');
     expect(statements[1].query).toContain('exists (select 1 from "note"');
+    expect(statements[2].query).toContain('insert into "audit_event"');
+    expect(statements[2].query).toContain('not exists (select 1 from "subject_offering"');
     expect(stub.requests).toHaveLength(3);
-    expect(auditAtRequestCount).toBe(3);
   });
 
   it('refuses deletion when a dependent note exists and emits no audit event', async () => {
@@ -167,12 +159,12 @@ describe('offering integrity at the Neon HTTP boundary', () => {
     });
 
     expect(stub.batches).toHaveLength(0);
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 
-  it('creates a note under the same offering lock with a guarded insert', async () => {
+  it('creates a note under the offering lock and sorted narrow locks with a guarded insert', async () => {
+    vi.spyOn(crypto, 'randomUUID').mockReturnValue(NOTE_ID);
     stub = createNeonFetchDb([
-      () => neonBatchResponse([rawResult(), rawResult(), idResult(NOTE_ID), neonResult(tableFields(note), [noteRow()])]),
+      () => neonBatchResponse([rawResult(), rawResult(), rawResult(), idResult(NOTE_ID), neonResult(tableFields(note), [noteRow()]), rawResult()]),
       () => neonResponse(emptyResult()),
     ]);
     const localCtx: AuthCtx = { ...ctx, db: stub.db };
@@ -181,22 +173,30 @@ describe('offering integrity at the Neon HTTP boundary', () => {
 
     expect(stub.batches).toHaveLength(1);
     const statements = stub.batches[0].body.queries ?? [];
-    expect(statements).toHaveLength(4);
-    expect(statements[0].params).toEqual([String(OFFERING_LOCK_KEY)]);
-    expect(statements[1].params).toEqual([String(NOTE_LOCK_KEY)]);
-    expect(statements[2].query).toContain('insert into "note"');
-    expect(statements[2].query).toContain('"subject_offering" as offering');
-    expect(statements[3].query).toContain('from "note"');
-    expect(auditAtRequestCount).toBe(1);
+    expect(statements).toHaveLength(6);
+    expect(statements[0].params).toEqual([String(ADVISORY_GLOBAL_NAMESPACE), String(OFFERING_LOCK_KEY)]);
+    const narrowKeys = [
+      advisoryKey('note', COURSE_ID, SUBJECT_ID, '3'),
+      advisoryKey('note-id', NOTE_ID),
+    ].sort((left, right) => left - right);
+    expect(statements[1].params).toEqual([String(ADVISORY_RESOURCE_NAMESPACE), String(narrowKeys[0])]);
+    expect(statements[2].params).toEqual([String(ADVISORY_RESOURCE_NAMESPACE), String(narrowKeys[1])]);
+    expect(statements[3].query).toContain('insert into "note"');
+    expect(statements[3].query).toContain('"subject_offering" as offering');
+    expect(statements[4].query).toContain('from "note"');
+    expect(statements[5].query).toContain('insert into "audit_event"');
   });
 
-  it('creates an assignment under the same offering lock with a guarded insert', async () => {
+  it('creates an assignment under the offering lock and sorted narrow locks with a guarded insert', async () => {
+    vi.spyOn(crypto, 'randomUUID').mockReturnValue(ASSIGNMENT_ID);
     stub = createNeonFetchDb([
       () => neonBatchResponse([
         rawResult(),
         rawResult(),
+        rawResult(),
         idResult(ASSIGNMENT_ID),
         neonResult(tableFields(assignment), [assignmentRow()]),
+        rawResult(),
       ]),
       () => neonResponse(emptyResult()),
     ]);
@@ -206,18 +206,23 @@ describe('offering integrity at the Neon HTTP boundary', () => {
 
     expect(stub.batches).toHaveLength(1);
     const statements = stub.batches[0].body.queries ?? [];
-    expect(statements).toHaveLength(4);
-    expect(statements[0].params).toEqual([String(OFFERING_LOCK_KEY)]);
-    expect(statements[1].params).toEqual([String(ASSIGNMENT_LOCK_KEY)]);
-    expect(statements[2].query).toContain('insert into "assignment"');
-    expect(statements[2].query).toContain('"subject_offering" as offering');
-    expect(statements[3].query).toContain('from "assignment"');
-    expect(auditAtRequestCount).toBe(1);
+    expect(statements).toHaveLength(6);
+    expect(statements[0].params).toEqual([String(ADVISORY_GLOBAL_NAMESPACE), String(OFFERING_LOCK_KEY)]);
+    const narrowKeys = [
+      advisoryKey('assignment', COURSE_ID, SUBJECT_ID, '3'),
+      advisoryKey('assignment-id', ASSIGNMENT_ID),
+    ].sort((left, right) => left - right);
+    expect(statements[1].params).toEqual([String(ADVISORY_RESOURCE_NAMESPACE), String(narrowKeys[0])]);
+    expect(statements[2].params).toEqual([String(ADVISORY_RESOURCE_NAMESPACE), String(narrowKeys[1])]);
+    expect(statements[3].query).toContain('insert into "assignment"');
+    expect(statements[3].query).toContain('"subject_offering" as offering');
+    expect(statements[4].query).toContain('from "assignment"');
+    expect(statements[5].query).toContain('insert into "audit_event"');
   });
 
   it('revalidates a guarded note insert miss and emits no audit event', async () => {
     stub = createNeonFetchDb([
-      () => neonBatchResponse([rawResult(), rawResult(), rawResult(), neonResult(tableFields(note), [noteRow()])]),
+      () => neonBatchResponse([rawResult(), rawResult(), rawResult(), rawResult(), neonResult(tableFields(note), [noteRow()]), rawResult()]),
     ]);
     const localCtx: AuthCtx = { ...ctx, db: stub.db };
 
@@ -226,6 +231,5 @@ describe('offering integrity at the Neon HTTP boundary', () => {
     });
 
     expect(assertOfferingContext).toHaveBeenCalledTimes(2);
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 });

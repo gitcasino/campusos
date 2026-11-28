@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import type { Context } from 'hono';
 import { env } from 'hono/adapter';
 import { cors } from 'hono/cors';
 import { logger } from 'hono/logger';
@@ -14,6 +15,18 @@ import {
   RATE_LIMIT_CLEANUP_BATCH_SIZE,
 } from './repositories/rateLimit';
 import { AppError } from './lib/errors';
+import {
+  isTimeoutError,
+  RequestTimeoutError,
+  timeoutErrorResponse,
+  timeoutKind,
+} from './lib/timeouts';
+import { requestDeadline, type DeadlineVariables } from './middleware/deadline';
+import {
+  requestElapsedMs,
+  requestRoute,
+  requestTelemetry,
+} from './middleware/requestTelemetry';
 import { logError, logWarn, errorSummary } from './lib/log';
 import {
   constantTimeEqual,
@@ -27,12 +40,12 @@ import { createAcademicRoutes, createScheduleRoutes } from './routes/academic';
 import { createLearningRoutes } from './routes/learning';
 import { createOpsRoutes } from './routes/ops';
 import { createAiRoutes } from './routes/ai';
-import type { Session, User } from './auth/config';
+import type { Session, SessionResolution, User } from './auth/config';
 
-type Variables = {
-  requestId: string;
+type Variables = DeadlineVariables & {
   user?: User;
   session?: Session;
+  sessionResolution?: SessionResolution;
   auth: ReturnType<typeof createAuth>;
   db: Database;
 };
@@ -62,15 +75,19 @@ const HEALTH_PATHS = new Set([
 const RATE_LIMIT_CLEANUP_PATH = '/api/v1/internal/rate-limit-cleanup';
 const RATE_LIMIT_CLEANUP_MAX_BATCHES = 10;
 const NO_AUTH_PATHS = new Set([...HEALTH_PATHS, RATE_LIMIT_CLEANUP_PATH]);
+const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' } as const;
+
+app.use('*', requestDeadline());
+app.use('*', requestTelemetry());
 
 // Initialize auth and db per request using runtime environment variables.
 app.use('*', async (c, next) => {
-  const requestId = crypto.randomUUID();
-  c.set('requestId', requestId);
+  const requestId = c.get('requestId');
+  const requestSignal = c.get('requestSignal');
 
   const runtimeEnv = env<Env>(c);
 
-  c.set('db', createDbClient(runtimeEnv.DATABASE_URL));
+  c.set('db', createDbClient(runtimeEnv.DATABASE_URL, requestSignal));
 
   if (!NO_AUTH_PATHS.has(c.req.path)) {
     const isProduction = isProductionRuntime(runtimeEnv);
@@ -82,7 +99,8 @@ app.use('*', async (c, next) => {
         runtimeEnv.BETTER_AUTH_SECRET,
         runtimeEnv.BETTER_AUTH_URL,
         runtimeOrigins(runtimeEnv, isProduction),
-        isProduction
+        isProduction,
+        requestSignal
       );
     } catch (err) {
       logError('auth.config_invalid', {
@@ -108,6 +126,7 @@ app.use('*', async (c, next) => {
       headers: c.req.raw.headers,
       returnHeaders: true,
     });
+    c.set('sessionResolution', sessionResult ?? null);
 
     if (sessionResult?.headers) {
       forwardAuthCookies(c, sessionResult.headers);
@@ -316,21 +335,26 @@ app.route(
 
 // Public liveness probe.
 app.get('/health', (c) => {
-  return c.json({ status: 'ok' });
+  return c.json({ status: 'ok' }, 200, NO_STORE_HEADERS);
 });
 
 // Public database readiness probe.
 app.get('/health/db', async (c) => {
   try {
     await c.get('db').execute(sql`select 1 as ok`);
-    return c.json({ status: 'ok' });
+    return c.json({ status: 'ok' }, 200, NO_STORE_HEADERS);
   } catch (err) {
     logError('health.db_failed', {
       requestId: c.get('requestId'),
+      endpoint: c.req.path,
+      probe: 'database-readiness',
+      status: 503,
+      durationMs: requestElapsedMs(c.get('requestStartedAtMs')),
+      deadlineMs: c.get('requestDeadlineMs'),
       ...errorSummary(err),
     });
 
-    return c.json({ status: 'degraded' }, 503);
+    return c.json({ status: 'degraded' }, 503, NO_STORE_HEADERS);
   }
 });
 
@@ -349,7 +373,8 @@ app.get('/health/db/details', async (c) => {
           requestId: c.get('requestId') || 'unknown',
         },
       },
-      404
+      404,
+      NO_STORE_HEADERS
     );
   }
 
@@ -367,7 +392,8 @@ app.get('/health/db/details', async (c) => {
           requestId: c.get('requestId') || 'unknown',
         },
       },
-      401
+      401,
+      NO_STORE_HEADERS
     );
   }
 
@@ -376,21 +402,30 @@ app.get('/health/db/details', async (c) => {
       sql`select 1 as ok`
     );
 
-    return c.json({
-      status: 'ok',
-      database: 'reachable',
-      probe: Array.isArray(result)
-        ? (
-            result[0] as
-              | Record<string, unknown>
-              | undefined
-          )?.ok ?? null
-        : null,
-      checkedAt: new Date().toISOString(),
-    });
+    return c.json(
+      {
+        status: 'ok',
+        database: 'reachable',
+        probe: Array.isArray(result)
+          ? (
+              result[0] as
+                | Record<string, unknown>
+                | undefined
+            )?.ok ?? null
+          : null,
+        checkedAt: new Date().toISOString(),
+      },
+      200,
+      NO_STORE_HEADERS
+    );
   } catch (err) {
     logError('health.db_failed', {
       requestId: c.get('requestId'),
+      endpoint: c.req.path,
+      probe: 'database-details',
+      status: 503,
+      durationMs: requestElapsedMs(c.get('requestStartedAtMs')),
+      deadlineMs: c.get('requestDeadlineMs'),
       ...errorSummary(err),
     });
 
@@ -400,7 +435,8 @@ app.get('/health/db/details', async (c) => {
         database: 'unreachable',
         checkedAt: new Date().toISOString(),
       },
-      503
+      503,
+      NO_STORE_HEADERS
     );
   }
 });
@@ -446,6 +482,13 @@ app.get(RATE_LIMIT_CLEANUP_PATH, async (c) => {
     let deleted = 0;
 
     for (let batch = 0; batch < RATE_LIMIT_CLEANUP_MAX_BATCHES; batch += 1) {
+      if (c.get('requestSignal').aborted) {
+        const reason = c.get('requestSignal').reason;
+        throw reason instanceof RequestTimeoutError
+          ? reason
+          : new RequestTimeoutError(c.get('requestDeadlineMs'));
+      }
+
       const deletedInBatch = await cleanupExpiredRateLimitCounters(
         c.get('db'),
         now
@@ -457,6 +500,24 @@ app.get(RATE_LIMIT_CLEANUP_PATH, async (c) => {
 
     return c.json({ deleted });
   } catch (err) {
+    if (isTimeoutError(err)) {
+      logWarn('rate_limit.cleanup_timeout', {
+        requestId: c.get('requestId'),
+        kind: timeoutKind(err),
+        deadlineMs: c.get('requestDeadlineMs'),
+      });
+      return c.json(
+        {
+          error: {
+            code: 'REQUEST_TIMEOUT',
+            message: 'Request deadline exceeded',
+            requestId: c.get('requestId') || 'unknown',
+          },
+        },
+        504
+      );
+    }
+
     logError('rate_limit.cleanup_failed', {
       requestId: c.get('requestId'),
       ...errorSummary(err),
@@ -498,6 +559,29 @@ app.notFound((c) => {
   );
 });
 
+function commonRequestLogFields(c: Context<{ Variables: Variables }>) {
+  return {
+    method: c.req.method,
+    route: requestRoute(c),
+    durationMs: requestElapsedMs(c.get('requestStartedAtMs')),
+    deadlineMs: c.get('requestDeadlineMs'),
+  };
+}
+
+function finalizeErrorResponse(
+  c: Context<{ Variables: Variables }>,
+  response: Response
+): Response {
+  response.headers.set(
+    'X-Request-Id',
+    c.get('requestId') || 'unknown'
+  );
+  if (HEALTH_PATHS.has(c.req.path)) {
+    response.headers.set('Cache-Control', 'no-store');
+  }
+  return response;
+}
+
 // Global error handler.
 app.onError((err, c) => {
   // Hono's JSON validator turns an unparsable body into HTTPException(400).
@@ -506,61 +590,100 @@ app.onError((err, c) => {
   if (err instanceof HTTPException && err.status === 400) {
     logWarn('request.malformed_json', {
       requestId: c.get('requestId') || 'unknown',
+      ...commonRequestLogFields(c),
+      status: 400,
+      errorCode: 'VALIDATION_FAILED',
     });
 
-    return c.json(
-      {
-        error: {
-          code: 'VALIDATION_FAILED',
-          message: 'Malformed JSON in request body',
-          requestId:
-            c.get('requestId') || 'unknown',
+    return finalizeErrorResponse(
+      c,
+      c.json(
+        {
+          error: {
+            code: 'VALIDATION_FAILED',
+            message: 'Malformed JSON in request body',
+            requestId:
+              c.get('requestId') || 'unknown',
+          },
         },
-      },
-      400
+        400
+      )
     );
+  }
+
+  if (isTimeoutError(err)) {
+    const kind = timeoutKind(err);
+    const errorCode =
+      kind === 'ai-provider'
+        ? 'AI_PROVIDER_TIMEOUT'
+        : kind === 'database'
+          ? 'DATABASE_TIMEOUT'
+          : 'REQUEST_TIMEOUT';
+
+    logWarn('request.timeout', {
+      requestId: c.get('requestId') || 'unknown',
+      ...commonRequestLogFields(c),
+      status: 504,
+      errorCode,
+      errorKind: kind,
+    });
+    const response = timeoutErrorResponse(c, err);
+    if (response) return finalizeErrorResponse(c, response);
   }
 
   if (err instanceof AppError) {
     if (err.status >= 500) {
+      const summary = errorSummary(err);
       logError('app.error', {
-        code: err.code,
         requestId: c.get('requestId'),
-        ...errorSummary(err),
+        ...commonRequestLogFields(c),
+        status: err.status,
+        errorCode: err.code,
+        ...summary,
       });
     }
 
-    return c.json(
+    return finalizeErrorResponse(
+      c,
+      c.json(
+        {
+          error: {
+            code: err.code,
+            message: err.message,
+            ...(err.details
+              ? { details: err.details }
+              : {}),
+            requestId:
+              c.get('requestId') || 'unknown',
+          },
+        },
+        err.status as ContentfulStatusCode
+      )
+    );
+  }
+
+  const summary = errorSummary(err);
+  logError('app.unhandled_error', {
+    requestId: c.get('requestId'),
+    ...commonRequestLogFields(c),
+    status: 500,
+    ...summary,
+    ...(summary.code ? { errorCode: summary.code } : {}),
+  });
+
+  return finalizeErrorResponse(
+    c,
+    c.json(
       {
         error: {
-          code: err.code,
-          message: err.message,
-          ...(err.details
-            ? { details: err.details }
-            : {}),
+          code: 'INTERNAL_SERVER_ERROR',
+          message: 'An unexpected error occurred',
           requestId:
             c.get('requestId') || 'unknown',
         },
       },
-      err.status as ContentfulStatusCode
-    );
-  }
-
-  logError('app.unhandled_error', {
-    requestId: c.get('requestId'),
-    ...errorSummary(err),
-  });
-
-  return c.json(
-    {
-      error: {
-        code: 'INTERNAL_SERVER_ERROR',
-        message: 'An unexpected error occurred',
-        requestId:
-          c.get('requestId') || 'unknown',
-      },
-    },
-    500
+      500
+    )
   );
 });
 

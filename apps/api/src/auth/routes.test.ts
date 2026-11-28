@@ -55,7 +55,7 @@ import {
   type SessionRow,
 } from '../repositories/accounts';
 import { getUserByEmail, getUserById } from '../repositories/people';
-import { writeAudit } from '../lib/audit';
+import { writeBestEffortAudit } from '../lib/audit';
 import { createDbClient } from '../db/client';
 import {
   ALLOWED_ORIGIN,
@@ -69,6 +69,7 @@ import {
   TEST_SESSION,
   TEST_USER,
   UUID_V4,
+  type DbStub,
   getAuthStub,
   getDbStub,
   getSetCookies,
@@ -96,7 +97,13 @@ vi.mock('../db/client', async () => {
 });
 vi.mock('../repositories/people');
 vi.mock('../repositories/accounts');
-vi.mock('../lib/audit');
+vi.mock('../lib/audit', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../lib/audit')>();
+  return {
+    ...actual,
+    writeBestEffortAudit: vi.fn(actual.writeBestEffortAudit),
+  };
+});
 vi.mock('../services/people');
 
 installTestEnv();
@@ -129,8 +136,18 @@ beforeEach(() => {
   vi.mocked(findSessionForUser).mockReset();
   vi.mocked(deleteSessionById).mockReset();
   vi.mocked(deleteSessionForUser).mockReset();
-  vi.mocked(writeAudit).mockReset();
+  dbWithInsert();
 });
+
+type InsertDb = DbStub & {
+  insert: (_table: unknown) => { values: (_event: unknown) => Promise<unknown> };
+};
+
+function dbWithInsert(): InsertDb {
+  const db = getDbStub() as InsertDb;
+  db.insert = vi.fn(() => ({ values: vi.fn(async () => [{ ok: 1 }]) }));
+  return db;
+}
 
 // ---------------------------------------------------------------------------
 // Fixtures and request helpers
@@ -161,6 +178,17 @@ function sessionRow(id: string, token: string): SessionRow {
     expiresAt: at,
     ipAddress: null,
     userAgent: null,
+  };
+}
+
+function failedPasswordAudit(reason: string) {
+  return {
+    actorUserId: TEST_USER.id,
+    action: 'user.password_change_failed',
+    resourceType: 'user',
+    resourceId: TEST_USER.id,
+    requestId: expect.stringMatching(UUID_V4),
+    metadata: { reason },
   };
 }
 
@@ -288,7 +316,7 @@ describe('POST /api/v1/auth/login', () => {
     expect(arg.returnHeaders).toBe(true);
     expect(arg.headers).toBeInstanceOf(Headers);
 
-    expect(writeAudit).toHaveBeenCalledWith(getDbStub(), {
+    expect(writeBestEffortAudit).toHaveBeenCalledWith(getDbStub(), {
       actorUserId: PROVIDER_LOGIN_USER_ID,
       action: 'user.login',
       resourceType: 'user',
@@ -325,19 +353,19 @@ describe('POST /api/v1/auth/login', () => {
     expect(unknownBody.error.message).toBe(wrongBody.error.message);
     expect(JSON.stringify(wrongBody)).not.toContain('wrong-password');
 
-    expect(writeAudit).toHaveBeenNthCalledWith(1, getDbStub(), {
+    expect(writeBestEffortAudit).toHaveBeenNthCalledWith(1, getDbStub(), {
       actorUserId: null,
       action: 'auth.failure',
       resourceType: 'user',
       requestId: expect.stringMatching(UUID_V4),
-      metadata: { email: 'nobody@api.test' },
+      metadata: { reason: 'invalid_credentials' },
     });
-    expect(writeAudit).toHaveBeenNthCalledWith(2, getDbStub(), {
+    expect(writeBestEffortAudit).toHaveBeenNthCalledWith(2, getDbStub(), {
       actorUserId: null,
       action: 'auth.failure',
       resourceType: 'user',
       requestId: expect.stringMatching(UUID_V4),
-      metadata: { email: 'student@api.test' },
+      metadata: { reason: 'invalid_credentials' },
     });
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('auth.login_failed'));
   });
@@ -353,12 +381,12 @@ describe('POST /api/v1/auth/login', () => {
     expect(res.status).toBe(401);
     expect((await readJson<ApiErrorBody>(res)).error.code).toBe('INVALID_CREDENTIALS');
     expect(getSetCookies(res)).toEqual([]);
-    expect(writeAudit).toHaveBeenCalledWith(getDbStub(), {
+    expect(writeBestEffortAudit).toHaveBeenCalledWith(getDbStub(), {
       actorUserId: null,
       action: 'auth.failure',
       resourceType: 'user',
       requestId: expect.stringMatching(UUID_V4),
-      metadata: { email: 'student@api.test' },
+      metadata: { reason: 'invalid_credentials' },
     });
   });
 
@@ -381,14 +409,33 @@ describe('POST /api/v1/auth/login', () => {
       },
     });
     expect(getAuthStub().api.signInEmail).not.toHaveBeenCalled();
-    expect(writeAudit).toHaveBeenCalledWith(getDbStub(), {
+    expect(writeBestEffortAudit).toHaveBeenCalledWith(getDbStub(), {
       actorUserId: disabledId,
       action: 'auth.failure',
       resourceType: 'user',
       resourceId: disabledId,
       requestId: expect.stringMatching(UUID_V4),
-      metadata: { reason: 'account_disabled', email: 'disabled@api.test' },
+      metadata: { reason: 'account_disabled' },
     });
+  });
+
+  it('normalizes email casing before checking disabled accounts and signing in', async () => {
+    const disabledId = '77777777-7777-4777-8777-777777777777';
+    vi.mocked(getUserByEmail).mockResolvedValueOnce({
+      id: disabledId,
+      email: 'disabled@api.test',
+      disabledAt: new Date('2026-01-01T00:00:00.000Z'),
+    } as never);
+
+    const res = await login({
+      email: ' DISABLED@API.TEST ',
+      password: 'password123',
+    });
+
+    expect(res.status).toBe(403);
+    expect((await readJson<ApiErrorBody>(res)).error.code).toBe('ACCOUNT_DISABLED');
+    expect(getUserByEmail).toHaveBeenCalledWith(getDbStub(), 'disabled@api.test');
+    expect(getAuthStub().api.signInEmail).not.toHaveBeenCalled();
   });
 
   it('fails closed when the disabled-account lookup throws (F3)', async () => {
@@ -410,13 +457,37 @@ describe('POST /api/v1/auth/login', () => {
     );
   });
 
-  it('completes login even when the audit write fails', async () => {
-    vi.mocked(writeAudit).mockRejectedValueOnce(new Error('audit store down'));
+  it('completes login when audit persistence fails and logs the failure without metadata', async () => {
+    const db = dbWithInsert();
+    db.insert = vi.fn(() => ({
+      values: vi.fn(() => Promise.reject(new Error('audit store down'))),
+    }));
 
     const res = await login({ email: 'student@api.test', password: 'password123' });
 
     expect(res.status).toBe(200);
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('audit.write_failed'));
+    expect(writeBestEffortAudit).toHaveBeenCalledWith(getDbStub(), {
+      actorUserId: PROVIDER_LOGIN_USER_ID,
+      action: 'user.login',
+      resourceType: 'user',
+      resourceId: PROVIDER_LOGIN_USER_ID,
+      requestId: expect.stringMatching(UUID_V4),
+    });
+
+    const failureLog = warnSpy.mock.calls
+      .map(([line]) => JSON.parse(String(line)) as Record<string, unknown>)
+      .find((entry) => entry.event === 'audit.write_failed');
+    expect(failureLog).toEqual(
+      expect.objectContaining({
+        level: 'warn',
+        event: 'audit.write_failed',
+        action: 'user.login',
+        requestId: expect.stringMatching(UUID_V4),
+      })
+    );
+    expect(failureLog).not.toHaveProperty('metadata');
+    expect(failureLog).not.toHaveProperty('stack');
+    expect(JSON.stringify(failureLog)).not.toContain('student@api.test');
   });
 
   it('re-checks the disabled flag on every login attempt', async () => {
@@ -443,7 +514,7 @@ describe('POST /api/v1/auth/login', () => {
     expect((await readJson<ApiErrorBody>(res)).error.code).toBe('AUTH_UNAVAILABLE');
     expect(getUserByEmail).not.toHaveBeenCalled();
     expect(getAuthStub().api.signInEmail).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(writeBestEffortAudit).not.toHaveBeenCalled();
   });
 
   it('tolerates provider headers without getSetCookie (no cookie forwarded)', async () => {
@@ -557,6 +628,13 @@ describe('POST /api/v1/auth/logout', () => {
       TEST_SESSION.id,
       TEST_USER.id
     );
+    expect(writeBestEffortAudit).toHaveBeenCalledWith(getDbStub(), {
+      actorUserId: TEST_SESSION.userId,
+      action: 'session.logout',
+      resourceType: 'session',
+      resourceId: TEST_SESSION.id,
+      requestId: expect.stringMatching(UUID_V4),
+    });
   });
 
   it('does not claim success when the server session remains after signOut (F6)', async () => {
@@ -570,6 +648,7 @@ describe('POST /api/v1/auth/logout', () => {
     expect((await readJson<ApiErrorBody>(res)).error.code).toBe('LOGOUT_UNAVAILABLE');
     expect(getSetCookies(res).every((cookie) => cookie.includes('Max-Age=0'))).toBe(true);
     expect(logSpy).not.toHaveBeenCalledWith(expect.stringContaining('auth.logout'));
+    expect(writeBestEffortAudit).not.toHaveBeenCalled();
   });
 
   it('clears cookies and reports a 503 when provider signOut fails (F6)', async () => {
@@ -601,6 +680,7 @@ describe('POST /api/v1/auth/logout', () => {
       )
     ).toBe(true);
     expect(JSON.stringify(body)).not.toContain('Logged out successfully');
+    expect(writeBestEffortAudit).not.toHaveBeenCalled();
   });
 });
 
@@ -660,14 +740,14 @@ describe('POST /api/v1/auth/change-password', () => {
       returnHeaders: true,
     });
 
-    expect(writeAudit).toHaveBeenCalledWith(getDbStub(), {
+    expect(writeBestEffortAudit).toHaveBeenCalledWith(getDbStub(), {
       actorUserId: TEST_USER.id,
       action: 'user.password_changed',
       resourceType: 'user',
       resourceId: TEST_USER.id,
       requestId: expect.stringMatching(UUID_V4),
     });
-    expect(JSON.stringify(vi.mocked(writeAudit).mock.calls)).not.toContain(
+    expect(JSON.stringify(vi.mocked(writeBestEffortAudit).mock.calls)).not.toContain(
       PROVIDER_CHANGED_PASSWORD_TOKEN
     );
     expect(logSpy).toHaveBeenCalledWith(
@@ -705,7 +785,13 @@ describe('POST /api/v1/auth/change-password', () => {
       },
     });
     expect(getSetCookies(res)).toEqual([]);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(writeBestEffortAudit).toHaveBeenCalledWith(
+      getDbStub(),
+      failedPasswordAudit('invalid_current_password')
+    );
+    expect(JSON.stringify(vi.mocked(writeBestEffortAudit).mock.calls)).not.toContain(
+      'old-password-1'
+    );
     expect(warnSpy).toHaveBeenCalledWith(
       expect.stringContaining('auth.password_change_rejected')
     );
@@ -730,7 +816,13 @@ describe('POST /api/v1/auth/change-password', () => {
     expect(body.error.message).toBe('New password does not meet requirements');
     expect(JSON.stringify(body)).not.toContain('Password too long');
     expect(getSetCookies(res)).toEqual([]);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(writeBestEffortAudit).toHaveBeenCalledWith(
+      getDbStub(),
+      failedPasswordAudit('invalid_new_password')
+    );
+    expect(JSON.stringify(vi.mocked(writeBestEffortAudit).mock.calls)).not.toContain(
+      'new-password-123'
+    );
   });
 
   it('returns 401 when the provider session is no longer valid (F5)', async () => {
@@ -749,7 +841,10 @@ describe('POST /api/v1/auth/change-password', () => {
     expect(res.status).toBe(401);
     expect((await readJson<ApiErrorBody>(res)).error.code).toBe('SESSION_EXPIRED');
     expect(getSetCookies(res)).toEqual([]);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(writeBestEffortAudit).toHaveBeenCalledWith(
+      getDbStub(),
+      failedPasswordAudit('session_expired')
+    );
   });
 
   it('maps provider/DB outages to 503 without leaking the cause or setting cookies (F5)', async () => {
@@ -773,7 +868,13 @@ describe('POST /api/v1/auth/change-password', () => {
     });
     expect(JSON.stringify(body)).not.toContain('provider unavailable');
     expect(getSetCookies(res)).toEqual([]);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(writeBestEffortAudit).toHaveBeenCalledWith(
+      getDbStub(),
+      failedPasswordAudit('provider_unavailable')
+    );
+    expect(JSON.stringify(vi.mocked(writeBestEffortAudit).mock.calls)).not.toContain(
+      'provider unavailable'
+    );
     expect(warnSpy).toHaveBeenCalledWith(
       expect.stringContaining('auth.password_change_failed')
     );
@@ -782,7 +883,7 @@ describe('POST /api/v1/auth/change-password', () => {
     );
   });
 
-  it('does not report success, set cookies, or audit when session rotation fails', async () => {
+  it('does not report success or set cookies when session rotation fails', async () => {
     vi.mocked(getAuthStub().api.changePassword).mockRejectedValueOnce(
       APIError.from('INTERNAL_SERVER_ERROR', {
         code: 'FAILED_TO_GET_SESSION',
@@ -800,7 +901,10 @@ describe('POST /api/v1/auth/change-password', () => {
       'PASSWORD_CHANGE_UNAVAILABLE'
     );
     expect(getSetCookies(res)).toEqual([]);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(writeBestEffortAudit).toHaveBeenCalledWith(
+      getDbStub(),
+      failedPasswordAudit('FAILED_TO_GET_SESSION')
+    );
     expect(logSpy).not.toHaveBeenCalledWith(
       expect.stringContaining('auth.password_changed')
     );
@@ -870,12 +974,15 @@ describe('POST /api/v1/auth/change-password', () => {
     // The authenticated request skips the anonymous IP bucket entirely.
     const afterFlood = await changePassword(body, user, ip);
     expect(afterFlood.status).toBe(200);
+    expect(getAuthStub().api.getSession).toHaveBeenCalledTimes(11);
 
     // Authenticated changes are keyed by user ID, across different IPs.
     for (let i = 0; i < 9; i += 1) {
       const allowed = await changePassword(body, user);
       expect(allowed.status).toBe(200);
     }
+
+    expect(getAuthStub().api.getSession).toHaveBeenCalledTimes(20);
 
     const capped = await changePassword(body, user);
     expect(capped.status).toBe(429);
@@ -886,6 +993,7 @@ describe('POST /api/v1/auth/change-password', () => {
         requestId: expect.stringMatching(UUID_V4),
       },
     });
+    expect(getAuthStub().api.getSession).toHaveBeenCalledTimes(21);
   });
 });
 
@@ -999,6 +1107,16 @@ describe('DELETE /api/v1/auth/my-sessions/:id', () => {
       headers: expect.any(Headers),
     });
     expect(deleteSessionById).toHaveBeenCalledWith(getDbStub(), SESSION_A);
+    expect(writeBestEffortAudit).toHaveBeenCalledWith(getDbStub(), {
+      actorUserId: TEST_USER.id,
+      action: 'session.revoked',
+      resourceType: 'session',
+      resourceId: SESSION_A,
+      requestId: expect.stringMatching(UUID_V4),
+    });
+    expect(JSON.stringify(vi.mocked(writeBestEffortAudit).mock.calls)).not.toContain(
+      'target-session-token'
+    );
   });
 
   it('answers foreign and nonexistent ids with the same 404 and never revokes', async () => {
@@ -1020,6 +1138,7 @@ describe('DELETE /api/v1/auth/my-sessions/:id', () => {
     expect(findSessionForUser).toHaveBeenNthCalledWith(2, getDbStub(), SESSION_C, TEST_USER.id);
     expect(getAuthStub().api.revokeSession).not.toHaveBeenCalled();
     expect(deleteSessionById).not.toHaveBeenCalled();
+    expect(writeBestEffortAudit).not.toHaveBeenCalled();
   });
 
   it('rejects a malformed session id at the param validator', async () => {
@@ -1050,6 +1169,13 @@ describe('DELETE /api/v1/auth/my-sessions/:id', () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ message: 'Session revoked' });
     expect(deleteSessionById).toHaveBeenCalledWith(getDbStub(), SESSION_A);
+    expect(writeBestEffortAudit).toHaveBeenCalledWith(getDbStub(), {
+      actorUserId: TEST_USER.id,
+      action: 'session.revoked',
+      resourceType: 'session',
+      resourceId: SESSION_A,
+      requestId: expect.stringMatching(UUID_V4),
+    });
   });
 
   it('maps a row-delete failure to the generic 500', async () => {
@@ -1060,6 +1186,7 @@ describe('DELETE /api/v1/auth/my-sessions/:id', () => {
 
     expect(res.status).toBe(500);
     expect((await readJson<ApiErrorBody>(res)).error.code).toBe('INTERNAL_SERVER_ERROR');
+    expect(writeBestEffortAudit).not.toHaveBeenCalled();
   });
 
   it('maps a lookup failure to the generic 500', async () => {
@@ -1069,6 +1196,7 @@ describe('DELETE /api/v1/auth/my-sessions/:id', () => {
 
     expect(res.status).toBe(500);
     expect((await readJson<ApiErrorBody>(res)).error.code).toBe('INTERNAL_SERVER_ERROR');
+    expect(writeBestEffortAudit).not.toHaveBeenCalled();
   });
 
   it('fails closed when the database context is unavailable', async () => {
@@ -1100,7 +1228,7 @@ describe('POST /api/v1/auth/reset-password (removed)', () => {
     expect((await readJson<ApiErrorBody>(res)).error.code).toBe('NOT_FOUND');
     expect(getUserById).not.toHaveBeenCalled();
     expect(deleteSessionById).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(writeBestEffortAudit).not.toHaveBeenCalled();
   });
 });
 
@@ -1130,7 +1258,7 @@ describe('POST /api/v1/auth/revoke-session', () => {
       TARGET_USER_ID
     );
     expect(getAuthStub().api.revokeSession).not.toHaveBeenCalled();
-    expect(writeAudit).toHaveBeenCalledWith(getDbStub(), {
+    expect(writeBestEffortAudit).toHaveBeenCalledWith(getDbStub(), {
       actorUserId: TEST_USER.id,
       action: 'session.revoked',
       resourceType: 'session',
@@ -1138,7 +1266,7 @@ describe('POST /api/v1/auth/revoke-session', () => {
       requestId: expect.stringMatching(UUID_V4),
       metadata: { targetUserId: TARGET_USER_ID },
     });
-    expect(JSON.stringify(vi.mocked(writeAudit).mock.calls)).not.toContain(
+    expect(JSON.stringify(vi.mocked(writeBestEffortAudit).mock.calls)).not.toContain(
       'victim-session-token'
     );
     expect(logSpy).toHaveBeenCalledWith(
@@ -1146,10 +1274,11 @@ describe('POST /api/v1/auth/revoke-session', () => {
     );
   });
 
-  it('denies non-admins before touching the database or audit log', async () => {
+  it('denies non-admins before touching the database and audits the denial', async () => {
+    const actorId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     const res = await revokeSession(
       { userId: TARGET_USER_ID, sessionId: SESSION_A },
-      sessionHeaders({ role: 'faculty' })
+      sessionHeaders({ role: 'faculty', userId: actorId })
     );
 
     expect(res.status).toBe(403);
@@ -1159,14 +1288,32 @@ describe('POST /api/v1/auth/revoke-session', () => {
       requestId: expect.stringMatching(UUID_V4),
     });
     expect(deleteSessionForUser).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(writeBestEffortAudit).toHaveBeenCalledWith(getDbStub(), {
+      actorUserId: actorId,
+      action: 'auth.access_denied',
+      resourceType: 'user',
+      resourceId: actorId,
+      requestId: expect.stringMatching(UUID_V4),
+      role: 'faculty',
+      outcome: 'denied',
+      metadata: { reason: 'insufficient_permissions' },
+    });
+    expect(JSON.stringify(vi.mocked(writeBestEffortAudit).mock.calls)).not.toContain(
+      TARGET_USER_ID
+    );
+    expect(getAuthStub().api.getSession).toHaveBeenCalledTimes(1);
   });
 
-  it('requires authentication', async () => {
+  it('requires authentication without writing an audit event for anonymous requests', async () => {
     const res = await revokeSession({ userId: TARGET_USER_ID, sessionId: SESSION_A });
 
     expect(res.status).toBe(401);
     expect(deleteSessionForUser).not.toHaveBeenCalled();
+    expect(writeBestEffortAudit).not.toHaveBeenCalled();
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('"event":"auth.request_denied"')
+    );
+    expect(getAuthStub().api.getSession).toHaveBeenCalledTimes(1);
   });
 
   it('rejects raw-token requests and never treats a token as a session id', async () => {
@@ -1216,7 +1363,7 @@ describe('POST /api/v1/auth/revoke-session', () => {
       SESSION_B,
       TARGET_USER_ID
     );
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(writeBestEffortAudit).not.toHaveBeenCalled();
   });
 
   it('does not revive a false-success path when only one identifier is wrong', async () => {
@@ -1233,7 +1380,7 @@ describe('POST /api/v1/auth/revoke-session', () => {
       SESSION_A,
       TARGET_USER_ID
     );
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(writeBestEffortAudit).not.toHaveBeenCalled();
   });
 
   it('reports repeated revocation consistently: first success, then 404', async () => {
@@ -1252,7 +1399,7 @@ describe('POST /api/v1/auth/revoke-session', () => {
 
     expect(first.status).toBe(200);
     expect(second.status).toBe(404);
-    expect(writeAudit).toHaveBeenCalledTimes(1);
+    expect(writeBestEffortAudit).toHaveBeenCalledTimes(1);
   });
 
   it('allows an admin to revoke their own current session, which then stops authenticating', async () => {
@@ -1291,7 +1438,7 @@ describe('POST /api/v1/auth/revoke-session', () => {
     const body = await readJson<ApiErrorBody>(res);
     expect(body.error.code).toBe('INTERNAL_SERVER_ERROR');
     expect(JSON.stringify(body)).not.toContain('neon connection refused');
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(writeBestEffortAudit).not.toHaveBeenCalled();
   });
 });
 
@@ -1402,20 +1549,31 @@ describe('GET /api/v1/auth/sessions', () => {
     expect(listSessionsForUserPage).not.toHaveBeenCalled();
   });
 
-  it('denies non-admins before user or session lookup', async () => {
+  it('denies non-admins before user or session lookup and audits the denial', async () => {
     const res = await listSessions(TARGET_USER_ID, sessionHeaders());
 
     expect(res.status).toBe(403);
     expect(getUserById).not.toHaveBeenCalled();
     expect(listSessionsForUserPage).not.toHaveBeenCalled();
+    expect(writeBestEffortAudit).toHaveBeenCalledWith(getDbStub(), {
+      actorUserId: TEST_USER.id,
+      action: 'auth.access_denied',
+      resourceType: 'user',
+      resourceId: TEST_USER.id,
+      requestId: expect.stringMatching(UUID_V4),
+      role: 'student',
+      outcome: 'denied',
+      metadata: { reason: 'insufficient_permissions' },
+    });
   });
 
-  it('requires authentication', async () => {
+  it('requires authentication without writing an audit event', async () => {
     const res = await listSessions(TARGET_USER_ID);
 
     expect(res.status).toBe(401);
     expect(getUserById).not.toHaveBeenCalled();
     expect(listSessionsForUserPage).not.toHaveBeenCalled();
+    expect(writeBestEffortAudit).not.toHaveBeenCalled();
   });
 
   it('requires a valid target userId and caps pageSize', async () => {
@@ -1549,5 +1707,6 @@ describe('session revocation and current authorization', () => {
     expect((await readJson<ApiErrorBody>(demoted)).error.code).toBe('FORBIDDEN');
     expect(getUserById).toHaveBeenCalledTimes(1);
     expect(listSessionsForUserPage).toHaveBeenCalledTimes(1);
+    expect(getAuthStub().api.getSession).toHaveBeenCalledTimes(2);
   });
 });

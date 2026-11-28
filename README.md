@@ -239,11 +239,18 @@ React + Vite
   `frontend` (`apps/web`) and `backend` (`apps/api`). `/api/*` and `/health*`
   route to the backend; all other paths serve the frontend SPA.
 - **API build** — Vercel's zero-config Hono detection compiles
-  `apps/api/src/index.ts`; there is intentionally no API build script. Local
-  API development uses Wrangler through `pnpm dev:api`.
+  `apps/api/src/index.ts`. The API `build` script is a local Wrangler dry-run
+  (`wrangler deploy --dry-run --outdir ../../.wrangler/build`), not the Vercel
+  build command.
 - **Database** — use the pooled Neon URL for the API and the direct/unpooled URL
-  for migrations. Apply all migrations (`0000` through `0002`) before deploying
+  for migrations. Apply all migrations (`0000` through `0003`) before deploying
   the current code.
+- **Runbook and gates** — see the [deployment and rollback runbook](./docs/operations/deployment-and-rollback.md),
+  [migration validation](./docs/operations/database-migrations.md),
+  [deployment build parity](./docs/operations/deployment-build-parity.md), and
+  [browser E2E safety](./docs/operations/e2e-testing.md). CI keeps the `checks`
+  and `security` jobs in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml);
+  there are no deploy steps in the repository.
 - **Environment** — set `DATABASE_URL`, `DATABASE_URL_UNPOOLED`,
   `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `CORS_ORIGIN`,
   `APP_ENV=production`, and `CRON_SECRET` in the Vercel project. Optionally set
@@ -262,7 +269,24 @@ React + Vite
 - **Health** — `/health` is a liveness probe and `/health/db` is a readiness
   probe. `/health/db/details` requires
   `Authorization: Bearer <HEALTH_DIAGNOSTICS_TOKEN>` and is disabled when the
-  token is unset.
+  token is unset. All three responses use `Cache-Control: no-store` and keep
+  their existing JSON contracts.
+
+### Health and observability
+
+Every API response carries a server-generated `X-Request-Id` (UUID v4). An
+inbound `X-Request-Id` header is ignored. Include that value in support reports
+so operators can correlate one request across structured logs.
+
+Each request emits one structured `request.completed` JSON log with `requestId`,
+`method`, low-cardinality `route`, `status`, `outcome`, `durationMs`,
+`deadlineMs`, `deadlineUtilization`, optional `errorCode`, `aborted`, and
+per-isolate `activeRequests`/`peakActiveRequests`. The log never includes query
+strings, headers, cookies, tokens, bodies, user IDs, or database URLs. For
+signals, alert guidance, and incident procedure, see
+[Monitoring and incident response](./docs/operations/monitoring-and-incident-response.md).
+Log drains and alert delivery are external provider prerequisites.
+
 - **Headers** — the Vercel frontend service enforces CSP, HSTS, framing, MIME,
   referrer, permissions, and cross-origin policies. The CSP permits only
   same-origin scripts/connections plus the configured Google Fonts origins.

@@ -1,6 +1,7 @@
 import { Pool, types as pgTypes, type QueryResult } from 'pg';
 import * as drizzleUtils from 'drizzle-orm/utils';
 import { drizzle } from 'drizzle-orm/node-postgres';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { inject } from 'vitest';
 import { schema } from '@campusos/db';
 import type { AtomicStatement } from '../../src/db/batch';
@@ -26,14 +27,21 @@ interface PreparedLike {
   mapResult?: (_result: unknown, _isFromBatch?: boolean) => unknown;
 }
 
+const pgDialect = new PgDialect();
+
 function preparedFor(statement: AtomicStatement): PreparedLike {
   const candidate = statement as unknown as {
     _prepare?: () => PreparedLike;
     getQuery?: () => QueryLike;
+    getSQL?: () => unknown;
     toSQL?: () => QueryLike;
   };
   if (typeof candidate._prepare === 'function') return candidate._prepare();
   if (typeof candidate.getQuery === 'function') return candidate as PreparedLike;
+  if (typeof candidate.getSQL === 'function') {
+    const query = pgDialect.sqlToQuery(candidate.getSQL() as never);
+    return { getQuery: () => ({ sql: query.sql, params: query.params }) };
+  }
   if (typeof candidate.toSQL === 'function') {
     return { getQuery: candidate.toSQL.bind(candidate) };
   }
@@ -75,8 +83,8 @@ export function postgresUrl() {
   return inject('postgresUrl');
 }
 
-export function createSession(url = postgresUrl()): LocalSession {
-  const pool = new Pool({ connectionString: url, max: 4 });
+export function createSession(url = postgresUrl(), max = 4): LocalSession {
+  const pool = new Pool({ connectionString: url, max });
   const db = drizzle(pool, { schema });
 
   const batch = async (statements: readonly AtomicStatement[]) => {

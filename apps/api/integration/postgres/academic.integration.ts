@@ -4,7 +4,12 @@ import { describe, expect, it } from 'vitest';
 import { note, subjectOffering } from '@campusos/db';
 import { runAtomicBatch } from '../../src/db/batch';
 import { offeringLockStatement } from '../../src/db/offeringLock';
-import { countOfferingDependencies } from '../../src/repositories/academic';
+import {
+  countOfferingDependencies,
+  getCourseById,
+  insertCourse,
+} from '../../src/repositories/academic';
+import { auditFromContext } from '../../src/lib/audit';
 import { findResultByBusinessKey, resultInsertStatement } from '../../src/repositories/learning';
 import { createNote } from '../../src/services/learning';
 import { deleteOffering as deleteOfferingService } from '../../src/services/academic';
@@ -107,6 +112,110 @@ describe('offering deletion at the PostgreSQL boundary', () => {
 
       expect(await findResultByBusinessKey(session.db, key)).toBeNull();
       expect(await countAuditEvents(session.db, 'result.created', resultId)).toBe(0);
+    } finally {
+      await session.close();
+    }
+  });
+});
+
+describe('academic audit atomicity at the PostgreSQL boundary', () => {
+  it('rolls back a course insert when the guarded audit statement fails', async () => {
+    const session = createSession();
+    try {
+      await seedBase(session.db);
+      const courseId = randomUUID();
+
+      await expect(insertCourse(session.db, {
+        id: courseId,
+        code: `AUDIT-${courseId.slice(0, 8)}`,
+        name: 'Rollback program',
+        durationSemesters: 4,
+      }, {
+        actorUserId: 'not-a-uuid',
+        action: 'course.created',
+        resourceType: 'course',
+        resourceId: courseId,
+        requestId: 'req-audit-failure',
+        outcome: 'success',
+      })).rejects.toThrow();
+
+      expect(await getCourseById(session.db, courseId)).toBeNull();
+      expect(await countAuditEvents(session.db, 'course.created', courseId)).toBe(0);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('leaves no audit when the business insert fails on a unique code', async () => {
+    const session = createSession();
+    try {
+      const fixture = await seedBase(session.db);
+      const existing = await getCourseById(session.db, fixture.courseId);
+      const duplicateId = randomUUID();
+
+      await expect(insertCourse(session.db, {
+        id: duplicateId,
+        code: existing!.code,
+        name: 'Duplicate program',
+        durationSemesters: 4,
+      }, auditFromContext(adminCtx(session.db, fixture, 'req-duplicate'), {
+        action: 'course.created',
+        resourceType: 'course',
+        resourceId: duplicateId,
+        outcome: 'success',
+      }))).rejects.toMatchObject({ code: '23505' });
+
+      expect(await getCourseById(session.db, duplicateId)).toBeNull();
+      expect(await countAuditEvents(session.db, 'course.created', duplicateId)).toBe(0);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('persists the course and its audit together on success', async () => {
+    const session = createSession();
+    try {
+      const fixture = await seedBase(session.db);
+      const courseId = randomUUID();
+      const audit = auditFromContext(adminCtx(session.db, fixture, 'req-course-created'), {
+        action: 'course.created',
+        resourceType: 'course',
+        resourceId: courseId,
+        outcome: 'success',
+      });
+
+      await insertCourse(session.db, {
+        id: courseId,
+        code: `AUDIT-OK-${courseId.slice(0, 8)}`,
+        name: 'Audited program',
+        durationSemesters: 4,
+      }, audit);
+
+      expect(await getCourseById(session.db, courseId)).toMatchObject({ id: courseId });
+      expect(await countAuditEvents(session.db, 'course.created', courseId)).toBe(1);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('leaves no offering audit when a dependent record rejects the delete', async () => {
+    const session = createSession();
+    try {
+      const fixture = await seedBase(session.db);
+      await createNote(adminCtx(session.db, fixture, 'req-dependent-note'), fixture.adminUserId, {
+        title: 'Blocking note',
+        content: 'Blocks offering deletion',
+        courseId: fixture.courseId,
+        subjectId: fixture.subjectId,
+        semester: fixture.semester,
+      });
+
+      await expect(deleteOfferingService(adminCtx(session.db, fixture, 'req-blocked-delete'), fixture.offeringId)).rejects.toMatchObject({
+        code: 'OFFERING_HAS_DEPENDENCIES',
+      });
+
+      expect(await session.db.select().from(subjectOffering).where(eq(subjectOffering.id, fixture.offeringId))).toHaveLength(1);
+      expect(await countAuditEvents(session.db, 'offering.deleted', fixture.offeringId)).toBe(0);
     } finally {
       await session.close();
     }

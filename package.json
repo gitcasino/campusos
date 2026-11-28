@@ -9,13 +9,17 @@
     "build": "pnpm --filter web build",
     "build:api": "pnpm --filter api build",
     "build:web": "pnpm --filter web build",
-    "typecheck": "pnpm --filter web typecheck && pnpm --filter api typecheck && pnpm --filter db typecheck",
-    "lint": "pnpm --filter web lint && pnpm --filter api lint",
-    "test": "pnpm --filter web test && pnpm --filter api test",
+    "build:parity": "pnpm --filter db exec tsx ../scripts/validate-deployment-build.ts",
+    "typecheck": "pnpm --filter web typecheck && pnpm --filter api typecheck && pnpm --filter db typecheck && pnpm --filter @campusos/e2e typecheck",
+    "lint": "pnpm --filter web lint && pnpm --filter api lint && pnpm --filter @campusos/e2e lint",
+    "test": "pnpm --filter web test && pnpm --filter api test && pnpm --filter @campusos/e2e test:unit",
+    "test:e2e": "pnpm --filter @campusos/e2e test",
     "db:generate": "pnpm --filter db db:generate",
     "db:migrate": "pnpm --filter db db:migrate",
     "db:seed": "pnpm --filter db db:seed",
-    "db:studio": "pnpm --filter db db:studio"
+    "db:studio": "pnpm --filter db db:studio",
+    "db:validate:migrations": "pnpm --filter db validate:migrations",
+    "db:validate:migrations:static": "pnpm --filter db validate:migrations:static"
   },
   "engines": {
     "node": ">=22.13.0"

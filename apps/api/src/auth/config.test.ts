@@ -21,6 +21,8 @@ const TEST_DB_URL = 'postgres://campusos:test@db.test.example/campusos_test';
 const TEST_SECRET = 'test-secret-that-is-at-least-32-characters!';
 const TEST_URL = 'http://localhost:3000';
 const PRODUCTION_URL = 'https://auth.api.test';
+const SEVEN_DAYS_IN_MS = 7 * 24 * 60 * 60 * 1000;
+const ONE_DAY_IN_MS = 24 * 60 * 60 * 1000;
 
 const setCookies = (headers: Headers) =>
   (headers as unknown as { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
@@ -78,6 +80,67 @@ describe('auth configuration', () => {
     const auth = createAuth(TEST_DB_URL, TEST_SECRET, TEST_URL);
 
     expect(auth.options.session?.cookieCache?.enabled).toBe(false);
+  });
+
+  it('pins the session lifetime, refresh window, and freshness window', async () => {
+    const auth = createAuth(TEST_DB_URL, TEST_SECRET, TEST_URL);
+    expect(auth.options.session).toMatchObject({
+      expiresIn: SEVEN_DAYS_IN_MS / 1000,
+      updateAge: ONE_DAY_IN_MS / 1000,
+      freshAge: ONE_DAY_IN_MS / 1000,
+      disableSessionRefresh: false,
+      deferSessionRefresh: false,
+    });
+
+    const email = 'session-policy@campusos.test';
+    await provisionUser({ name: 'Session Policy', email, password: 's3cure-password' });
+    const signIn = await auth.api.signInEmail({
+      body: { email, password: 's3cure-password' },
+      headers: new Headers(),
+      returnHeaders: true,
+    });
+    const headers = cookieHeaders(signIn.headers);
+    const sessionRows = store.session as Array<{
+      createdAt: Date | string;
+      expiresAt: Date | string;
+    }>;
+    const createdAt = new Date(sessionRows[0]!.createdAt).getTime();
+    const expiresAt = new Date(sessionRows[0]!.expiresAt).getTime();
+    expect(expiresAt - createdAt).toBeGreaterThanOrEqual(SEVEN_DAYS_IN_MS - 1000);
+    expect(expiresAt - createdAt).toBeLessThanOrEqual(SEVEN_DAYS_IN_MS + 1000);
+
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date(createdAt + ONE_DAY_IN_MS + 1000));
+      expect(await auth.api.getSession({ headers })).not.toBeNull();
+      expect(new Date(sessionRows[0]!.expiresAt).getTime()).toBeGreaterThan(expiresAt);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps password and CSRF controls explicit', () => {
+    const auth = createAuth(TEST_DB_URL, TEST_SECRET, TEST_URL);
+
+    expect(auth.options.emailAndPassword).toMatchObject({
+      minPasswordLength: 8,
+      maxPasswordLength: 128,
+    });
+    expect(auth.options.advanced).toMatchObject({
+      disableCSRFCheck: false,
+      disableOriginCheck: false,
+    });
+  });
+
+  it('uses explicit HttpOnly SameSite=Lax cookies outside production', () => {
+    const auth = createAuth(TEST_DB_URL, TEST_SECRET, TEST_URL);
+
+    expect(auth.options.advanced?.defaultCookieAttributes).toMatchObject({
+      httpOnly: true,
+      sameSite: 'lax',
+      path: '/',
+    });
+    expect(auth.options.advanced?.useSecureCookies).toBe(false);
   });
 
   it('disables Better Auth email/password sign-up at the provider level', async () => {
@@ -157,6 +220,30 @@ describe('auth configuration', () => {
     ).toThrow('Production BETTER_AUTH_URL must use HTTPS');
   });
 
+  it('rejects a short BETTER_AUTH_SECRET in production', () => {
+    expect(() =>
+      createAuth(TEST_DB_URL, 'too-short', PRODUCTION_URL, ['https://app.example'], true)
+    ).toThrow('BETTER_AUTH_SECRET must be at least 32 characters');
+  });
+
+  it('requires a trusted origin in production', () => {
+    expect(() =>
+      createAuth(TEST_DB_URL, TEST_SECRET, PRODUCTION_URL, [], true)
+    ).toThrow('requires a trusted origin');
+  });
+
+  it('rejects a non-HTTPS trusted origin in production', () => {
+    expect(() =>
+      createAuth(
+        TEST_DB_URL,
+        TEST_SECRET,
+        PRODUCTION_URL,
+        ['http://app.example'],
+        true
+      )
+    ).toThrow('Production trusted origins must use HTTPS');
+  });
+
   it('rejects a malformed BETTER_AUTH_URL in production', () => {
     expect(() =>
       createAuth(TEST_DB_URL, TEST_SECRET, 'not-a-url', [], true)
@@ -192,12 +279,14 @@ describe('auth configuration', () => {
       returnHeaders: true,
     });
 
+    expect(auth.options.advanced?.useSecureCookies).toBe(true);
     const sessionCookie = setCookies(signIn.headers).find((cookie) =>
       cookie.startsWith('__Secure-better-auth.session_token=')
     );
     expect(sessionCookie).toBeDefined();
     expect(sessionCookie).toContain('Secure');
     expect(sessionCookie).toContain('HttpOnly');
+    expect(sessionCookie).toContain('SameSite=Lax');
   });
 
   it('revokes every other session and rotates the current session cookie on password change', async () => {

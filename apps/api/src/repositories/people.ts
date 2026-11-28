@@ -3,8 +3,16 @@
 
 import { and, asc, eq, ilike, or, sql } from 'drizzle-orm';
 import { student, faculty, user, course } from '@campusos/db';
+import { runAtomicBatch, type AtomicStatement } from '../db/batch';
 import type { Database } from '../db/client';
+import { auditInsertStatement, type AuditInput } from '../lib/audit';
 import { type ListQuery, offsetFor } from '../lib/pagination';
+
+function rowsFrom(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value;
+  const rows = (value as { rows?: unknown }).rows;
+  return Array.isArray(rows) ? rows : [];
+}
 
 export type StudentRow = typeof student.$inferSelect;
 
@@ -81,10 +89,20 @@ export async function getStudentByUserId(db: Database, userId: string) {
 export async function updateStudent(
   db: Database,
   id: string,
-  patch: Partial<typeof student.$inferInsert>
+  patch: Partial<typeof student.$inferInsert>,
+  audit?: AuditInput
 ): Promise<StudentRow | null> {
-  const [row] = await db.update(student).set(patch).where(eq(student.id, id)).returning();
-  return row ?? null;
+  const update = db.update(student).set(patch).where(eq(student.id, id)).returning();
+  if (!audit) {
+    const [row] = await update;
+    return row ?? null;
+  }
+  const statements: AtomicStatement[] = [
+    update,
+    auditInsertStatement(db, audit, sql`exists (select 1 from ${student} where ${student.id} = ${id} and ${student}."xmin" = pg_current_xact_id()::xid)`),
+  ];
+  const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement]);
+  return (rowsFrom(results[0])[0] as StudentRow | undefined) ?? null;
 }
 
 // Faculty -------------------------------------------------------------------
@@ -121,10 +139,20 @@ export async function getFacultyById(db: Database, id: string): Promise<FacultyR
 export async function updateFaculty(
   db: Database,
   id: string,
-  patch: Partial<typeof faculty.$inferInsert>
+  patch: Partial<typeof faculty.$inferInsert>,
+  audit?: AuditInput
 ): Promise<FacultyRow | null> {
-  const [row] = await db.update(faculty).set(patch).where(eq(faculty.id, id)).returning();
-  return row ?? null;
+  const update = db.update(faculty).set(patch).where(eq(faculty.id, id)).returning();
+  if (!audit) {
+    const [row] = await update;
+    return row ?? null;
+  }
+  const statements: AtomicStatement[] = [
+    update,
+    auditInsertStatement(db, audit, sql`exists (select 1 from ${faculty} where ${faculty.id} = ${id} and ${faculty}."xmin" = pg_current_xact_id()::xid)`),
+  ];
+  const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement]);
+  return (rowsFrom(results[0])[0] as FacultyRow | undefined) ?? null;
 }
 
 // User lookups for authentication and owned profiles -------------------------
@@ -135,6 +163,11 @@ export async function getUserById(db: Database, id: string) {
 }
 
 export async function getUserByEmail(db: Database, email: string) {
-  const rows = await db.select().from(user).where(eq(user.email, email)).limit(1);
+  const normalizedEmail = email.trim().toLowerCase();
+  const rows = await db
+    .select()
+    .from(user)
+    .where(sql`lower(${user.email}) = ${normalizedEmail}`)
+    .limit(1);
   return rows[0] ?? null;
 }

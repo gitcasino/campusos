@@ -107,6 +107,64 @@ describe('log functions', () => {
     expect(Object.keys(record).sort()).toEqual(['detail', 'event', 'level', 'ts']);
     expect(record.detail).toBe('connection refused');
   });
+
+  it('redacts sensitive keys recursively while preserving ordinary fields', () => {
+    logWarn('safe.redaction', {
+      password: 'hunter2',
+      nested: {
+        Authorization: 'Bearer abc',
+        cookie: 'session=abc',
+        DATABASE_URL: 'postgres://user:pass@db.example/app',
+        requestId: 'req-1',
+      },
+      tool: 'get_my_fees',
+    });
+
+    const record = parseLine(warnSpy);
+    expect(record.password).toBe('[REDACTED]');
+    expect(record.nested).toEqual({
+      Authorization: '[REDACTED]',
+      cookie: '[REDACTED]',
+      DATABASE_URL: '[REDACTED]',
+      requestId: 'req-1',
+    });
+    expect(record.tool).toBe('get_my_fees');
+  });
+
+  it('redacts sensitive string patterns in ordinary field values', () => {
+    logWarn('safe.patterns', {
+      detail:
+        'failed with Bearer abc.def.ghi and postgres://u:p@db.example/app password=secret123',
+    });
+
+    const record = parseLine(warnSpy);
+    expect(record.detail).not.toContain('abc.def.ghi');
+    expect(record.detail).not.toContain('db.example');
+    expect(record.detail).not.toContain('secret123');
+    expect(record.detail).toContain('[REDACTED]');
+  });
+
+  it('strips control characters and truncates long values', () => {
+    const long = `${'a'.repeat(600)}\nsecret`;
+
+    logInfo('safe.sanitize', { detail: long });
+
+    const record = parseLine(logSpy);
+    const detail = record.detail as string;
+    expect(detail).toHaveLength(512);
+    expect(detail).toContain('...[truncated]');
+    expect(detail).not.toContain('\n');
+  });
+
+  it('handles circular field values without throwing', () => {
+    const circular: Record<string, unknown> = { self: null };
+    circular.self = circular;
+
+    logError('safe.circular', { circular });
+
+    const record = parseLine(errorSpy);
+    expect((record.circular as { self: string }).self).toBe('[Circular]');
+  });
 });
 
 describe('errorSummary', () => {
@@ -140,5 +198,17 @@ describe('errorSummary', () => {
   it('stringifies plain objects, even ones shaped like errors', () => {
     expect(errorSummary({})).toEqual({ message: '[object Object]' });
     expect(errorSummary({ code: 'UNAUTHENTICATED' })).toEqual({ message: '[object Object]' });
+  });
+
+  it('redacts connection strings and control characters in error messages', () => {
+    const err = new Error(
+      'failed for postgres://user:pass@db.example/app\nwith token=abc123'
+    );
+    const summary = errorSummary(err);
+
+    expect(summary.message).not.toContain('db.example');
+    expect(summary.message).not.toContain('abc123');
+    expect(summary.message).not.toContain('\n');
+    expect(summary.message).toContain('[REDACTED]');
   });
 });

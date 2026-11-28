@@ -1,10 +1,18 @@
 // Authentication middleware tests
 
-import { describe, it, expect, vi } from 'vitest';
+import { afterAll, beforeEach, describe, it, expect, vi } from 'vitest';
 import { Hono } from 'hono';
 import { authMiddleware, requireAuth, requireRole } from './middleware';
 import type { Auth, Session, User } from './config';
+import { writeBestEffortAudit } from '../lib/audit';
 import type { Database } from '../db/client';
+
+vi.mock('../lib/audit', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../lib/audit')>();
+  return { ...actual, writeBestEffortAudit: vi.fn(async () => true) };
+});
+
+const warnSpy = vi.hoisted(() => vi.spyOn(console, 'warn').mockImplementation(() => {}));
 
 // Mock auth instance
 const createMockAuth = (user?: User | null, session?: Session | null) => ({
@@ -82,6 +90,27 @@ const mockSession: Session = {
   userId: 'user-123',
 };
 
+afterAll(() => {
+  vi.restoreAllMocks();
+});
+
+beforeEach(() => {
+  vi.clearAllMocks();
+});
+
+function denialLog(reason: string) {
+  return expect.objectContaining({
+    level: 'warn',
+    event: 'auth.request_denied',
+    requestId: 'test-request-id',
+    reason,
+  });
+}
+
+function loggedWarnings() {
+  return warnSpy.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>);
+}
+
 describe('Auth Middleware', () => {
   describe('authMiddleware', () => {
     it('should populate user and session when valid session exists', async () => {
@@ -141,6 +170,9 @@ describe('Auth Middleware', () => {
       expect(res.status).toBe(401);
       const body = (await res.json()) as { error: { code: string } };
       expect(body.error.code).toBe('UNAUTHENTICATED');
+      expect(writeBestEffortAudit).not.toHaveBeenCalled();
+      expect(loggedWarnings()).toContainEqual(denialLog('unauthenticated'));
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain(mockUser.id);
     });
 
     it('should reject access when the account is disabled', async () => {
@@ -152,6 +184,8 @@ describe('Auth Middleware', () => {
       expect(res.status).toBe(403);
       const body = (await res.json()) as { error: { code: string } };
       expect(body.error.code).toBe('ACCOUNT_DISABLED');
+      expect(writeBestEffortAudit).not.toHaveBeenCalled();
+      expect(loggedWarnings()).toContainEqual(denialLog('account_disabled'));
     });
 
     it('should fail closed when the disabled lookup throws', async () => {
@@ -163,6 +197,9 @@ describe('Auth Middleware', () => {
       expect(res.status).toBe(503);
       const body = (await res.json()) as { error: { code: string } };
       expect(body.error.code).toBe('AUTH_UNAVAILABLE');
+      expect(writeBestEffortAudit).not.toHaveBeenCalled();
+      expect(loggedWarnings()).toContainEqual(denialLog('disabled_check_failed'));
+      expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('database unavailable');
     });
 
     it('should fail closed when the database context is unavailable', async () => {
@@ -174,10 +211,23 @@ describe('Auth Middleware', () => {
       expect(res.status).toBe(503);
       const body = (await res.json()) as { error: { code: string } };
       expect(body.error.code).toBe('AUTH_UNAVAILABLE');
+      expect(writeBestEffortAudit).not.toHaveBeenCalled();
+      expect(loggedWarnings()).toContainEqual(denialLog('auth_unavailable'));
     });
   });
 
   describe('requireRole', () => {
+    it('should warn without auditing when no user is present', async () => {
+      const auth = createMockAuth(null, null);
+      const app = createTestApp(auth);
+
+      const res = await app.request('/admin');
+
+      expect(res.status).toBe(401);
+      expect(writeBestEffortAudit).not.toHaveBeenCalled();
+      expect(loggedWarnings()).toContainEqual(denialLog('unauthenticated'));
+    });
+
     it('should allow admin access to admin route', async () => {
       const auth = createMockAuth(mockAdminUser, mockSession);
       const app = createTestApp(auth);
@@ -187,7 +237,7 @@ describe('Auth Middleware', () => {
       expect(res.status).toBe(200);
     });
 
-    it('should deny student access to admin route', async () => {
+    it('should deny student access to admin route and audit the denial', async () => {
       const auth = createMockAuth(mockUser, mockSession);
       const app = createTestApp(auth);
 
@@ -196,6 +246,23 @@ describe('Auth Middleware', () => {
       expect(res.status).toBe(403);
       const body = (await res.json()) as { error: { code: string } };
       expect(body.error.code).toBe('FORBIDDEN');
+      expect(writeBestEffortAudit).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(writeBestEffortAudit).mock.calls[0][1]).toEqual({
+        actorUserId: mockUser.id,
+        action: 'auth.access_denied',
+        resourceType: 'user',
+        resourceId: mockUser.id,
+        requestId: 'test-request-id',
+        role: 'student',
+        outcome: 'denied',
+        metadata: { reason: 'insufficient_permissions' },
+      });
+      expect(JSON.stringify(vi.mocked(writeBestEffortAudit).mock.calls)).not.toContain(
+        mockUser.email
+      );
+      expect(JSON.stringify(vi.mocked(writeBestEffortAudit).mock.calls)).not.toContain(
+        mockSession.token
+      );
     });
 
     it('should allow faculty access to faculty route', async () => {
@@ -214,6 +281,13 @@ describe('Auth Middleware', () => {
       const res = await app.request('/faculty');
 
       expect(res.status).toBe(403);
+      expect(vi.mocked(writeBestEffortAudit).mock.calls[0][1]).toEqual(
+        expect.objectContaining({
+          actorUserId: mockUser.id,
+          action: 'auth.access_denied',
+          outcome: 'denied',
+        })
+      );
     });
 
     it('should allow student access to student route', async () => {
@@ -232,6 +306,14 @@ describe('Auth Middleware', () => {
       const res = await app.request('/student');
 
       expect(res.status).toBe(403);
+      expect(vi.mocked(writeBestEffortAudit).mock.calls[0][1]).toEqual(
+        expect.objectContaining({
+          actorUserId: mockAdminUser.id,
+          action: 'auth.access_denied',
+          role: 'admin',
+          outcome: 'denied',
+        })
+      );
     });
   });
 });

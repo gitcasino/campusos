@@ -26,6 +26,7 @@ export interface NeonField {
 
 export interface NeonRequest {
   url: string;
+  signal?: AbortSignal;
   body: {
     queries?: Array<{ query: string; params: unknown[] }>;
     query?: string;
@@ -39,6 +40,8 @@ export interface NeonFetchStub {
   db: Database;
   /** Every request the client made, in call order. */
   requests: NeonRequest[];
+  /** Raw wire requests, including transaction-local deadline setup statements. */
+  wireRequests: NeonRequest[];
   /** Only the batch requests (`{queries:[...]}`). */
   batches: NeonRequest[];
   /** Only the single-statement requests (`{query, params}`). */
@@ -99,35 +102,91 @@ export function neonErrorResponse(message: string, code = 'XX000'): Response {
   });
 }
 
+function isDeadlineControl(statement: { query: string; params: unknown[] }) {
+  const query = statement.query.toLowerCase();
+  return (
+    query.includes("set_config('statement_timeout'") ||
+    query.includes("set_config('lock_timeout'")
+  ) && query.includes('true)');
+}
+
+function deadlineControlResult() {
+  return { fields: [{ name: 'value', dataTypeID: 25 }], rows: [['']] };
+}
+
+function deadlineControlResults(count: number) {
+  return Array.from({ length: count }, () => deadlineControlResult());
+}
+
+async function withDeadlineControlResults(response: Response, count: number): Promise<Response> {
+  if (!response.ok || count === 0) return response;
+  const payload = (await response.json()) as { results?: unknown[] };
+  if (!Array.isArray(payload.results)) return response;
+  return new Response(
+    JSON.stringify({ results: [...deadlineControlResults(count), ...payload.results] }),
+    { status: response.status, headers: { 'content-type': 'application/json' } }
+  );
+}
+
+function visibleRequest(request: NeonRequest): NeonRequest {
+  const queries = request.body.queries;
+  if (!queries) return request;
+  let offset = 0;
+  while (offset < queries.length && isDeadlineControl(queries[offset])) offset += 1;
+  if (offset === 0) return request;
+  return {
+    ...request,
+    body: { ...request.body, queries: queries.slice(offset) },
+  };
+}
+
 /**
  * Builds a real Drizzle database whose Neon client talks to `responders`
  * instead of the network. The global fetch is replaced for the lifetime of
  * the returned stub and restored by `restoreNeonFetch()`.
  */
-export function createNeonFetchDb(responders: readonly NeonResponder[]): NeonFetchStub {
+export function createNeonFetchDb(
+  responders: readonly NeonResponder[],
+  signal?: AbortSignal
+): NeonFetchStub {
   const requests: NeonRequest[] = [];
+  const wireRequests: NeonRequest[] = [];
   let cursor = 0;
 
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: unknown, init: { body?: unknown }) => {
+  globalThis.fetch = (async (input: unknown, init: { body?: unknown; signal?: AbortSignal }) => {
     const body = JSON.parse(String(init.body ?? '{}')) as NeonRequest['body'];
-    const request: NeonRequest = { url: String(input), body };
-    requests.push(request);
+    const request: NeonRequest = { url: String(input), signal: init.signal, body };
+    wireRequests.push(request);
+    requests.push(visibleRequest(request));
+    let controls = 0;
+    if (body.queries) {
+      while (controls < body.queries.length && isDeadlineControl(body.queries[controls])) {
+        controls += 1;
+      }
+    } else if (isDeadlineControl({ query: body.query ?? '', params: body.params ?? [] })) {
+      return neonResponse(deadlineControlResult());
+    }
     const responder = responders[cursor++];
     if (!responder) {
       throw new Error(
         `No responder queued for request #${cursor}: ${JSON.stringify(body).slice(0, 200)}`
       );
     }
-    return responder(request);
+    const response = await responder(request);
+    return body.queries ? withDeadlineControlResults(response, controls) : response;
   }) as unknown as typeof fetch;
 
-  const sql = neon('postgresql://campusos:secret@db.test.example/campusos_test');
+  const sql = neon(
+    'postgresql://campusos:secret@db.test.example/campusos_test',
+    signal ? { fetchOptions: { signal } } : undefined
+  );
   const db = drizzle(sql, { schema });
 
   const stub: NeonFetchStub = {
     db,
     requests,
+    wireRequests,
     get batches() {
       return requests.filter((request) => Array.isArray(request.body.queries));
     },

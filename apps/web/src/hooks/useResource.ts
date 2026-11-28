@@ -3,7 +3,7 @@
 // state updates happen asynchronously (react-hooks lint rules).
 
 import { useCallback, useEffect, useState } from 'react';
-import { ApiError, errorMessage, get, type ListResponse } from '../api/client';
+import { ApiError, errorMessage, get, isAbortError, type ListResponse } from '../api/client';
 
 export interface UseResourceOptions {
   /** Extra filter query params; serialized for change detection. */
@@ -45,6 +45,7 @@ export function useResource<T>(path: string, options: UseResourceOptions = {}): 
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
+    const controller = new AbortController();
 
     Promise.resolve().then(() => {
       if (cancelled) return;
@@ -60,7 +61,7 @@ export function useResource<T>(path: string, options: UseResourceOptions = {}): 
         if (value !== undefined && value !== '' && value !== null) params.set(key, String(value));
       }
 
-      get<ListResponse<T>>(`${path}?${params.toString()}`)
+      get<ListResponse<T>>(`${path}?${params.toString()}`, { signal: controller.signal })
         .then((response) => {
           if (cancelled) return;
           setData(response.data);
@@ -69,7 +70,7 @@ export function useResource<T>(path: string, options: UseResourceOptions = {}): 
           setLoading(false);
         })
         .catch((err: unknown) => {
-          if (cancelled) return;
+          if (cancelled || isAbortError(err)) return;
           setError(errorMessage(err));
           setErrorCode(err instanceof ApiError ? err.code : null);
           setLoading(false);
@@ -78,6 +79,7 @@ export function useResource<T>(path: string, options: UseResourceOptions = {}): 
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [path, page, pageSize, search, filtersKey, enabled, tick]);
 
@@ -119,6 +121,7 @@ export function useEndpoint<T>(path: string, options: { enabled?: boolean } = {}
   useEffect(() => {
     if (!enabled) return;
     let cancelled = false;
+    const controller = new AbortController();
 
     Promise.resolve().then(() => {
       if (cancelled) return;
@@ -126,7 +129,7 @@ export function useEndpoint<T>(path: string, options: { enabled?: boolean } = {}
       setError(null);
       setErrorCode(null);
 
-      get<T>(path)
+      get<T>(path, { signal: controller.signal })
         .then((response) => {
           if (!cancelled) {
             setData(response);
@@ -134,16 +137,16 @@ export function useEndpoint<T>(path: string, options: { enabled?: boolean } = {}
           }
         })
         .catch((err: unknown) => {
-          if (!cancelled) {
-            setError(errorMessage(err));
-            setErrorCode(err instanceof ApiError ? err.code : null);
-            setLoading(false);
-          }
+          if (cancelled || isAbortError(err)) return;
+          setError(errorMessage(err));
+          setErrorCode(err instanceof ApiError ? err.code : null);
+          setLoading(false);
         });
     });
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [path, enabled, tick]);
 

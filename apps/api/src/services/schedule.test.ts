@@ -1,13 +1,5 @@
-// Mocked service-layer tests for services/schedule.ts.
-// Repositories (schedule + academic), lib/scope, and lib/audit are mocked;
-// lib/errors and lib/pagination stay real, service logic stays real.
-// Timetable and exam writes validate time order, offering, faculty assignment
-// and conflicts before atomic repository writes; failed validation or
-// conditional writes never reach the audit trail.
-
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Database } from '../db/client';
-import { writeAudit } from '../lib/audit';
 import type { ListQuery } from '../lib/pagination';
 import * as academicRepo from '../repositories/academic';
 import * as scheduleRepo from '../repositories/schedule';
@@ -32,7 +24,6 @@ import {
 vi.mock('../repositories/schedule');
 vi.mock('../repositories/academic');
 vi.mock('../lib/scope');
-vi.mock('../lib/audit');
 
 const db = {} as Database;
 const ctx: AuthCtx = { db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
@@ -44,6 +35,24 @@ function expectSequence(...mocks: Array<{ mock: { invocationCallOrder: number[] 
   for (let i = 1; i < orders.length; i++) {
     expect(orders[i]).toBeGreaterThan(orders[i - 1]);
   }
+}
+
+function auditDescriptor(
+  action: string,
+  resourceType: string,
+  resourceId: string,
+  metadata?: Record<string, unknown>
+) {
+  return {
+    actorUserId: 'user-1',
+    requestId: 'req-1',
+    role: 'admin',
+    outcome: 'success' as const,
+    action,
+    resourceType,
+    resourceId,
+    ...(metadata ? { metadata } : {}),
+  };
 }
 
 function mockOffered(total = 1) {
@@ -88,7 +97,7 @@ describe('assertNotStudent', () => {
       status: 403,
       message: 'Publish exams is not available for student accounts',
     });
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 });
 
@@ -98,7 +107,7 @@ describe('assertFacultyExamSubject', () => {
 
     expect(scope.assertFacultyAssigned).toHaveBeenCalledTimes(1);
     expect(scope.assertFacultyAssigned).toHaveBeenCalledWith(db, 'f-1', 's-1');
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 });
 
@@ -124,23 +133,18 @@ describe('createTimetableEntry', () => {
       { facultyId: 'f-1', subjectId: 's-1' },
     );
     expect(scheduleRepo.findTimetableConflicts).toHaveBeenCalledWith(db, ttInput);
-    expect(scheduleRepo.createTimetableEntryAtomically).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ ...ttInput, id: expect.any(String) }),
-    );
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
-      action: 'timetable_entry.created',
-      resourceType: 'timetable_entry',
-      resourceId: 't-1',
-      requestId: 'req-1',
-    });
+    const [, values, audit] = vi.mocked(scheduleRepo.createTimetableEntryAtomically).mock.calls[0];
+    expect(values).toEqual({ ...ttInput, id: expect.any(String) });
+    expect(audit).toEqual(auditDescriptor(
+      'timetable_entry.created',
+      'timetable_entry',
+      values.id
+    ));
     expectSequence(
       vi.mocked(academicRepo.listOfferings),
       vi.mocked(academicRepo.listFacultySubjects),
       vi.mocked(scheduleRepo.findTimetableConflicts),
       vi.mocked(scheduleRepo.createTimetableEntryAtomically),
-      vi.mocked(writeAudit),
     );
   });
 
@@ -154,7 +158,7 @@ describe('createTimetableEntry', () => {
     });
     expect(academicRepo.listOfferings).not.toHaveBeenCalled();
     expect(scheduleRepo.createTimetableEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('checks subject presence before time format (INVALID_SUBJECT wins for both violations)', async () => {
@@ -166,7 +170,7 @@ describe('createTimetableEntry', () => {
       message: 'Class timetable entry requires a subject',
     });
     expect(academicRepo.listOfferings).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('rejects ordered but malformed times with INVALID_TIME_FORMAT', async () => {
@@ -178,7 +182,7 @@ describe('createTimetableEntry', () => {
       message: 'Times must use HH:MM[:SS] 24-hour format',
     });
     expect(academicRepo.listOfferings).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('rejects SUBJECT_NOT_OFFERED with exact lookup args and stops', async () => {
@@ -197,7 +201,7 @@ describe('createTimetableEntry', () => {
     expect(academicRepo.listFacultySubjects).not.toHaveBeenCalled();
     expect(scheduleRepo.findTimetableConflicts).not.toHaveBeenCalled();
     expect(scheduleRepo.createTimetableEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('rejects FACULTY_NOT_ASSIGNED after the offering check and stops', async () => {
@@ -216,7 +220,7 @@ describe('createTimetableEntry', () => {
     );
     expect(scheduleRepo.findTimetableConflicts).not.toHaveBeenCalled();
     expect(scheduleRepo.createTimetableEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it.each([
@@ -236,7 +240,7 @@ describe('createTimetableEntry', () => {
       details: { conflicts },
     });
     expect(scheduleRepo.createTimetableEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('revalidates after a conditional write miss and writes no audit', async () => {
@@ -252,7 +256,7 @@ describe('createTimetableEntry', () => {
       details: { conflicts },
     });
     expect(scheduleRepo.createTimetableEntryAtomically).toHaveBeenCalledTimes(1);
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('propagates atomic write failures without auditing', async () => {
@@ -263,7 +267,7 @@ describe('createTimetableEntry', () => {
     vi.mocked(scheduleRepo.createTimetableEntryAtomically).mockRejectedValue(err);
 
     await expect(createTimetableEntry(ctx, ttInput)).rejects.toBe(err);
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 });
 
@@ -301,7 +305,7 @@ describe('listExamEntries', () => {
       pageSize: 10,
     });
     expect(scheduleRepo.listExamEntries).toHaveBeenCalledWith(db, query, filter);
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 });
 
@@ -343,7 +347,7 @@ describe('listTimetable', () => {
       pageSize: 10,
     });
     expect(scheduleRepo.listTimetableEntries).toHaveBeenCalledWith(db, query, filter);
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 });
 
@@ -397,21 +401,18 @@ describe('updateTimetableEntry', () => {
       section: 'B',
       excludeId: 't-1',
     });
-    expect(scheduleRepo.updateTimetableEntryAtomically).toHaveBeenCalledWith(db, 't-1', patch);
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
-      action: 'timetable_entry.updated',
-      resourceType: 'timetable_entry',
-      resourceId: 't-1',
-      requestId: 'req-1',
-    });
+    expect(scheduleRepo.updateTimetableEntryAtomically).toHaveBeenCalledWith(
+      db,
+      't-1',
+      patch,
+      auditDescriptor('timetable_entry.updated', 'timetable_entry', 't-1')
+    );
     expectSequence(
       vi.mocked(scheduleRepo.getTimetableEntryById),
       vi.mocked(academicRepo.listOfferings),
       vi.mocked(academicRepo.listFacultySubjects),
       vi.mocked(scheduleRepo.findTimetableConflicts),
       vi.mocked(scheduleRepo.updateTimetableEntryAtomically),
-      vi.mocked(writeAudit),
     );
   });
 
@@ -425,7 +426,7 @@ describe('updateTimetableEntry', () => {
     });
     expect(academicRepo.listOfferings).not.toHaveBeenCalled();
     expect(scheduleRepo.updateTimetableEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('validates the merged times (patch can break an otherwise valid entry)', async () => {
@@ -440,7 +441,7 @@ describe('updateTimetableEntry', () => {
     });
     expect(academicRepo.listOfferings).not.toHaveBeenCalled();
     expect(scheduleRepo.updateTimetableEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('rejects SUBJECT_NOT_OFFERED on the merged row before conflict checking', async () => {
@@ -454,7 +455,7 @@ describe('updateTimetableEntry', () => {
     expect(academicRepo.listFacultySubjects).not.toHaveBeenCalled();
     expect(scheduleRepo.findTimetableConflicts).not.toHaveBeenCalled();
     expect(scheduleRepo.updateTimetableEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('rejects an invalid faculty/subject pair on update instead of bypassing create validation', async () => {
@@ -474,7 +475,7 @@ describe('updateTimetableEntry', () => {
     );
     expect(scheduleRepo.findTimetableConflicts).not.toHaveBeenCalled();
     expect(scheduleRepo.updateTimetableEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it.each([
@@ -498,7 +499,7 @@ describe('updateTimetableEntry', () => {
       expect.objectContaining({ excludeId: 't-1' }),
     );
     expect(scheduleRepo.updateTimetableEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('revalidates after a conditional update miss and writes no audit', async () => {
@@ -515,7 +516,7 @@ describe('updateTimetableEntry', () => {
       details: { conflicts },
     });
     expect(scheduleRepo.updateTimetableEntryAtomically).toHaveBeenCalledTimes(1);
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('maps a conditional update miss with no current row to NOT_FOUND', async () => {
@@ -532,7 +533,7 @@ describe('updateTimetableEntry', () => {
       status: 404,
       message: 'Timetable entry not found',
     });
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 });
 
@@ -542,15 +543,12 @@ describe('deleteTimetableEntry', () => {
 
     await deleteTimetableEntry(ctx, 't-1');
 
-    expect(scheduleRepo.deleteTimetableEntryAtomically).toHaveBeenCalledWith(db, 't-1');
+    expect(scheduleRepo.deleteTimetableEntryAtomically).toHaveBeenCalledWith(
+      db,
+      't-1',
+      auditDescriptor('timetable_entry.deleted', 'timetable_entry', 't-1')
+    );
     expect(scheduleRepo.getTimetableEntryById).not.toHaveBeenCalled();
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
-      action: 'timetable_entry.deleted',
-      resourceType: 'timetable_entry',
-      resourceId: 't-1',
-      requestId: 'req-1',
-    });
   });
 
   it('maps a conditional delete miss with no current row to NOT_FOUND', async () => {
@@ -562,7 +560,7 @@ describe('deleteTimetableEntry', () => {
       status: 404,
       message: 'Timetable entry not found',
     });
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('maps a conditional delete miss on an existing row to TIMETABLE_CONFLICT', async () => {
@@ -573,7 +571,7 @@ describe('deleteTimetableEntry', () => {
       code: 'TIMETABLE_CONFLICT',
       status: 422,
     });
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 });
 
@@ -608,23 +606,18 @@ describe('createExamEntry', () => {
       academicTerm: '2026-S1',
       excludeId: undefined,
     });
-    expect(scheduleRepo.createExamEntryAtomically).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ ...examInput, id: expect.any(String) }),
-    );
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
-      action: 'exam_entry.created',
-      resourceType: 'exam_entry',
-      resourceId: 'e-1',
-      requestId: 'req-1',
-    });
+    const [, values, audit] = vi.mocked(scheduleRepo.createExamEntryAtomically).mock.calls[0];
+    expect(values).toEqual({ ...examInput, id: expect.any(String) });
+    expect(audit).toEqual(auditDescriptor(
+      'exam_entry.created',
+      'exam_entry',
+      values.id
+    ));
     expectSequence(
       vi.mocked(academicRepo.listOfferings),
       vi.mocked(academicRepo.listFacultySubjects),
       vi.mocked(scheduleRepo.findExamConflicts),
       vi.mocked(scheduleRepo.createExamEntryAtomically),
-      vi.mocked(writeAudit),
     );
   });
 
@@ -639,7 +632,7 @@ describe('createExamEntry', () => {
     expect(academicRepo.listOfferings).not.toHaveBeenCalled();
     expect(scheduleRepo.findExamConflicts).not.toHaveBeenCalled();
     expect(scheduleRepo.createExamEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('rejects SUBJECT_NOT_OFFERED and stops before conflict checking or writing', async () => {
@@ -653,7 +646,7 @@ describe('createExamEntry', () => {
     expect(academicRepo.listFacultySubjects).not.toHaveBeenCalled();
     expect(scheduleRepo.findExamConflicts).not.toHaveBeenCalled();
     expect(scheduleRepo.createExamEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('rejects an unassigned faculty subject before conflict checking or writing', async () => {
@@ -667,7 +660,7 @@ describe('createExamEntry', () => {
     });
     expect(scheduleRepo.findExamConflicts).not.toHaveBeenCalled();
     expect(scheduleRepo.createExamEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('surfaces EXAM_CONFLICT with conflict rows in details and skips the atomic insert', async () => {
@@ -683,7 +676,7 @@ describe('createExamEntry', () => {
       details: { conflicts },
     });
     expect(scheduleRepo.createExamEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('treats a conditional-insert miss as a conflict after revalidation and writes nothing', async () => {
@@ -699,7 +692,7 @@ describe('createExamEntry', () => {
       details: { conflicts },
     });
     expect(scheduleRepo.createExamEntryAtomically).toHaveBeenCalledTimes(1);
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('propagates atomic write failures without auditing', async () => {
@@ -710,7 +703,7 @@ describe('createExamEntry', () => {
     vi.mocked(scheduleRepo.createExamEntryAtomically).mockRejectedValue(err);
 
     await expect(createExamEntry(ctx, examInput)).rejects.toBe(err);
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('ordered but malformed times still pass schema-level format checks', async () => {
@@ -722,11 +715,9 @@ describe('createExamEntry', () => {
 
     await createExamEntry(ctx, { ...examInput, startTime: '25:00', endTime: '26:00' });
 
-    expect(scheduleRepo.createExamEntryAtomically).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ startTime: '25:00', endTime: '26:00' }),
-    );
-    expect(writeAudit).toHaveBeenCalledTimes(1);
+    const [, values, audit] = vi.mocked(scheduleRepo.createExamEntryAtomically).mock.calls[0];
+    expect(values).toMatchObject({ startTime: '25:00', endTime: '26:00' });
+    expect(audit).toEqual(auditDescriptor('exam_entry.created', 'exam_entry', values.id));
   });
 });
 
@@ -766,21 +757,18 @@ describe('updateExamEntry', () => {
       academicTerm: '2026-S1',
       excludeId: 'e-1',
     });
-    expect(scheduleRepo.updateExamEntryAtomically).toHaveBeenCalledWith(db, 'e-1', patch);
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
-      action: 'exam_entry.updated',
-      resourceType: 'exam_entry',
-      resourceId: 'e-1',
-      requestId: 'req-1',
-    });
+    expect(scheduleRepo.updateExamEntryAtomically).toHaveBeenCalledWith(
+      db,
+      'e-1',
+      patch,
+      auditDescriptor('exam_entry.updated', 'exam_entry', 'e-1')
+    );
     expectSequence(
       vi.mocked(scheduleRepo.getExamEntryById),
       vi.mocked(academicRepo.listOfferings),
       vi.mocked(academicRepo.listFacultySubjects),
       vi.mocked(scheduleRepo.findExamConflicts),
       vi.mocked(scheduleRepo.updateExamEntryAtomically),
-      vi.mocked(writeAudit),
     );
   });
 
@@ -820,7 +808,7 @@ describe('updateExamEntry', () => {
     expect(academicRepo.listOfferings).not.toHaveBeenCalled();
     expect(scheduleRepo.findExamConflicts).not.toHaveBeenCalled();
     expect(scheduleRepo.updateExamEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('validates the merged times before any lookup or write', async () => {
@@ -836,7 +824,7 @@ describe('updateExamEntry', () => {
     expect(academicRepo.listOfferings).not.toHaveBeenCalled();
     expect(scheduleRepo.findExamConflicts).not.toHaveBeenCalled();
     expect(scheduleRepo.updateExamEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('rejects an invalid merged offering before conflict checking or writing', async () => {
@@ -849,7 +837,7 @@ describe('updateExamEntry', () => {
     });
     expect(scheduleRepo.findExamConflicts).not.toHaveBeenCalled();
     expect(scheduleRepo.updateExamEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('rejects an invalid merged faculty assignment before conflict checking or writing', async () => {
@@ -863,7 +851,7 @@ describe('updateExamEntry', () => {
     });
     expect(scheduleRepo.findExamConflicts).not.toHaveBeenCalled();
     expect(scheduleRepo.updateExamEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('rejects EXAM_CONFLICT with excludeId and skips the atomic update', async () => {
@@ -884,7 +872,7 @@ describe('updateExamEntry', () => {
       expect.objectContaining({ excludeId: 'e-1' }),
     );
     expect(scheduleRepo.updateExamEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('throws NOT_FOUND when the conditional update matches no row and skips the audit', async () => {
@@ -900,7 +888,7 @@ describe('updateExamEntry', () => {
       message: 'Exam entry not found',
     });
     expect(scheduleRepo.updateExamEntryAtomically).toHaveBeenCalledTimes(1);
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 });
 
@@ -929,7 +917,7 @@ describe('publishExamEntry', () => {
     expect(academicRepo.listOfferings).not.toHaveBeenCalled();
     expect(scheduleRepo.findExamConflicts).not.toHaveBeenCalled();
     expect(scheduleRepo.publishExamEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('published + conflict: validates first, writes nothing and leaves no audit', async () => {
@@ -962,7 +950,7 @@ describe('publishExamEntry', () => {
       vi.mocked(scheduleRepo.findExamConflicts),
     );
     expect(scheduleRepo.publishExamEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('published with invalid offering never reaches the atomic write', async () => {
@@ -975,7 +963,7 @@ describe('publishExamEntry', () => {
     });
     expect(scheduleRepo.findExamConflicts).not.toHaveBeenCalled();
     expect(scheduleRepo.publishExamEntryAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('published without conflicts audits exam_entry.published with state metadata', async () => {
@@ -989,20 +977,16 @@ describe('publishExamEntry', () => {
     const out = await publishExamEntry(ctx, 'e-1', 'published');
 
     expect(out).toEqual(updated);
-    expect(scheduleRepo.publishExamEntryAtomically).toHaveBeenCalledWith(db, 'e-1', 'published');
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
-      action: 'exam_entry.published',
-      resourceType: 'exam_entry',
-      resourceId: 'e-1',
-      requestId: 'req-1',
-      metadata: { state: 'published' },
-    });
+    expect(scheduleRepo.publishExamEntryAtomically).toHaveBeenCalledWith(
+      db,
+      'e-1',
+      'published',
+      auditDescriptor('exam_entry.published', 'exam_entry', 'e-1', { state: 'published' })
+    );
     expectSequence(
       vi.mocked(scheduleRepo.getExamEntryById),
       vi.mocked(scheduleRepo.findExamConflicts),
       vi.mocked(scheduleRepo.publishExamEntryAtomically),
-      vi.mocked(writeAudit),
     );
   });
 
@@ -1020,7 +1004,7 @@ describe('publishExamEntry', () => {
       details: { conflicts },
     });
     expect(scheduleRepo.publishExamEntryAtomically).toHaveBeenCalledTimes(1);
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it.each(['draft', 'archived'] as const)(
@@ -1032,21 +1016,17 @@ describe('publishExamEntry', () => {
       const out = await publishExamEntry(ctx, 'e-1', state);
 
       expect(out).toEqual(stored);
-      expect(scheduleRepo.publishExamEntryAtomically).toHaveBeenCalledWith(db, 'e-1', state);
+      expect(scheduleRepo.publishExamEntryAtomically).toHaveBeenCalledWith(
+        db,
+        'e-1',
+        state,
+        auditDescriptor('exam_entry.published', 'exam_entry', 'e-1', { state })
+      );
       expect(academicRepo.listOfferings).not.toHaveBeenCalled();
       expect(scheduleRepo.findExamConflicts).not.toHaveBeenCalled();
-      expect(writeAudit).toHaveBeenCalledWith(db, {
-        actorUserId: 'user-1',
-        action: 'exam_entry.published',
-        resourceType: 'exam_entry',
-        resourceId: 'e-1',
-        requestId: 'req-1',
-        metadata: { state },
-      });
       expectSequence(
         vi.mocked(scheduleRepo.getExamEntryById),
         vi.mocked(scheduleRepo.publishExamEntryAtomically),
-        vi.mocked(writeAudit),
       );
     },
   );
@@ -1062,8 +1042,12 @@ describe('deleteExamEntry', () => {
       status: 404,
       message: 'Exam entry not found',
     });
-    expect(scheduleRepo.deleteExamEntryAtomically).toHaveBeenCalledWith(db, 'missing');
-    expect(writeAudit).not.toHaveBeenCalled();
+    expect(scheduleRepo.deleteExamEntryAtomically).toHaveBeenCalledWith(
+      db,
+      'missing',
+      auditDescriptor('exam_entry.deleted', 'exam_entry', 'missing')
+    );
+
   });
 
   it('refuses a published entry with EXAM_PUBLISHED after the conditional delete misses', async () => {
@@ -1078,7 +1062,7 @@ describe('deleteExamEntry', () => {
       status: 422,
       message: 'Unpublish the exam entry before deleting it',
     });
-    expect(writeAudit).not.toHaveBeenCalled();
+
   });
 
   it('deletes a draft entry and audits exam_entry.deleted in order', async () => {
@@ -1086,18 +1070,14 @@ describe('deleteExamEntry', () => {
 
     await deleteExamEntry(ctx, 'e-1');
 
-    expect(scheduleRepo.deleteExamEntryAtomically).toHaveBeenCalledWith(db, 'e-1');
+    expect(scheduleRepo.deleteExamEntryAtomically).toHaveBeenCalledWith(
+      db,
+      'e-1',
+      auditDescriptor('exam_entry.deleted', 'exam_entry', 'e-1')
+    );
     expect(scheduleRepo.getExamEntryById).not.toHaveBeenCalled();
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
-      action: 'exam_entry.deleted',
-      resourceType: 'exam_entry',
-      resourceId: 'e-1',
-      requestId: 'req-1',
-    });
     expectSequence(
       vi.mocked(scheduleRepo.deleteExamEntryAtomically),
-      vi.mocked(writeAudit),
     );
   });
 });

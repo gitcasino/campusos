@@ -175,4 +175,38 @@ describe('useResource error handling', () => {
       root.unmount();
     });
   });
+
+  it('aborts stale useResource and useEndpoint requests without surfacing AbortError', async () => {
+    const signals: AbortSignal[] = [];
+    getMock.mockImplementation(((_path: string, options: { signal?: AbortSignal } = {}) => {
+      const signal = options.signal;
+      if (!signal) throw new Error('Missing AbortSignal');
+      signals.push(signal);
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+      });
+    }) as typeof get);
+
+    let resourceState: ReturnType<typeof useResource<{ value: string }>> | undefined;
+    let endpointState: ReturnType<typeof useEndpoint<{ value: string }>> | undefined;
+    function Probe() {
+      resourceState = useResource<{ value: string }>('/api/v1/resources');
+      endpointState = useEndpoint<{ value: string }>('/api/v1/test');
+      return null;
+    }
+
+    const { root } = await renderAndFlush(createElement(Probe));
+    expect(signals).toHaveLength(2);
+    expect(signals.every((signal) => !signal.aborted)).toBe(true);
+
+    await act(async () => {
+      root.unmount();
+    });
+
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+    expect(resourceState?.error).toBeNull();
+    expect(resourceState?.errorCode).toBeNull();
+    expect(endpointState?.error).toBeNull();
+    expect(endpointState?.errorCode).toBeNull();
+  });
 });

@@ -4,7 +4,7 @@
 import type { Course, Subject } from '@campusos/db';
 import * as academicRepo from '../repositories/academic';
 import * as peopleRepo from '../repositories/people';
-import { writeAudit } from '../lib/audit';
+import { auditFromContext } from '../lib/audit';
 import { type ListQuery } from '../lib/pagination';
 import { DURATION_SEMESTERS_MIN, SEMESTER_MIN } from '../lib/validation';
 import { business, conflict, notFound } from '../lib/errors';
@@ -25,28 +25,25 @@ export async function createCourse(ctx: AuthCtx, input: CourseInput): Promise<Co
   if (input.durationSemesters < DURATION_SEMESTERS_MIN) {
     throw business('INVALID_DURATION', 'Program duration must be at least 1 semester');
   }
-  const created = await academicRepo.insertCourse(ctx.db, input);
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
+  const id = crypto.randomUUID();
+  const created = await academicRepo.insertCourse(ctx.db, { id, ...input }, auditFromContext(ctx, {
     action: 'course.created',
     resourceType: 'course',
-    resourceId: created.id,
-    requestId: ctx.requestId,
-    metadata: { code: created.code },
-  });
+    resourceId: id,
+    outcome: 'success',
+    metadata: { code: input.code },
+  }));
   return created;
 }
 
 export async function updateCourse(ctx: AuthCtx, id: string, patch: Partial<CourseInput>): Promise<Course> {
-  const updated = await academicRepo.updateCourse(ctx.db, id, patch);
-  if (!updated) throw notFound('Program');
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
+  const updated = await academicRepo.updateCourse(ctx.db, id, patch, auditFromContext(ctx, {
     action: 'course.updated',
     resourceType: 'course',
     resourceId: id,
-    requestId: ctx.requestId,
-  });
+    outcome: 'success',
+  }));
+  if (!updated) throw notFound('Program');
   return updated;
 }
 
@@ -65,28 +62,25 @@ export interface SubjectInput {
 }
 
 export async function createSubject(ctx: AuthCtx, input: SubjectInput): Promise<Subject> {
-  const created = await academicRepo.insertSubject(ctx.db, input);
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
+  const id = crypto.randomUUID();
+  const created = await academicRepo.insertSubject(ctx.db, { id, ...input }, auditFromContext(ctx, {
     action: 'subject.created',
     resourceType: 'subject',
-    resourceId: created.id,
-    requestId: ctx.requestId,
-    metadata: { code: created.code },
-  });
+    resourceId: id,
+    outcome: 'success',
+    metadata: { code: input.code },
+  }));
   return created;
 }
 
 export async function updateSubject(ctx: AuthCtx, id: string, patch: Partial<SubjectInput>): Promise<Subject> {
-  const updated = await academicRepo.updateSubject(ctx.db, id, patch);
-  if (!updated) throw notFound('Subject');
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
+  const updated = await academicRepo.updateSubject(ctx.db, id, patch, auditFromContext(ctx, {
     action: 'subject.updated',
     resourceType: 'subject',
     resourceId: id,
-    requestId: ctx.requestId,
-  });
+    outcome: 'success',
+  }));
+  if (!updated) throw notFound('Subject');
   return updated;
 }
 
@@ -143,22 +137,22 @@ export async function createOffering(ctx: AuthCtx, input: OfferingInput) {
   if (semester < SEMESTER_MIN || semester > courseRow.durationSemesters) {
     throw business('SEMESTER_OUT_OF_RANGE', `Semester must be between 1 and ${courseRow.durationSemesters} for ${courseRow.code}`);
   }
+  const id = crypto.randomUUID();
   try {
     const created = await academicRepo.insertOffering(ctx.db, {
+      id,
       courseId: input.courseId,
       subjectId: input.subjectId,
       semester,
       isRequired: input.isRequired,
       credits: input.credits,
-    });
-    await writeAudit(ctx.db, {
-      actorUserId: ctx.actorUserId,
+    }, auditFromContext(ctx, {
       action: 'offering.created',
       resourceType: 'subject_offering',
-      resourceId: created.id,
-      requestId: ctx.requestId,
+      resourceId: id,
+      outcome: 'success',
       metadata: { course: courseRow.code, subject: subjectRow.code, semester },
-    });
+    }));
     return created;
   } catch (err) {
     // Unique (course, subject, semester) violation surfaces as a conflict.
@@ -190,7 +184,12 @@ export async function deleteOffering(ctx: AuthCtx, id: string) {
   if (!existing) throw notFound('Offering');
   const dependencies = await academicRepo.countOfferingDependencies(ctx.db, existing);
   if (hasOfferingDependencies(dependencies)) throw offeringDependencyError(dependencies);
-  const deleted = await academicRepo.deleteOfferingAtomically(ctx.db, id);
+  const deleted = await academicRepo.deleteOfferingAtomically(ctx.db, id, auditFromContext(ctx, {
+    action: 'offering.deleted',
+    resourceType: 'subject_offering',
+    resourceId: id,
+    outcome: 'success',
+  }));
   if (!deleted) {
     const current = await academicRepo.getOfferingById(ctx.db, id);
     if (!current) throw notFound('Offering');
@@ -200,13 +199,6 @@ export async function deleteOffering(ctx: AuthCtx, id: string) {
     }
     throw business('OFFERING_WRITE_REJECTED', 'Offering could not be deleted');
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'offering.deleted',
-    resourceType: 'subject_offering',
-    resourceId: id,
-    requestId: ctx.requestId,
-  });
 }
 
 export async function listOfferings(ctx: AuthCtx, query: ListQuery, filter: { courseId?: string; subjectId?: string; semester?: number }) {
@@ -223,16 +215,15 @@ export async function createFacultySubject(ctx: AuthCtx, input: { facultyId: str
   ]);
   if (!facultyRow) throw notFound('Faculty');
   if (!subjectRow) throw notFound('Subject');
+  const id = crypto.randomUUID();
   try {
-    const created = await academicRepo.insertFacultySubject(ctx.db, input);
-    await writeAudit(ctx.db, {
-      actorUserId: ctx.actorUserId,
+    const created = await academicRepo.insertFacultySubject(ctx.db, { id, ...input }, auditFromContext(ctx, {
       action: 'faculty_subject.created',
       resourceType: 'faculty_subject',
-      resourceId: created.id,
-      requestId: ctx.requestId,
+      resourceId: id,
+      outcome: 'success',
       metadata: { faculty: facultyRow.staffId, subject: subjectRow.code },
-    });
+    }));
     return created;
   } catch (err) {
     if (isUniqueViolation(err)) {
@@ -253,7 +244,12 @@ export async function deleteFacultySubject(ctx: AuthCtx, id: string) {
       { timetableEntries }
     );
   }
-  const deleted = await academicRepo.deleteFacultySubject(ctx.db, id);
+  const deleted = await academicRepo.deleteFacultySubject(ctx.db, id, auditFromContext(ctx, {
+    action: 'faculty_subject.deleted',
+    resourceType: 'faculty_subject',
+    resourceId: id,
+    outcome: 'success',
+  }));
   if (!deleted) {
     const current = await academicRepo.getFacultySubjectById(ctx.db, id);
     if (!current) throw notFound('Faculty subject assignment');
@@ -267,13 +263,6 @@ export async function deleteFacultySubject(ctx: AuthCtx, id: string) {
     }
     throw business('FACULTY_SUBJECT_DELETE_REJECTED', 'Faculty subject assignment could not be deleted');
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'faculty_subject.deleted',
-    resourceType: 'faculty_subject',
-    resourceId: id,
-    requestId: ctx.requestId,
-  });
 }
 
 export async function listFacultySubjects(

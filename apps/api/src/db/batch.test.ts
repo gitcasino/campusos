@@ -17,15 +17,22 @@ describe('runAtomicBatch', () => {
   });
 
   it('hands the statements to the driver and returns their results in order', async () => {
-    const db = {
-      batch: vi.fn(async () => ['first', 'second']),
-    } as unknown as Database;
+    const batch = vi.fn(async (items: readonly unknown[]) => [
+      'control-1',
+      'control-2',
+      ...items.slice(2).map((_item, index) => `result-${index + 1}`),
+    ]);
+    const select = vi.fn(() => ({ from: vi.fn(() => ({})) }));
+    const db = { select, batch } as unknown as Database;
     const statements = [{ sql: 'select 1' }, { sql: 'select 2' }] as never;
 
     const results = await runAtomicBatch(db, statements);
 
-    expect(db.batch).toHaveBeenCalledTimes(1);
-    expect(db.batch).toHaveBeenCalledWith(statements);
-    expect(results).toEqual(['first', 'second']);
+    expect(batch).toHaveBeenCalledTimes(1);
+    const items = batch.mock.calls[0]?.[0] ?? [];
+    expect(items).toHaveLength(4);
+    expect(items.slice(2)).toEqual(statements);
+    expect(select).toHaveBeenCalledTimes(2);
+    expect(results).toEqual(['result-1', 'result-2']);
   });
 });

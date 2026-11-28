@@ -4,7 +4,10 @@
 import { NavLink, Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
 import type { JSX, ReactNode } from 'react';
-import brandBanner from '../../../../assets/campusos_brand.png';
+import brand520Webp from '../assets/campusos_brand_520.webp';
+import brand1040Webp from '../assets/campusos_brand_1040.webp';
+import brand520Png from '../assets/campusos_brand_520.png';
+import brand1040Png from '../assets/campusos_brand_1040.png';
 
 interface SidebarProps {
   isOpen: boolean;
@@ -227,7 +230,17 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
     <aside className={`sidebar${isOpen ? ' open' : ''}${isDenseNav ? ' sidebar--dense' : ''}`} id="sidebar" aria-label="Main navigation">
       <div className="sidebar-header">
         <Link to="/" className="sidebar-brand" onClick={onClose} aria-label="CampusOS dashboard">
-          <img src={brandBanner} alt="CampusOS" />
+          <picture>
+            <source type="image/webp" srcSet={`${brand520Webp} 520w, ${brand1040Webp} 1040w`} sizes="260px" />
+            <img
+              src={brand520Png}
+              srcSet={`${brand520Png} 520w, ${brand1040Png} 1040w`}
+              sizes="260px"
+              width={520}
+              height={173}
+              alt="CampusOS"
+            />
+          </picture>
         </Link>
         <button type="button" className="sidebar-close" onClick={onClose} aria-label="Close navigation menu">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">

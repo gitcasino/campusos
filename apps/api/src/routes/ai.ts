@@ -20,6 +20,7 @@ type V = {
   user?: User;
   session?: Session;
   requestId: string;
+  requestSignal?: AbortSignal;
   db: Database;
 };
 
@@ -31,11 +32,13 @@ const WINDOW_MS = 60 * 60 * 1000;
  * - authorization failures are client-side 403s;
  * - upstream provider throttling is a dependency-side 503 (distinct from the
  *   route's own 429 AI_RATE_LIMITED);
+ * - provider timeouts are deadline failures mapped to 504;
  * - all other provider/tool failures remain 502.
  */
-function aiFailureStatus(code: string): 403 | 502 | 503 {
+function aiFailureStatus(code: string): 403 | 502 | 503 | 504 {
   if (code === 'AI_TOOL_NOT_AUTHORIZED') return 403;
   if (code === 'AI_PROVIDER_RATE_LIMITED') return 503;
+  if (code === 'AI_PROVIDER_TIMEOUT') return 504;
   return 502;
 }
 
@@ -107,6 +110,7 @@ export function createAiRoutes() {
         question,
         history,
         requestId: c.get('requestId'),
+        signal: c.get('requestSignal'),
       });
 
       if (!result.ok) {

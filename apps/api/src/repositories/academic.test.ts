@@ -4,7 +4,9 @@
 // as production emits them (see recordingClient.ts).
 
 import { describe, expect, it } from 'vitest';
+import { ADVISORY_GLOBAL_NAMESPACE, FACULTY_SUBJECT_LOCK_KEY, OFFERING_LOCK_KEY } from '../db/offeringLock';
 import { course, subject, subjectOffering } from '@campusos/db';
+import type { AuditInput } from '../lib/audit';
 import type { ListQuery } from '../lib/pagination';
 import {
   countFacultySubjectTimetableEntries,
@@ -363,7 +365,7 @@ describe('deleteOfferingAtomically', () => {
     await expect(deleteOfferingAtomically(db, 'o1')).resolves.toBe(true);
 
     expect(queries).toHaveLength(2);
-    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[0].params).toEqual([ADVISORY_GLOBAL_NAMESPACE, OFFERING_LOCK_KEY]);
     expect(queries[1].sql).toContain('delete from "subject_offering" as target');
     expect(queries[1].sql).toContain('exists (select 1 from "note"');
     expect(queries[1].sql).toContain('from "exam_entry"');
@@ -466,8 +468,8 @@ describe('deleteFacultySubject', () => {
 
     await expect(deleteFacultySubject(db, 'fs1')).resolves.toBe(true);
     expect(queries).toHaveLength(3);
-    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
-    expect(queries[1].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[0].params).toEqual([ADVISORY_GLOBAL_NAMESPACE, OFFERING_LOCK_KEY]);
+    expect(queries[1].params).toEqual([ADVISORY_GLOBAL_NAMESPACE, FACULTY_SUBJECT_LOCK_KEY]);
     expect(queries[2].sql).toContain('delete from "faculty_subject" as target');
     expect(queries[2].sql).toContain('"timetable_entry" as dependent_entry');
   });
@@ -529,5 +531,83 @@ describe('getUserEmailById', () => {
     expect(queries).toHaveLength(1);
     expect(queries[0].sql).toContain('select "email" from "user" where "user"."id" = $1 limit $2');
     expect(queries[0].params).toEqual(['missing', 1]);
+  });
+});
+
+describe('audited atomic writes', () => {
+  function audit(action: string, resourceType: string, resourceId: string): AuditInput {
+    return {
+      actorUserId: 'user-1',
+      action,
+      resourceType,
+      resourceId,
+      requestId: 'req-1',
+      outcome: 'success',
+    };
+  }
+
+  it('appends an exists-guarded audit insert to a course insert', async () => {
+    const { db, queries } = createRecordingDb([[courseRow({ id: 'c1' })], []]);
+
+    const row = await insertCourse(db, {
+      id: 'c1',
+      code: 'CS',
+      name: 'B.Tech CS',
+      durationSemesters: 8,
+    }, audit('course.created', 'course', 'c1'));
+
+    expect(row).toMatchObject({ id: 'c1', code: 'CS' });
+    expect(queries).toHaveLength(2);
+    expect(queries[0].sql).toContain('insert into "course"');
+    expect(queries[1].sql).toContain('insert into "audit_event"');
+    expect(queries[1].sql).toContain('where exists (select 1 from "course" where "course"."id" = $');
+    expect(queries[1].sql).toContain('on conflict ("id") do nothing');
+  });
+
+  it('appends an exists-guarded audit insert to a subject update', async () => {
+    const { db, queries } = createRecordingDb([
+      [tableRow(subject, { id: 's1', code: 'CS101', name: 'Renamed', description: null, isActive: true, createdAt, updatedAt })],
+      [],
+    ]);
+
+    const row = await updateSubject(db, 's1', { name: 'Renamed' }, audit('subject.updated', 'subject', 's1'));
+
+    expect(row).toMatchObject({ id: 's1', name: 'Renamed' });
+    expect(queries).toHaveLength(2);
+    expect(queries[0].sql).toContain('update "subject"');
+    expect(queries[1].sql).toContain('where exists (select 1 from "subject" where "subject"."id" = $');
+  });
+
+  it('appends a not-exists-guarded audit insert after the offering delete', async () => {
+    const { db, queries } = createRecordingDb([[], [oneRow('o1')], []]);
+
+    await expect(deleteOfferingAtomically(db, 'o1', audit('offering.deleted', 'subject_offering', 'o1'))).resolves.toBe(true);
+
+    expect(queries).toHaveLength(3);
+    expect(queries[1].sql).toContain('delete from "subject_offering" as target');
+    expect(queries[2].sql).toContain('insert into "audit_event"');
+    expect(queries[2].sql).toContain('where not exists (select 1 from "subject_offering" where "subject_offering"."id" = $');
+  });
+
+  it('appends a not-exists-guarded audit insert after the faculty-subject delete', async () => {
+    const { db, queries } = createRecordingDb([[], [], [oneRow('fs1')], []]);
+
+    await expect(deleteFacultySubject(db, 'fs1', audit('faculty_subject.deleted', 'faculty_subject', 'fs1'))).resolves.toBe(true);
+
+    expect(queries).toHaveLength(4);
+    expect(queries[2].sql).toContain('delete from "faculty_subject" as target');
+    expect(queries[3].sql).toContain('where not exists (select 1 from "faculty_subject" where "faculty_subject"."id" = $');
+  });
+
+  it('propagates an audit statement failure instead of returning the inserted row', async () => {
+    const failure = new Error('audit insert failed');
+    const { db } = createRecordingDb([[courseRow({ id: 'c1' })], failure]);
+
+    await expect(insertCourse(db, {
+      id: 'c1',
+      code: 'CS',
+      name: 'B.Tech CS',
+      durationSemesters: 8,
+    }, audit('course.created', 'course', 'c1'))).rejects.toBe(failure);
   });
 });

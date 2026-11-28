@@ -12,12 +12,11 @@
 // - grade: manual entry wins, else recomputed by real computeGrade;
 // - upsertOwnSubmission resolves the authoritative student cohort and rejects
 //   missing/mismatched program-semester pairs before reading submissions;
-// - upsertOwnSubmission intentionally writes NO audit entry;
+// - upsertOwnSubmission audits submission.created vs submission.updated;
 // - submission cutoff is inclusive: now <= dueDate T23:59:59.999Z.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Database } from '../db/client';
-import { writeAudit } from '../lib/audit';
 import { forbidden } from '../lib/errors';
 import type { ListQuery } from '../lib/pagination';
 import * as academicRepo from '../repositories/academic';
@@ -51,7 +50,6 @@ vi.mock('../repositories/learning');
 vi.mock('../repositories/academic');
 vi.mock('../repositories/people');
 vi.mock('../lib/scope');
-vi.mock('../lib/audit');
 
 const db = {} as Database;
 const ctx: AuthCtx = { db, actorUserId: 'user-1', requestId: 'req-1' };
@@ -70,6 +68,47 @@ function expectSequence(...mocks: Array<{ mock: { invocationCallOrder: number[] 
   for (let i = 1; i < orders.length; i++) {
     expect(orders[i]).toBeGreaterThan(orders[i - 1]);
   }
+}
+
+type MockWithCalls = { mock: { calls: unknown[][] } };
+
+const auditedWrites: unknown[] = [
+  learningRepo.createResultAtomically,
+  learningRepo.updateResultAtomically,
+  learningRepo.deleteResultAtomically,
+  learningRepo.archiveResultAtomically,
+  learningRepo.createNoteAtomically,
+  learningRepo.updateNoteAtomically,
+  learningRepo.deleteNoteAtomically,
+  learningRepo.archiveNoteAtomically,
+  learningRepo.createAssignmentAtomically,
+  learningRepo.updateAssignmentAtomically,
+  learningRepo.deleteAssignmentAtomically,
+  learningRepo.archiveAssignmentAtomically,
+  learningRepo.upsertSubmission,
+  learningRepo.updateSubmission,
+];
+
+function lastAuditArg(write: unknown, index = 0) {
+  const call = (write as unknown as MockWithCalls).mock.calls[index];
+  return call?.[call.length - 1];
+}
+
+function expectNoAudit() {
+  for (const write of auditedWrites) {
+    for (const call of (write as MockWithCalls).mock.calls) {
+      expect(call[call.length - 1]).toBeUndefined();
+    }
+  }
+}
+
+function expectAudit(write: unknown, index: number, expected: Record<string, unknown>) {
+  expect(lastAuditArg(write, index)).toEqual(expect.objectContaining({
+    actorUserId: 'user-1',
+    requestId: 'req-1',
+    outcome: 'success',
+    ...expected,
+  }));
 }
 
 function freezeClock(at = FROZEN_NOW) {
@@ -119,7 +158,7 @@ describe('createResult', () => {
       message: 'Maximum marks must be greater than 0',
     });
     expect(learningRepo.createResultAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('rejects negative marks without inserting', async () => {
@@ -129,7 +168,7 @@ describe('createResult', () => {
       message: 'Marks cannot be negative',
     });
     expect(learningRepo.createResultAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('rejects marks above the maximum without inserting', async () => {
@@ -139,7 +178,7 @@ describe('createResult', () => {
       message: 'Marks obtained cannot exceed maximum marks',
     });
     expect(learningRepo.createResultAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('derives the grade with the real computeGrade and inserts as draft, then audits', async () => {
@@ -157,22 +196,20 @@ describe('createResult', () => {
       maxMarks: '100',
       grade: 'B',
       publicationState: 'draft',
-    });
+    }, expect.objectContaining({ action: 'result.created' }));
     expect(peopleRepo.getStudentById).toHaveBeenCalledWith(db, 'stu-1');
     expect(academicRepo.listOfferings).toHaveBeenCalledWith(
       db,
       { page: 1, pageSize: 1 },
       { courseId: 'course-1', subjectId: 's-1', semester: 3 },
     );
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    const createdCall = vi.mocked(learningRepo.createResultAtomically).mock.calls[0];
+    expectAudit(learningRepo.createResultAtomically, 0, {
       action: 'result.created',
       resourceType: 'result',
-      resourceId: 'res-1',
-      requestId: 'req-1',
+      resourceId: createdCall?.[1].id,
       metadata: { studentId: 'stu-1', subjectId: 's-1' },
     });
-    expectSequence(vi.mocked(learningRepo.createResultAtomically), vi.mocked(writeAudit));
   });
 
   it('keeps a manually entered grade instead of deriving one', async () => {
@@ -183,15 +220,21 @@ describe('createResult', () => {
     expect(learningRepo.createResultAtomically).toHaveBeenCalledWith(
       db,
       expect.objectContaining({ grade: 'A+' }),
+      expect.objectContaining({ action: 'result.created' }),
     );
   });
 
-  it('propagates insert failures without auditing', async () => {
+  it('propagates insert failures with the audit descriptor inside the same write', async () => {
     const err = new Error('db down');
     vi.mocked(learningRepo.createResultAtomically).mockRejectedValue(err);
 
     await expect(createResult(adminCtx, input)).rejects.toBe(err);
-    expect(writeAudit).not.toHaveBeenCalled();
+    const failedCall = vi.mocked(learningRepo.createResultAtomically).mock.calls[0];
+    expectAudit(learningRepo.createResultAtomically, 0, {
+      action: 'result.created',
+      resourceType: 'result',
+      resourceId: failedCall?.[1].id,
+    });
   });
 
   it('lets an admin manage any subject without a faculty lookup', async () => {
@@ -217,7 +260,7 @@ describe('createResult', () => {
     expect(scope.requireFacultyIdForUser).toHaveBeenCalledWith(db, 'user-1');
     expect(scope.assertFacultyAssigned).toHaveBeenCalledWith(db, 'f-1', 's-1');
     expect(learningRepo.createResultAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('lets an assigned faculty member create the result', async () => {
@@ -241,7 +284,7 @@ describe('createResult', () => {
     expect(academicRepo.listOfferings).not.toHaveBeenCalled();
     expect(learningRepo.findResultByBusinessKey).not.toHaveBeenCalled();
     expect(learningRepo.createResultAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('rejects a subject that is not offered for the student program/semester', async () => {
@@ -254,7 +297,7 @@ describe('createResult', () => {
     });
     expect(learningRepo.findResultByBusinessKey).not.toHaveBeenCalled();
     expect(learningRepo.createResultAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('rejects an existing result with the same student, subject and assessment type', async () => {
@@ -266,10 +309,10 @@ describe('createResult', () => {
       details: { existingResultId: 'res-existing' },
     });
     expect(learningRepo.createResultAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
-  it('maps a conditional insert miss to a duplicate and skips the audit', async () => {
+  it('maps a conditional insert miss to a duplicate with the audit guarded in the batch', async () => {
     vi.mocked(learningRepo.createResultAtomically).mockResolvedValue(null as never);
     vi.mocked(learningRepo.findResultByBusinessKey)
       .mockResolvedValueOnce(null as never)
@@ -280,7 +323,12 @@ describe('createResult', () => {
       details: { existingResultId: 'res-existing' },
     });
     expect(learningRepo.findResultByBusinessKey).toHaveBeenCalledTimes(2);
-    expect(writeAudit).not.toHaveBeenCalled();
+    const missedCall = vi.mocked(learningRepo.createResultAtomically).mock.calls[0];
+    expectAudit(learningRepo.createResultAtomically, 0, {
+      action: 'result.created',
+      resourceType: 'result',
+      resourceId: missedCall?.[1].id,
+    });
   });
 });
 
@@ -308,7 +356,7 @@ describe('updateResult', () => {
       message: 'Result not found',
     });
     expect(learningRepo.updateResultAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('rejects a faculty member who is not assigned to the subject of the result', async () => {
@@ -325,7 +373,7 @@ describe('updateResult', () => {
     });
     expect(scope.assertFacultyAssigned).toHaveBeenCalledWith(db, 'f-1', 's-1');
     expect(learningRepo.updateResultAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('lets an assigned faculty member update the result', async () => {
@@ -352,7 +400,7 @@ describe('updateResult', () => {
       message: 'Student/subject/type association cannot be changed on an existing result',
     });
     expect(learningRepo.updateResultAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('revalidates the student/offering relationship before updating', async () => {
@@ -371,7 +419,7 @@ describe('updateResult', () => {
       { courseId: 'course-1', subjectId: 's-1', semester: 3 },
     );
     expect(learningRepo.updateResultAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('recomputes the grade from merged marks when marks change', async () => {
@@ -390,19 +438,16 @@ describe('updateResult', () => {
       grade: 'A',
       publicationState: undefined,
       publishedAt: null,
-    });
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    }, expect.objectContaining({ action: 'result.updated', metadata: { published: undefined } }));
+    expectAudit(learningRepo.updateResultAtomically, 0, {
       action: 'result.updated',
       resourceType: 'result',
       resourceId: 'res-1',
-      requestId: 'req-1',
       metadata: { published: undefined },
     });
     expectSequence(
       vi.mocked(learningRepo.getResultById),
       vi.mocked(learningRepo.updateResultAtomically),
-      vi.mocked(writeAudit),
     );
   });
 
@@ -416,6 +461,7 @@ describe('updateResult', () => {
       db,
       'res-1',
       expect.objectContaining({ marksObtained: '50', grade: 'P' }),
+      expect.objectContaining({ action: 'result.updated' }),
     );
   });
 
@@ -432,7 +478,7 @@ describe('updateResult', () => {
       grade: 'B',
       publicationState: undefined,
       publishedAt: null,
-    });
+    }, expect.objectContaining({ action: 'result.updated' }));
   });
 
   it('sends grade as undefined when the existing grade is null and nothing is patched', async () => {
@@ -445,6 +491,7 @@ describe('updateResult', () => {
       db,
       'res-1',
       expect.objectContaining({ grade: undefined }),
+      expect.objectContaining({ action: 'result.updated' }),
     );
   });
 
@@ -465,11 +512,13 @@ describe('updateResult', () => {
       grade: 'B',
       publicationState: 'published',
       publishedAt: new Date(FROZEN_NOW),
+    }, expect.objectContaining({ action: 'result.updated', metadata: { published: true } }));
+    expectAudit(learningRepo.updateResultAtomically, 0, {
+      action: 'result.updated',
+      resourceType: 'result',
+      resourceId: 'res-1',
+      metadata: { published: true },
     });
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { published: true } }),
-    );
   });
 
   it('republishing an already-published result preserves publishedAt and does not re-flag metadata', async () => {
@@ -487,11 +536,14 @@ describe('updateResult', () => {
       db,
       'res-1',
       expect.objectContaining({ publishedAt: stamped }),
+      expect.objectContaining({ action: 'result.updated', metadata: { published: undefined } }),
     );
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { published: undefined } }),
-    );
+    expectAudit(learningRepo.updateResultAtomically, 0, {
+      action: 'result.updated',
+      resourceType: 'result',
+      resourceId: 'res-1',
+      metadata: { published: undefined },
+    });
   });
 
   it('unpublishing (archived) preserves the original publishedAt', async () => {
@@ -509,11 +561,14 @@ describe('updateResult', () => {
       db,
       'res-1',
       expect.objectContaining({ publicationState: 'archived', publishedAt: stamped }),
+      expect.objectContaining({ action: 'result.updated', metadata: { published: undefined } }),
     );
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { published: undefined } }),
-    );
+    expectAudit(learningRepo.updateResultAtomically, 0, {
+      action: 'result.updated',
+      resourceType: 'result',
+      resourceId: 'res-1',
+      metadata: { published: undefined },
+    });
   });
 
   it('validates merged marks against merged maxMarks (patch can break an existing valid row)', async () => {
@@ -525,10 +580,10 @@ describe('updateResult', () => {
       message: 'Marks obtained cannot exceed maximum marks',
     });
     expect(learningRepo.updateResultAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
-  it('throws NOT_FOUND when the update matches no row and skips the audit', async () => {
+  it('throws NOT_FOUND when the update matches no row with the audit guarded in the batch', async () => {
     vi.mocked(learningRepo.getResultById)
       .mockResolvedValueOnce(existing() as never)
       .mockResolvedValueOnce(null as never);
@@ -540,7 +595,11 @@ describe('updateResult', () => {
       message: 'Result not found',
     });
     expect(learningRepo.updateResultAtomically).toHaveBeenCalledTimes(1);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectAudit(learningRepo.updateResultAtomically, 0, {
+      action: 'result.updated',
+      resourceType: 'result',
+      resourceId: 'res-1',
+    });
   });
 });
 
@@ -572,11 +631,14 @@ describe('publishResult', () => {
       db,
       'res-1',
       expect.objectContaining({ publicationState: 'published', publishedAt: new Date(FROZEN_NOW) }),
+      expect.objectContaining({ action: 'result.updated', metadata: { published: true } }),
     );
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { published: true } }),
-    );
+    expectAudit(learningRepo.updateResultAtomically, 0, {
+      action: 'result.updated',
+      resourceType: 'result',
+      resourceId: 'res-1',
+      metadata: { published: true },
+    });
   });
 });
 
@@ -587,14 +649,16 @@ describe('deleteResult', () => {
 
     await deleteResult(adminCtx, 'res-1');
 
-    expect(learningRepo.archiveResultAtomically).toHaveBeenCalledWith(db, 'res-1');
+    expect(learningRepo.archiveResultAtomically).toHaveBeenCalledWith(
+      db,
+      'res-1',
+      expect.objectContaining({ action: 'result.archived' }),
+    );
     expect(learningRepo.deleteResultAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    expectAudit(learningRepo.archiveResultAtomically, 0, {
       action: 'result.archived',
       resourceType: 'result',
       resourceId: 'res-1',
-      requestId: 'req-1',
     });
   });
 
@@ -604,22 +668,23 @@ describe('deleteResult', () => {
 
     await deleteResult(adminCtx, 'res-1');
 
-    expect(learningRepo.deleteResultAtomically).toHaveBeenCalledWith(db, 'res-1');
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    expect(learningRepo.deleteResultAtomically).toHaveBeenCalledWith(
+      db,
+      'res-1',
+      expect.objectContaining({ action: 'result.deleted' }),
+    );
+    expectAudit(learningRepo.deleteResultAtomically, 0, {
       action: 'result.deleted',
       resourceType: 'result',
       resourceId: 'res-1',
-      requestId: 'req-1',
     });
     expectSequence(
       vi.mocked(learningRepo.getResultById),
       vi.mocked(learningRepo.deleteResultAtomically),
-      vi.mocked(writeAudit),
     );
   });
 
-  it('throws NOT_FOUND after a conditional delete miss and skips the audit', async () => {
+  it('throws NOT_FOUND after a conditional delete miss with the audit guarded in the batch', async () => {
     vi.mocked(learningRepo.getResultById)
       .mockResolvedValueOnce({ publicationState: 'draft' } as never)
       .mockResolvedValueOnce(null as never);
@@ -631,7 +696,11 @@ describe('deleteResult', () => {
       message: 'Result not found',
     });
     expect(learningRepo.getResultById).toHaveBeenCalledWith(db, 'missing');
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectAudit(learningRepo.deleteResultAtomically, 0, {
+      action: 'result.deleted',
+      resourceType: 'result',
+      resourceId: 'missing',
+    });
   });
 });
 
@@ -664,7 +733,7 @@ describe('listResultsForFaculty', () => {
       vi.mocked(scope.subjectIdsForFaculty),
       vi.mocked(learningRepo.listResults),
     );
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('stops after a scope failure without querying results', async () => {
@@ -699,6 +768,7 @@ describe('createNote', () => {
     expect(out).toEqual(created);
     expect(scope.requireFacultyIdForUser).not.toHaveBeenCalled();
     expect(scope.assertFacultyAssigned).not.toHaveBeenCalled();
+    const createdCall = vi.mocked(learningRepo.createNoteAtomically).mock.calls[0];
     expect(learningRepo.createNoteAtomically).toHaveBeenCalledWith(
       db,
       expect.objectContaining({
@@ -706,15 +776,13 @@ describe('createNote', () => {
         authorId: 'user-1',
         publicationState: 'draft',
       }),
+      expect.objectContaining({ action: 'note.created' }),
     );
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    expectAudit(learningRepo.createNoteAtomically, 0, {
       action: 'note.created',
       resourceType: 'note',
-      resourceId: 'n-1',
-      requestId: 'req-1',
+      resourceId: createdCall?.[1].id,
     });
-    expectSequence(vi.mocked(learningRepo.createNoteAtomically), vi.mocked(writeAudit));
   });
 
   it('non-admin resolves the faculty profile and asserts subject assignment in order', async () => {
@@ -729,11 +797,11 @@ describe('createNote', () => {
       vi.mocked(scope.requireFacultyIdForUser),
       vi.mocked(scope.assertFacultyAssigned),
       vi.mocked(learningRepo.createNoteAtomically),
-      vi.mocked(writeAudit),
     );
     expect(learningRepo.createNoteAtomically).toHaveBeenCalledWith(
       db,
       expect.objectContaining({ publicationState: 'published', authorId: 'user-1' }),
+      expect.objectContaining({ action: 'note.created' }),
     );
   });
 
@@ -743,7 +811,7 @@ describe('createNote', () => {
 
     await expect(createNote(studentCtx, 'user-1', input)).rejects.toBe(err);
     expect(learningRepo.createNoteAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it.each([
@@ -766,7 +834,7 @@ describe('createNote', () => {
       code: field === 'semester' ? 'SEMESTER_OUT_OF_RANGE' : 'NOT_FOUND',
     });
     expect(learningRepo.createNoteAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 });
 
@@ -791,7 +859,7 @@ describe('updateNote', () => {
     });
     expect(scope.requireFacultyIdForUser).not.toHaveBeenCalled();
     expect(learningRepo.updateNoteAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('authorizes the source subject once for a patch without a subject move', async () => {
@@ -817,20 +885,18 @@ describe('updateNote', () => {
         semester: 3,
         publicationState: 'draft',
       }),
+      expect.objectContaining({ action: 'note.updated' }),
     );
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    expectAudit(learningRepo.updateNoteAtomically, 0, {
       action: 'note.updated',
       resourceType: 'note',
       resourceId: 'n-1',
-      requestId: 'req-1',
     });
     expectSequence(
       vi.mocked(learningRepo.getNoteById),
       vi.mocked(scope.requireFacultyIdForUser),
       vi.mocked(scope.assertFacultyAssigned),
       vi.mocked(learningRepo.updateNoteAtomically),
-      vi.mocked(writeAudit),
     );
   });
 
@@ -850,6 +916,7 @@ describe('updateNote', () => {
       db,
       'n-1',
       expect.objectContaining({ subjectId: 's-2', courseId: 'c-1', semester: 3 }),
+      expect.objectContaining({ action: 'note.updated' }),
     );
   });
 
@@ -865,7 +932,7 @@ describe('updateNote', () => {
       updateNote(facultyCtx, 'user-1', 'n-1', { subjectId: 's-2' }),
     ).rejects.toBe(err);
     expect(learningRepo.updateNoteAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('rejects a move to a course/semester/subject without an offering', async () => {
@@ -876,10 +943,10 @@ describe('updateNote', () => {
       updateNote(adminCtx, 'user-1', 'n-1', { courseId: 'c-2', semester: 4 }),
     ).rejects.toMatchObject({ code: 'SUBJECT_NOT_OFFERED' });
     expect(learningRepo.updateNoteAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
-  it('revalidates a conditional update miss and rejects without auditing', async () => {
+  it('revalidates a conditional update miss with the audit guarded in the batch', async () => {
     vi.mocked(learningRepo.getNoteById).mockResolvedValue(existing as never);
     vi.mocked(learningRepo.updateNoteAtomically).mockResolvedValue(null as never);
 
@@ -887,16 +954,24 @@ describe('updateNote', () => {
       code: 'NOTE_WRITE_REJECTED',
     });
     expect(learningRepo.updateNoteAtomically).toHaveBeenCalledTimes(1);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectAudit(learningRepo.updateNoteAtomically, 0, {
+      action: 'note.updated',
+      resourceType: 'note',
+      resourceId: 'n-1',
+    });
   });
 
-  it('propagates repository failures without auditing', async () => {
+  it('propagates repository failures with the audit descriptor inside the same write', async () => {
     vi.mocked(learningRepo.getNoteById).mockResolvedValue(existing as never);
     const err = new Error('db down');
     vi.mocked(learningRepo.updateNoteAtomically).mockRejectedValue(err);
 
     await expect(updateNote(adminCtx, 'user-1', 'n-1', { title: 'New' })).rejects.toBe(err);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectAudit(learningRepo.updateNoteAtomically, 0, {
+      action: 'note.updated',
+      resourceType: 'note',
+      resourceId: 'n-1',
+    });
   });
 });
 
@@ -912,7 +987,7 @@ describe('deleteNote', () => {
       message: 'Note not found',
     });
     expect(learningRepo.deleteNoteAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('scope failure stops before the delete and audit', async () => {
@@ -923,7 +998,7 @@ describe('deleteNote', () => {
 
     await expect(deleteNote(facultyCtx, 'user-1', 'n-1')).rejects.toBe(err);
     expect(learningRepo.deleteNoteAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('reads, authorizes, deletes drafts, then audits note.deleted in order', async () => {
@@ -932,18 +1007,20 @@ describe('deleteNote', () => {
 
     await deleteNote(adminCtx, 'user-1', 'n-1');
 
-    expect(learningRepo.deleteNoteAtomically).toHaveBeenCalledWith(db, 'n-1', 's-1');
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    expect(learningRepo.deleteNoteAtomically).toHaveBeenCalledWith(
+      db,
+      'n-1',
+      's-1',
+      expect.objectContaining({ action: 'note.deleted' }),
+    );
+    expectAudit(learningRepo.deleteNoteAtomically, 0, {
       action: 'note.deleted',
       resourceType: 'note',
       resourceId: 'n-1',
-      requestId: 'req-1',
     });
     expectSequence(
       vi.mocked(learningRepo.getNoteById),
       vi.mocked(learningRepo.deleteNoteAtomically),
-      vi.mocked(writeAudit),
     );
     expect(scope.requireFacultyIdForUser).not.toHaveBeenCalled();
   });
@@ -957,12 +1034,18 @@ describe('deleteNote', () => {
 
     await deleteNote(adminCtx, 'user-1', 'n-1');
 
-    expect(learningRepo.archiveNoteAtomically).toHaveBeenCalledWith(db, 'n-1', 's-1');
-    expect(learningRepo.deleteNoteAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).toHaveBeenCalledWith(
+    expect(learningRepo.archiveNoteAtomically).toHaveBeenCalledWith(
       db,
+      'n-1',
+      's-1',
       expect.objectContaining({ action: 'note.archived' }),
     );
+    expect(learningRepo.deleteNoteAtomically).not.toHaveBeenCalled();
+    expectAudit(learningRepo.archiveNoteAtomically, 0, {
+      action: 'note.archived',
+      resourceType: 'note',
+      resourceId: 'n-1',
+    });
   });
 });
 
@@ -990,7 +1073,7 @@ describe('createAssignment', () => {
     });
     expect(scope.requireFacultyIdForUser).not.toHaveBeenCalled();
     expect(learningRepo.createAssignmentAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('rejects a due date before the issue date before authorization', async () => {
@@ -1003,7 +1086,7 @@ describe('createAssignment', () => {
     });
     expect(scope.requireFacultyIdForUser).not.toHaveBeenCalled();
     expect(learningRepo.createAssignmentAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('accepts dueDate === issueDate (string-compare boundary)', async () => {
@@ -1014,6 +1097,7 @@ describe('createAssignment', () => {
     expect(learningRepo.createAssignmentAtomically).toHaveBeenCalledWith(
       db,
       expect.objectContaining({ issueDate: '2026-06-01', dueDate: '2026-06-01' }),
+      expect.objectContaining({ action: 'assignment.created' }),
     );
   });
 
@@ -1025,6 +1109,7 @@ describe('createAssignment', () => {
 
     expect(out).toEqual(created);
     expect(scope.requireFacultyIdForUser).not.toHaveBeenCalled();
+    const createdCall = vi.mocked(learningRepo.createAssignmentAtomically).mock.calls[0];
     expect(learningRepo.createAssignmentAtomically).toHaveBeenCalledWith(
       db,
       expect.objectContaining({
@@ -1033,16 +1118,14 @@ describe('createAssignment', () => {
         authorId: 'user-1',
         publicationState: 'draft',
       }),
+      expect.objectContaining({ action: 'assignment.created' }),
     );
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    expectAudit(learningRepo.createAssignmentAtomically, 0, {
       action: 'assignment.created',
       resourceType: 'assignment',
-      resourceId: 'asg-1',
-      requestId: 'req-1',
+      resourceId: createdCall?.[1].id,
       metadata: { subjectId: 's-1', courseId: 'c-1', semester: 3 },
     });
-    expectSequence(vi.mocked(learningRepo.createAssignmentAtomically), vi.mocked(writeAudit));
   });
 
   it('rejects an assignment whose course/semester/subject is not offered', async () => {
@@ -1052,7 +1135,7 @@ describe('createAssignment', () => {
       createAssignment(adminCtx, 'user-1', { ...input, semester: 9 }),
     ).rejects.toMatchObject({ code: 'SEMESTER_OUT_OF_RANGE' });
     expect(learningRepo.createAssignmentAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 });
 
@@ -1083,7 +1166,7 @@ describe('updateAssignment', () => {
     });
     expect(scope.requireFacultyIdForUser).not.toHaveBeenCalled();
     expect(learningRepo.updateAssignmentAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('authorizes the source once, validates merged dates, updates, and audits', async () => {
@@ -1113,20 +1196,18 @@ describe('updateAssignment', () => {
         maxMarks: '80',
         publicationState: 'published',
       }),
+      expect.objectContaining({ action: 'assignment.updated' }),
     );
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    expectAudit(learningRepo.updateAssignmentAtomically, 0, {
       action: 'assignment.updated',
       resourceType: 'assignment',
       resourceId: 'asg-1',
-      requestId: 'req-1',
     });
     expectSequence(
       vi.mocked(learningRepo.getAssignmentById),
       vi.mocked(scope.requireFacultyIdForUser),
       vi.mocked(scope.assertFacultyAssigned),
       vi.mocked(learningRepo.updateAssignmentAtomically),
-      vi.mocked(writeAudit),
     );
   });
 
@@ -1153,6 +1234,7 @@ describe('updateAssignment', () => {
         maxMarks: '50',
         publicationState: 'published',
       }),
+      expect.objectContaining({ action: 'assignment.updated' }),
     );
   });
 
@@ -1168,7 +1250,7 @@ describe('updateAssignment', () => {
       updateAssignment(facultyCtx, 'user-1', 'asg-1', { subjectId: 's-2' }),
     ).rejects.toBe(err);
     expect(learningRepo.updateAssignmentAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('rejects a move to a course/semester/subject without an offering', async () => {
@@ -1179,7 +1261,7 @@ describe('updateAssignment', () => {
       updateAssignment(adminCtx, 'user-1', 'asg-1', { semester: 9 }),
     ).rejects.toMatchObject({ code: 'SEMESTER_OUT_OF_RANGE' });
     expect(learningRepo.updateAssignmentAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('validates merged dates: a patched due date before the existing issue date is rejected', async () => {
@@ -1193,7 +1275,7 @@ describe('updateAssignment', () => {
       message: 'Due date cannot precede the issue date',
     });
     expect(learningRepo.updateAssignmentAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('validates a patched maxMarks of zero against merged state', async () => {
@@ -1207,10 +1289,10 @@ describe('updateAssignment', () => {
       message: 'Maximum marks must be greater than 0',
     });
     expect(learningRepo.updateAssignmentAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
-  it('revalidates a conditional update miss and rejects without auditing', async () => {
+  it('revalidates a conditional update miss with the audit guarded in the batch', async () => {
     vi.mocked(learningRepo.getAssignmentById).mockResolvedValue(existing() as never);
     vi.mocked(learningRepo.updateAssignmentAtomically).mockResolvedValue(null as never);
 
@@ -1220,7 +1302,11 @@ describe('updateAssignment', () => {
       code: 'ASSIGNMENT_WRITE_REJECTED',
     });
     expect(learningRepo.updateAssignmentAtomically).toHaveBeenCalledTimes(1);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectAudit(learningRepo.updateAssignmentAtomically, 0, {
+      action: 'assignment.updated',
+      resourceType: 'assignment',
+      resourceId: 'asg-1',
+    });
   });
 });
 
@@ -1236,7 +1322,7 @@ describe('deleteAssignment', () => {
       message: 'Assignment not found',
     });
     expect(learningRepo.deleteAssignmentAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('scope failure stops before the delete and audit', async () => {
@@ -1246,7 +1332,7 @@ describe('deleteAssignment', () => {
 
     await expect(deleteAssignment(studentCtx, 'user-1', 'asg-1')).rejects.toBe(err);
     expect(learningRepo.deleteAssignmentAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('rejects assignments with submissions without deleting or auditing', async () => {
@@ -1259,7 +1345,7 @@ describe('deleteAssignment', () => {
       details: { submissions: 3 },
     });
     expect(learningRepo.deleteAssignmentAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('reads, authorizes, deletes drafts, then audits assignment.deleted in order', async () => {
@@ -1269,18 +1355,20 @@ describe('deleteAssignment', () => {
 
     await deleteAssignment(adminCtx, 'user-1', 'asg-1');
 
-    expect(learningRepo.deleteAssignmentAtomically).toHaveBeenCalledWith(db, 'asg-1', 's-1');
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    expect(learningRepo.deleteAssignmentAtomically).toHaveBeenCalledWith(
+      db,
+      'asg-1',
+      's-1',
+      expect.objectContaining({ action: 'assignment.deleted' }),
+    );
+    expectAudit(learningRepo.deleteAssignmentAtomically, 0, {
       action: 'assignment.deleted',
       resourceType: 'assignment',
       resourceId: 'asg-1',
-      requestId: 'req-1',
     });
     expectSequence(
       vi.mocked(learningRepo.getAssignmentById),
       vi.mocked(learningRepo.deleteAssignmentAtomically),
-      vi.mocked(writeAudit),
     );
     expect(scope.requireFacultyIdForUser).not.toHaveBeenCalled();
   });
@@ -1295,12 +1383,18 @@ describe('deleteAssignment', () => {
 
     await deleteAssignment(adminCtx, 'user-1', 'asg-1');
 
-    expect(learningRepo.archiveAssignmentAtomically).toHaveBeenCalledWith(db, 'asg-1', 's-1');
-    expect(learningRepo.deleteAssignmentAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).toHaveBeenCalledWith(
+    expect(learningRepo.archiveAssignmentAtomically).toHaveBeenCalledWith(
       db,
+      'asg-1',
+      's-1',
       expect.objectContaining({ action: 'assignment.archived' }),
     );
+    expect(learningRepo.deleteAssignmentAtomically).not.toHaveBeenCalled();
+    expectAudit(learningRepo.archiveAssignmentAtomically, 0, {
+      action: 'assignment.archived',
+      resourceType: 'assignment',
+      resourceId: 'asg-1',
+    });
   });
 });
 
@@ -1339,7 +1433,7 @@ describe('upsertOwnSubmission', () => {
     expect(scope.requireStudentIdForUser).not.toHaveBeenCalled();
     expect(scope.studentCohortForUser).not.toHaveBeenCalled();
     expect(learningRepo.upsertSubmission).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('rejects submissions to unpublished assignments before resolving the student', async () => {
@@ -1357,7 +1451,7 @@ describe('upsertOwnSubmission', () => {
     expect(scope.requireStudentIdForUser).not.toHaveBeenCalled();
     expect(scope.studentCohortForUser).not.toHaveBeenCalled();
     expect(learningRepo.upsertSubmission).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it.each([
@@ -1380,7 +1474,7 @@ describe('upsertOwnSubmission', () => {
     expect(scope.studentCohortForUser).toHaveBeenCalledWith(db, 'user-1');
     expect(learningRepo.getSubmissionForStudent).not.toHaveBeenCalled();
     expect(learningRepo.upsertSubmission).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it.each([
@@ -1406,7 +1500,7 @@ describe('upsertOwnSubmission', () => {
     });
     expect(learningRepo.getSubmissionForStudent).not.toHaveBeenCalled();
     expect(learningRepo.upsertSubmission).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it.each(['graded', 'returned'] as const)(
@@ -1428,9 +1522,56 @@ describe('upsertOwnSubmission', () => {
         details: { status },
       });
       expect(learningRepo.upsertSubmission).not.toHaveBeenCalled();
-      expect(writeAudit).not.toHaveBeenCalled();
+      expectNoAudit();
     },
   );
+
+  it('maps a SQL guard rejection after a concurrent grade to CONFLICT', async () => {
+    vi.mocked(learningRepo.getAssignmentById).mockResolvedValue(assignment() as never);
+    vi.mocked(scope.requireStudentIdForUser).mockResolvedValue('stu-1');
+    vi.mocked(learningRepo.getSubmissionForStudent)
+      .mockResolvedValueOnce({ id: 'sub-1', status: 'submitted' } as never)
+      .mockResolvedValueOnce({ id: 'sub-1', status: 'graded' } as never);
+    vi.mocked(learningRepo.upsertSubmission).mockResolvedValue(null as never);
+
+    await expect(
+      upsertOwnSubmission(studentCtx, 'user-1', 'asg-1', { content: 'hello' }),
+    ).rejects.toMatchObject({
+      code: 'CONFLICT',
+      status: 409,
+      message: 'Submission already graded and cannot be changed',
+      details: { status: 'graded' },
+    });
+    expect(learningRepo.upsertSubmission).toHaveBeenCalledTimes(1);
+    expectAudit(learningRepo.upsertSubmission, 0, {
+      action: 'submission.updated',
+      resourceType: 'submission',
+      resourceId: 'sub-1',
+      metadata: { fields: ['content', 'status'] },
+    });
+  });
+
+  it('audits an editable existing submission as submission.updated', async () => {
+    vi.mocked(learningRepo.getAssignmentById).mockResolvedValue(assignment() as never);
+    vi.mocked(scope.requireStudentIdForUser).mockResolvedValue('stu-1');
+    vi.mocked(learningRepo.getSubmissionForStudent).mockResolvedValue({
+      id: 'sub-existing',
+      status: 'late',
+    } as never);
+    vi.mocked(learningRepo.upsertSubmission).mockResolvedValue({
+      id: 'sub-existing',
+      status: 'late',
+    } as never);
+
+    await upsertOwnSubmission(studentCtx, 'user-1', 'asg-1', { content: 'answers' });
+
+    expectAudit(learningRepo.upsertSubmission, 0, {
+      action: 'submission.updated',
+      resourceType: 'submission',
+      resourceId: 'sub-existing',
+      metadata: { fields: ['content', 'status'] },
+    });
+  });
 
   it('the locked check wins over an empty body (precedence)', async () => {
     vi.mocked(learningRepo.getAssignmentById).mockResolvedValue(assignment() as never);
@@ -1459,7 +1600,7 @@ describe('upsertOwnSubmission', () => {
       message: 'Submission content is required',
     });
     expect(learningRepo.upsertSubmission).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('rejects whitespace-only content', async () => {
@@ -1496,10 +1637,11 @@ describe('upsertOwnSubmission', () => {
     expect(learningRepo.upsertSubmission).toHaveBeenCalledWith(
       db,
       expect.objectContaining({ status, submittedAt: new Date(now) }),
+      expect.objectContaining({ action: 'submission.created' }),
     );
   });
 
-  it('upserts the own submission after verifying the student cohort, intentionally without audit', async () => {
+  it('upserts the own submission after verifying the student cohort and audits the creation', async () => {
     vi.mocked(learningRepo.getAssignmentById).mockResolvedValue(assignment() as never);
     vi.mocked(scope.requireStudentIdForUser).mockResolvedValue('stu-1');
     vi.mocked(learningRepo.getSubmissionForStudent).mockResolvedValue(null as never);
@@ -1520,7 +1662,14 @@ describe('upsertOwnSubmission', () => {
       content: 'answers',
       submittedAt: new Date(FROZEN_NOW),
       status: 'submitted',
-    }));
+    }), expect.objectContaining({ action: 'submission.created' }));
+    const upsertCall = vi.mocked(learningRepo.upsertSubmission).mock.calls[0];
+    expectAudit(learningRepo.upsertSubmission, 0, {
+      action: 'submission.created',
+      resourceType: 'submission',
+      resourceId: upsertCall[1].id,
+      metadata: { fields: ['content', 'status'] },
+    });
     expectSequence(
       vi.mocked(learningRepo.getAssignmentById),
       vi.mocked(scope.requireStudentIdForUser),
@@ -1528,8 +1677,6 @@ describe('upsertOwnSubmission', () => {
       vi.mocked(learningRepo.getSubmissionForStudent),
       vi.mocked(learningRepo.upsertSubmission),
     );
-    // Intentional: own-submission writes carry no audit entry.
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 });
 
@@ -1561,7 +1708,7 @@ describe('gradeSubmission', () => {
     });
     expect(learningRepo.getAssignmentById).not.toHaveBeenCalled();
     expect(learningRepo.updateSubmission).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('throws NOT_FOUND when the submission points at a missing assignment', async () => {
@@ -1576,7 +1723,7 @@ describe('gradeSubmission', () => {
       message: 'Assignment not found',
     });
     expect(learningRepo.updateSubmission).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('scope failure stops before marks validation and the update', async () => {
@@ -1590,7 +1737,7 @@ describe('gradeSubmission', () => {
       gradeSubmission(facultyCtx, 'user-1', 'sub-1', { marks: -1, return: false }),
     ).rejects.toBe(err);
     expect(learningRepo.updateSubmission).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('admin grades at exactly the maximum with feedback, status graded, and audits', async () => {
@@ -1613,20 +1760,17 @@ describe('gradeSubmission', () => {
       feedback: 'Solid work',
       gradedAt: new Date(FROZEN_NOW),
       status: 'graded',
-    });
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    }, expect.objectContaining({ action: 'submission.graded' }));
+    expectAudit(learningRepo.updateSubmission, 0, {
       action: 'submission.graded',
       resourceType: 'submission',
       resourceId: 'sub-1',
-      requestId: 'req-1',
       metadata: { marks: 80, returned: false },
     });
     expectSequence(
       vi.mocked(learningRepo.getSubmissionById),
       vi.mocked(learningRepo.getAssignmentById),
       vi.mocked(learningRepo.updateSubmission),
-      vi.mocked(writeAudit),
     );
   });
 
@@ -1646,11 +1790,13 @@ describe('gradeSubmission', () => {
       feedback: undefined,
       gradedAt: new Date(FROZEN_NOW),
       status: 'returned',
+    }, expect.objectContaining({ action: 'submission.graded' }));
+    expectAudit(learningRepo.updateSubmission, 0, {
+      action: 'submission.graded',
+      resourceType: 'submission',
+      resourceId: 'sub-1',
+      metadata: { marks: 70, returned: true },
     });
-    expect(writeAudit).toHaveBeenCalledWith(
-      db,
-      expect.objectContaining({ metadata: { marks: 70, returned: true } }),
-    );
   });
 
   it('rejects negative marks after authorization', async () => {
@@ -1665,7 +1811,7 @@ describe('gradeSubmission', () => {
       message: 'Marks cannot be negative',
     });
     expect(learningRepo.updateSubmission).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('rejects marks above the assignment maximum with the max in the message', async () => {
@@ -1680,7 +1826,7 @@ describe('gradeSubmission', () => {
       message: 'Marks cannot exceed the assignment maximum of 80',
     });
     expect(learningRepo.updateSubmission).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('refuses to grade a not_submitted record', async () => {
@@ -1697,10 +1843,10 @@ describe('gradeSubmission', () => {
       message: 'Cannot grade a submission that has no content yet',
     });
     expect(learningRepo.updateSubmission).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
-  it('throws NOT_FOUND when the update matches no row and skips the audit', async () => {
+  it('throws NOT_FOUND when the update matches no row with the audit guarded in the batch', async () => {
     vi.mocked(learningRepo.getSubmissionById)
       .mockResolvedValueOnce(submission() as never)
       .mockResolvedValueOnce(null as never);
@@ -1715,7 +1861,11 @@ describe('gradeSubmission', () => {
       message: 'Submission not found',
     });
     expect(learningRepo.updateSubmission).toHaveBeenCalledTimes(1);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectAudit(learningRepo.updateSubmission, 0, {
+      action: 'submission.graded',
+      resourceType: 'submission',
+      resourceId: 'sub-1',
+    });
   });
 });
 
@@ -1758,7 +1908,7 @@ describe('getOwnSubmission', () => {
       vi.mocked(learningRepo.getSubmissionById),
       vi.mocked(scope.requireStudentIdForUser),
     );
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 });
 

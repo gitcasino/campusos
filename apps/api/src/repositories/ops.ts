@@ -1,10 +1,11 @@
 // Repository layer: circulars, fee records, audit events, dashboard.
 
-import { and, asc, desc, eq, gt, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql, type SQL } from 'drizzle-orm';
 import { circular, feeRecord, auditEvent, student, course, faculty, result, assignment, user, subject, examEntry, submission } from '@campusos/db';
 import type { Database } from '../db/client';
 import { runAtomicBatch, type AtomicStatement } from '../db/batch';
-import { circularLockStatement } from '../db/offeringLock';
+import { advisoryKey, resourceLockStatement } from '../db/offeringLock';
+import { auditInsertStatement, type AuditInput } from '../lib/audit';
 import { type ListQuery, offsetFor } from '../lib/pagination';
 
 // Circulars ------------------------------------------------------------------
@@ -15,13 +16,21 @@ export interface CircularFilter {
   currentlyValidPublished?: boolean;
 }
 
+export function circularPublishedByNow(): SQL {
+  return sql`(${circular.publishedAt} is null or ${circular.publishedAt} <= now())`;
+}
+
+export function circularNotExpired(): SQL {
+  return sql`(${circular.expiresAt} is null or ${circular.expiresAt} > now())`;
+}
+
 export async function listCirculars(db: Database, query: ListQuery, filter: CircularFilter = {}) {
-  const conditions = [];
+  const conditions: SQL[] = [circularPublishedByNow()];
   if (query.q) conditions.push(sql`${circular.title} ilike ${'%' + query.q + '%'}`);
   if (filter.state) conditions.push(eq(circular.state, filter.state));
   if (filter.currentlyValidPublished) {
     conditions.push(eq(circular.state, 'published'));
-    conditions.push(or(isNull(circular.expiresAt), gt(circular.expiresAt, new Date()))!);
+    conditions.push(circularNotExpired());
   }
   const where = conditions.length ? and(...conditions) : undefined;
 
@@ -42,35 +51,81 @@ export async function getCircularById(db: Database, id: string) {
   return rows[0] ?? null;
 }
 
-export async function insertCircular(db: Database, values: typeof circular.$inferInsert) {
-  const [row] = await db.insert(circular).values(values).returning();
-  return row;
+export async function getVisibleCircularById(db: Database, id: string) {
+  const rows = await db
+    .select()
+    .from(circular)
+    .where(and(eq(circular.id, id), eq(circular.state, 'published'), circularPublishedByNow(), circularNotExpired()))
+    .limit(1);
+  return rows[0] ?? null;
 }
 
-export async function updateCircular(db: Database, id: string, patch: Partial<typeof circular.$inferInsert>) {
+export async function listPublishedCircularFeeds(db: Database, limit = 6) {
+  return db
+    .select({ kind: sql<string>`'circular'`, title: circular.title, publishedAt: circular.publishedAt, expiresAt: circular.expiresAt })
+    .from(circular)
+    .where(and(eq(circular.state, 'published'), circularPublishedByNow(), circularNotExpired()))
+    .orderBy(desc(circular.publishedAt))
+    .limit(limit);
+}
+
+export async function insertCircular(db: Database, values: typeof circular.$inferInsert, audit?: AuditInput) {
+  const id = audit ? values.id ?? crypto.randomUUID() : values.id;
+  const write = db.insert(circular).values(audit ? { ...values, id } : values).returning();
+  if (!audit) {
+    const [row] = await write;
+    return row;
+  }
   const results = await runAtomicBatch(db, [
-    circularLockStatement(db),
+    write,
+    auditInsertStatement(db, audit, sql`exists (select 1 from ${circular} where ${circular.id} = ${cast(id, 'uuid')} and ${circular}."xmin" = pg_current_xact_id()::xid)`),
+  ] as [AtomicStatement, AtomicStatement]);
+  return rowsFrom(results[0])[0] as typeof circular.$inferSelect;
+}
+
+export async function updateCircular(db: Database, id: string, patch: Partial<typeof circular.$inferInsert>, audit?: AuditInput) {
+  const statements: AtomicStatement[] = [
+    resourceLockStatement(db, advisoryKey('circular', id)),
     db.update(circular).set(patch).where(eq(circular.id, id)).returning(),
-  ] as [AtomicStatement, AtomicStatement]);
+  ];
+  if (audit) {
+    statements.push(auditInsertStatement(db, audit, sql`exists (select 1 from ${circular} where ${circular.id} = ${cast(id, 'uuid')} and ${circular}."xmin" = pg_current_xact_id()::xid)`));
+  }
+  const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement, ...AtomicStatement[]]);
   return (rowsFrom(results[1])[0] as typeof circular.$inferSelect | undefined) ?? null;
 }
 
-export async function deleteCircular(db: Database, id: string): Promise<typeof circular.$inferSelect | null> {
-  const results = await runAtomicBatch(db, [
-    circularLockStatement(db),
+export async function deleteCircular(db: Database, id: string, audit?: AuditInput): Promise<typeof circular.$inferSelect | null> {
+  const statements: AtomicStatement[] = [
+    resourceLockStatement(db, advisoryKey('circular', id)),
     db.delete(circular).where(and(eq(circular.id, id), sql`${circular.state} = 'draft'`)).returning(),
-  ] as [AtomicStatement, AtomicStatement]);
+  ];
+  if (audit) {
+    statements.push(auditInsertStatement(db, audit, sql`not exists (select 1 from ${circular} where ${circular.id} = ${cast(id, 'uuid')})`));
+  }
+  const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement, ...AtomicStatement[]]);
   return (rowsFrom(results[1])[0] as typeof circular.$inferSelect | undefined) ?? null;
 }
 
-export async function archiveCircular(db: Database, id: string): Promise<typeof circular.$inferSelect | null> {
-  const results = await runAtomicBatch(db, [
-    circularLockStatement(db),
+export async function archiveCircular(db: Database, id: string, audit?: AuditInput): Promise<typeof circular.$inferSelect | null> {
+  const statements: AtomicStatement[] = [
+    resourceLockStatement(db, advisoryKey('circular', id)),
     db.update(circular)
       .set({ state: 'archived' })
       .where(and(eq(circular.id, id), sql`${circular.state} <> 'draft'`))
       .returning(),
-  ] as [AtomicStatement, AtomicStatement]);
+  ];
+  if (audit) {
+    statements.push(auditInsertStatement(db, audit, sql`
+      exists (
+        select 1 from ${circular} as archived_circular
+        where archived_circular."id" = ${cast(id, 'uuid')}
+          and archived_circular."state" = 'archived'
+          and archived_circular."xmin" = pg_current_xact_id()::xid
+      )
+    `));
+  }
+  const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement, ...AtomicStatement[]]);
   return (rowsFrom(results[1])[0] as typeof circular.$inferSelect | undefined) ?? null;
 }
 
@@ -106,8 +161,6 @@ export interface FeeAtomicPatch {
   expectedDueDate: string;
   expectedStatus: FeeStatus;
 }
-
-export const FEE_LOCK_KEY = 0x46656573;
 
 export async function listFees(
   db: Database,
@@ -210,6 +263,25 @@ function feeValueMatches(column: SQL, value: unknown, type: string) {
     : sql`${column} = ${cast(value, type)}`;
 }
 
+function feeUpdateAuditGuard(id: string, patch: FeeAtomicPatch): SQL {
+  const alias = sql`audited_fee`;
+  return sql`
+    exists (
+      select 1 from ${feeRecord} as ${alias}
+      where ${alias}."id" = ${cast(id, 'uuid')}
+        and ${feeValueMatches(sql`${alias}."amount_due"`, patch.expectedAmountDue, 'numeric')}
+        and ${feeValueMatches(sql`${alias}."amount_paid"`, patch.amountPaid ?? patch.expectedAmountPaid, 'numeric')}
+        and ${feeValueMatches(sql`${alias}."payment_reference"`, patch.paymentReference !== undefined ? patch.paymentReference : patch.expectedPaymentReference, 'text')}
+        and ${feeValueMatches(sql`${alias}."due_date"`, patch.dueDate ?? patch.expectedDueDate, 'date')}
+        and ${feeValueMatches(sql`${alias}."status"`, patch.status ?? patch.expectedStatus, 'fee_status')}
+        and ${alias}."xmin" = pg_current_xact_id()::xid
+        and ${alias}."amount_due" >= 0
+        and ${alias}."amount_paid" >= 0
+        and ${alias}."amount_paid" <= ${alias}."amount_due"
+    )
+  `;
+}
+
 function feeCandidateColumns(patch: FeeAtomicPatch) {
   return sql`
     target."id" as "id",
@@ -244,10 +316,6 @@ function feeCandidateRef(alias: SQL) {
     dueDate: sql`${alias}."due_date"`,
     status: sql`${alias}."status"`,
   };
-}
-
-export function feeLockStatement(db: Database): AtomicStatement {
-  return db.execute(sql`select pg_advisory_xact_lock(${FEE_LOCK_KEY})`);
 }
 
 export function feeInsertStatement(db: Database, values: FeeAtomicInsert): AtomicStatement {
@@ -310,30 +378,53 @@ export function feeDeleteStatement(db: Database, id: string): AtomicStatement {
   `);
 }
 
-async function runFeeWrite(db: Database, write: AtomicStatement, readBackId?: string): Promise<FeeRow | null> {
-  const statements: AtomicStatement[] = [feeLockStatement(db), write];
+async function runFeeWrite(
+  db: Database,
+  write: AtomicStatement,
+  lockKey: number,
+  readBackId?: string,
+  auditStatement?: AtomicStatement
+): Promise<FeeRow | null> {
+  const statements: AtomicStatement[] = [resourceLockStatement(db, lockKey), write];
   if (readBackId) {
     statements.push(db.select().from(feeRecord).where(eq(feeRecord.id, readBackId)).limit(1));
   }
+  if (auditStatement) statements.push(auditStatement);
   const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement, ...AtomicStatement[]]);
   if (rowsFrom(results[1]).length === 0) return null;
   if (!readBackId) return null;
   return (rowsFrom(results[2])[0] as FeeRow | undefined) ?? null;
 }
 
-export async function createFeeAtomically(db: Database, values: FeeAtomicInsert) {
-  return runFeeWrite(db, feeInsertStatement(db, values), values.id);
+export async function createFeeAtomically(db: Database, values: FeeAtomicInsert, audit?: AuditInput) {
+  const auditStatement = audit
+    ? auditInsertStatement(db, audit, sql`exists (select 1 from ${feeRecord} where ${feeRecord.id} = ${cast(values.id, 'uuid')} and ${feeRecord}."xmin" = pg_current_xact_id()::xid)`)
+    : undefined;
+  return runFeeWrite(
+    db,
+    feeInsertStatement(db, values),
+    advisoryKey('fee', values.studentId, values.feeType, values.academicTerm),
+    values.id,
+    auditStatement
+  );
 }
 
-export async function updateFeeAtomically(db: Database, id: string, patch: FeeAtomicPatch) {
-  return runFeeWrite(db, feeUpdateStatement(db, id, patch), id);
+export async function updateFeeAtomically(db: Database, id: string, patch: FeeAtomicPatch, audit?: AuditInput) {
+  const auditStatement = audit
+    ? auditInsertStatement(db, audit, feeUpdateAuditGuard(id, patch))
+    : undefined;
+  return runFeeWrite(db, feeUpdateStatement(db, id, patch), advisoryKey('fee-id', id), id, auditStatement);
 }
 
-export async function deleteFeeAtomically(db: Database, id: string) {
-  const results = await runAtomicBatch(db, [
-    feeLockStatement(db),
+export async function deleteFeeAtomically(db: Database, id: string, audit?: AuditInput) {
+  const statements: AtomicStatement[] = [
+    resourceLockStatement(db, advisoryKey('fee-id', id)),
     feeDeleteStatement(db, id),
-  ] as [AtomicStatement, AtomicStatement]);
+  ];
+  if (audit) {
+    statements.push(auditInsertStatement(db, audit, sql`not exists (select 1 from ${feeRecord} where ${feeRecord.id} = ${cast(id, 'uuid')})`));
+  }
+  const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement, ...AtomicStatement[]]);
   return rowsFrom(results[1]).length > 0;
 }
 

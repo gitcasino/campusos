@@ -1,10 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { feeRecord } from '@campusos/db';
 import type { AuthCtx } from '../lib/auth-context';
-import { writeAudit } from '../lib/audit';
 import {
   createNeonFetchDb,
   neonBatchResponse,
+  neonErrorResponse,
   neonResponse,
   neonResult,
   restoreNeonFetch,
@@ -13,8 +13,6 @@ import {
 } from '../test/neonFetch';
 import { tableRow } from '../repositories/recordingClient';
 import { createFee, deleteFee, patchFee, type FeeInput } from './ops';
-
-vi.mock('../lib/audit');
 
 const FEE_ID = '11111111-1111-4111-8111-111111111111';
 const STUDENT_ID = '22222222-2222-4222-8222-222222222222';
@@ -68,26 +66,16 @@ function idResult() {
 
 describe('fee writes at the Neon HTTP boundary', () => {
   let stub: NeonFetchStub | undefined;
-  let auditAtRequestCount: number | undefined;
-
-  beforeEach(() => {
-    vi.resetAllMocks();
-    auditAtRequestCount = undefined;
-    vi.mocked(writeAudit).mockImplementation(() => {
-      auditAtRequestCount = stub?.requests.length;
-      return Promise.resolve(undefined as never);
-    });
-  });
 
   afterEach(() => {
     if (stub) restoreNeonFetch(stub);
     stub = undefined;
   });
 
-  it('takes the lock before a guarded insert and audits after commit', async () => {
+  it('takes the lock before a guarded insert and appends the audit to the same batch', async () => {
     stub = createNeonFetchDb([
       () => neonResponse(emptyResult()),
-      () => neonBatchResponse([rawResult(), idResult(), feeResult()]),
+      () => neonBatchResponse([rawResult(), idResult(), feeResult(), rawResult()]),
     ]);
     const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
 
@@ -95,7 +83,7 @@ describe('fee writes at the Neon HTTP boundary', () => {
 
     expect(stub.batches).toHaveLength(1);
     const statements = stub.batches[0].body.queries ?? [];
-    expect(statements).toHaveLength(3);
+    expect(statements).toHaveLength(4);
     expect(statements[0].query).toContain('pg_advisory_xact_lock');
     expect(statements[1].query).toContain('insert into "fee_record"');
     expect(statements[1].query).toContain('existing_fee."student_id"');
@@ -103,15 +91,17 @@ describe('fee writes at the Neon HTTP boundary', () => {
     expect(statements[1].query).toContain('existing_fee."academic_term"');
     expect(statements[1].query).toMatch(/::numeric\s*>=\s*0/);
     expect(statements[1].query).toMatch(/::numeric\s*<=\s*\$/);
+    expect(statements[3].query).toContain('insert into "audit_event"');
+    expect(statements[3].query).toContain('exists (select 1 from "fee_record"');
+    expect(statements[3].query).toContain('pg_current_xact_id()::xid');
+    expect(statements[3].params).toContain(statements[1].params[0]);
     expect(stub.requests).toHaveLength(2);
-    expect(writeAudit).toHaveBeenCalledTimes(1);
-    expect(auditAtRequestCount).toBe(2);
   });
 
-  it('maps a conditional insert miss to a duplicate and emits no audit event', async () => {
+  it('maps a conditional insert miss to a duplicate with a guarded audit', async () => {
     stub = createNeonFetchDb([
       () => neonResponse(emptyResult()),
-      () => neonBatchResponse([rawResult(), rawResult(), rawResult()]),
+      () => neonBatchResponse([rawResult(), rawResult(), rawResult(), rawResult()]),
       () => neonResponse(feeResult()),
     ]);
     const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
@@ -122,18 +112,34 @@ describe('fee writes at the Neon HTTP boundary', () => {
     });
 
     expect(stub.batches).toHaveLength(1);
+    expect(stub.batches[0].body.queries?.[3].query).toContain('exists (select 1 from "fee_record"');
     expect(stub.requests).toHaveLength(3);
-    expect(writeAudit).not.toHaveBeenCalled();
-    expect(auditAtRequestCount).toBeUndefined();
   });
 
-  it('updates under the lock with duplicate and amount guards', async () => {
+  it('rolls back the fee insert when the guarded audit statement fails', async () => {
+    stub = createNeonFetchDb([
+      () => neonResponse(emptyResult()),
+      () => neonErrorResponse('forced audit failure'),
+    ]);
+    const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
+
+    await expect(createFee(ctx, input)).rejects.toThrow(/forced audit failure/);
+
+    expect(stub.batches).toHaveLength(1);
+    const statements = stub.batches[0].body.queries ?? [];
+    expect(statements).toHaveLength(4);
+    expect(statements[1].query).toContain('insert into "fee_record"');
+    expect(statements[3].query).toContain('insert into "audit_event"');
+  });
+
+  it('updates under the lock with a guarded audit mirroring the optimistic concurrency check', async () => {
     stub = createNeonFetchDb([
       () => neonResponse(feeResult()),
       () => neonBatchResponse([
         rawResult(),
         idResult(),
         feeResult({ amountPaid: '25.00', status: 'partially_paid' }),
+        rawResult(),
       ]),
     ]);
     const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
@@ -142,7 +148,7 @@ describe('fee writes at the Neon HTTP boundary', () => {
 
     expect(stub.batches).toHaveLength(1);
     const statements = stub.batches[0].body.queries ?? [];
-    expect(statements).toHaveLength(3);
+    expect(statements).toHaveLength(4);
     expect(statements[0].query).toContain('pg_advisory_xact_lock');
     expect(statements[1].query).toContain('update "fee_record" as target');
     expect(statements[1].query).toContain('from candidate as candidate');
@@ -154,14 +160,19 @@ describe('fee writes at the Neon HTTP boundary', () => {
     expect(statements[1].query).toContain('candidate."current_status" = $');
     expect(statements[1].query).toContain('candidate."amount_paid" <= candidate."amount_due"');
     expect(statements[1].query).toContain('::fee_status as "status"');
-    expect(writeAudit).toHaveBeenCalledTimes(1);
-    expect(auditAtRequestCount).toBe(2);
+    expect(statements[3].query).toContain('insert into "audit_event"');
+    expect(statements[3].query).toContain('audited_fee."amount_due"');
+    expect(statements[3].query).toContain('audited_fee."amount_paid"');
+    expect(statements[3].query).toContain('audited_fee."payment_reference" is null');
+    expect(statements[3].query).toContain('audited_fee."due_date"');
+    expect(statements[3].query).toContain('audited_fee."status"');
+    expect(statements[3].query).toContain('pg_current_xact_id()::xid');
   });
 
-  it('revalidates a conditional update miss and emits no audit event', async () => {
+  it('revalidates a conditional update miss with a guarded audit', async () => {
     stub = createNeonFetchDb([
       () => neonResponse(feeResult()),
-      () => neonBatchResponse([rawResult(), rawResult(), rawResult()]),
+      () => neonBatchResponse([rawResult(), rawResult(), rawResult(), rawResult()]),
       () => neonResponse(feeResult()),
     ]);
     const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
@@ -172,13 +183,13 @@ describe('fee writes at the Neon HTTP boundary', () => {
 
     expect(stub.batches).toHaveLength(1);
     expect(stub.batches[0].body.queries?.[0].query).toContain('pg_advisory_xact_lock');
-    expect(writeAudit).not.toHaveBeenCalled();
-    expect(auditAtRequestCount).toBeUndefined();
+    expect(stub.batches[0].body.queries?.[3].query).toContain('audited_fee."amount_paid"');
+    expect(stub.batches[0].body.queries?.[3].query).toContain('pg_current_xact_id()::xid');
   });
 
-  it('deletes under the same lock and audits only after the batch', async () => {
+  it('deletes under the same lock with a guarded audit in the batch', async () => {
     stub = createNeonFetchDb([
-      () => neonBatchResponse([rawResult(), idResult()]),
+      () => neonBatchResponse([rawResult(), idResult(), rawResult()]),
     ]);
     const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
 
@@ -186,12 +197,12 @@ describe('fee writes at the Neon HTTP boundary', () => {
 
     expect(stub.batches).toHaveLength(1);
     const statements = stub.batches[0].body.queries ?? [];
-    expect(statements).toHaveLength(2);
+    expect(statements).toHaveLength(3);
     expect(statements[0].query).toContain('pg_advisory_xact_lock');
     expect(statements[1].query).toContain('delete from "fee_record" as target');
     expect(statements[1].query).toContain('target."status" <> \'unpaid\' and target."amount_paid" > 0');
+    expect(statements[2].query).toContain('insert into "audit_event"');
+    expect(statements[2].query).toContain('not exists (select 1 from "fee_record"');
     expect(stub.requests).toHaveLength(1);
-    expect(writeAudit).toHaveBeenCalledTimes(1);
-    expect(auditAtRequestCount).toBe(1);
   });
 });

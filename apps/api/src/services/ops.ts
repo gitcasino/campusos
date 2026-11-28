@@ -7,8 +7,8 @@ import * as scheduleRepo from '../repositories/schedule';
 import * as peopleRepo from '../repositories/people';
 import * as academicRepo from '../repositories/academic';
 import * as scopeLib from '../lib/scope';
-import { subjectsForFaculty, subjectIdsForFaculty } from '../repositories/academic';
-import { writeAudit } from '../lib/audit';
+import { subjectsForFaculty } from '../repositories/academic';
+import { auditFromContext } from '../lib/audit';
 import { type ListQuery } from '../lib/pagination';
 import { business, notFound } from '../lib/errors';
 import type { AuthCtx } from '../lib/auth-context';
@@ -24,21 +24,21 @@ export interface CircularInput {
 }
 
 export async function createCircular(ctx: AuthCtx, input: CircularInput): Promise<Circular> {
+  const id = crypto.randomUUID();
   const created = await opsRepo.insertCircular(ctx.db, {
+    id,
     title: input.title,
     body: input.body,
     authorId: ctx.actorUserId!,
     state: input.state ?? 'draft',
     publishedAt: input.state === 'published' && !input.publishedAt ? new Date() : input.publishedAt ? new Date(input.publishedAt) : undefined,
     expiresAt: input.expiresAt ? new Date(input.expiresAt) : undefined,
-  });
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
+  }, auditFromContext(ctx, {
     action: 'circular.created',
     resourceType: 'circular',
-    resourceId: created.id,
-    requestId: ctx.requestId,
-  });
+    resourceId: id,
+    outcome: 'success',
+  }));
   return created;
 }
 
@@ -54,20 +54,18 @@ export async function updateCircular(ctx: AuthCtx, id: string, patch: Partial<Ci
         ? new Date()
         : patch.publishedAt ? new Date(patch.publishedAt) : undefined,
     expiresAt: patch.expiresAt ? new Date(patch.expiresAt) : undefined,
-  });
+  }, auditFromContext(ctx, {
+    action: 'circular.updated',
+    resourceType: 'circular',
+    resourceId: id,
+    outcome: 'success',
+    metadata: { state: patch.state ?? existing.state },
+  }));
   if (!updated) {
     const current = await opsRepo.getCircularById(ctx.db, id);
     if (!current) throw notFound('Circular');
     throw business('CIRCULAR_WRITE_REJECTED', 'Circular could not be updated');
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'circular.updated',
-    resourceType: 'circular',
-    resourceId: id,
-    requestId: ctx.requestId,
-    metadata: { state: updated.state },
-  });
   return updated;
 }
 
@@ -76,29 +74,21 @@ export async function deleteCircular(ctx: AuthCtx, id: string) {
   if (!current) throw notFound('Circular');
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (current.state === 'draft') {
-      const deleted = await opsRepo.deleteCircular(ctx.db, id);
-      if (deleted) {
-        await writeAudit(ctx.db, {
-          actorUserId: ctx.actorUserId,
-          action: 'circular.deleted',
-          resourceType: 'circular',
-          resourceId: id,
-          requestId: ctx.requestId,
-        });
-        return;
-      }
+      const deleted = await opsRepo.deleteCircular(ctx.db, id, auditFromContext(ctx, {
+        action: 'circular.deleted',
+        resourceType: 'circular',
+        resourceId: id,
+        outcome: 'success',
+      }));
+      if (deleted) return;
     } else {
-      const archived = await opsRepo.archiveCircular(ctx.db, id);
-      if (archived) {
-        await writeAudit(ctx.db, {
-          actorUserId: ctx.actorUserId,
-          action: 'circular.archived',
-          resourceType: 'circular',
-          resourceId: id,
-          requestId: ctx.requestId,
-        });
-        return;
-      }
+      const archived = await opsRepo.archiveCircular(ctx.db, id, auditFromContext(ctx, {
+        action: 'circular.archived',
+        resourceType: 'circular',
+        resourceId: id,
+        outcome: 'success',
+      }));
+      if (archived) return;
     }
     current = await opsRepo.getCircularById(ctx.db, id);
     if (!current) throw notFound('Circular');
@@ -162,28 +152,27 @@ export async function createFee(ctx: AuthCtx, input: FeeInput): Promise<FeeRecor
   const duplicate = await opsRepo.findFeeByBusinessKey(ctx.db, key);
   if (duplicate) throw duplicateFeeError(duplicate.id);
   const amountDue = roundFeeAmount(input.amountDue);
+  const id = crypto.randomUUID();
   const created = await opsRepo.createFeeAtomically(ctx.db, {
-    id: crypto.randomUUID(),
+    id,
     ...key,
     amountDue: amountDue.toFixed(2),
     amountPaid: '0',
     dueDate: input.dueDate,
     paymentReference: input.paymentReference,
     status: deriveFeeStatus(amountDue, 0, input.dueDate),
-  });
+  }, auditFromContext(ctx, {
+    action: 'fee.created',
+    resourceType: 'fee_record',
+    resourceId: id,
+    outcome: 'success',
+    metadata: { studentId: input.studentId, amountDue: input.amountDue },
+  }));
   if (!created) {
     const duplicateAfter = await opsRepo.findFeeByBusinessKey(ctx.db, key);
     if (duplicateAfter) throw duplicateFeeError(duplicateAfter.id);
     throw business('FEE_WRITE_REJECTED', 'Fee record could not be created');
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'fee.created',
-    resourceType: 'fee_record',
-    resourceId: created.id,
-    requestId: ctx.requestId,
-    metadata: { studentId: input.studentId, amountDue: input.amountDue },
-  });
   return created;
 }
 
@@ -232,7 +221,13 @@ export async function patchFee(ctx: AuthCtx, id: string, patch: FeePatchInput): 
     expectedPaymentReference: existing.paymentReference,
     expectedDueDate: existing.dueDate,
     expectedStatus: existing.status,
-  });
+  }, auditFromContext(ctx, {
+    action: 'fee.updated',
+    resourceType: 'fee_record',
+    resourceId: id,
+    outcome: 'success',
+    metadata: { paid, status },
+  }));
   if (!updated) {
     const current = await opsRepo.getFeeById(ctx.db, id);
     if (!current) throw notFound('Fee record');
@@ -243,19 +238,16 @@ export async function patchFee(ctx: AuthCtx, id: string, patch: FeePatchInput): 
     assertFeeAmounts(currentDue, attemptedPaid);
     throw business('FEE_WRITE_REJECTED', 'Fee record could not be updated');
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'fee.updated',
-    resourceType: 'fee_record',
-    resourceId: id,
-    requestId: ctx.requestId,
-    metadata: { paid, status },
-  });
   return updated;
 }
 
 export async function deleteFee(ctx: AuthCtx, id: string) {
-  const deleted = await opsRepo.deleteFeeAtomically(ctx.db, id);
+  const deleted = await opsRepo.deleteFeeAtomically(ctx.db, id, auditFromContext(ctx, {
+    action: 'fee.deleted',
+    resourceType: 'fee_record',
+    resourceId: id,
+    outcome: 'success',
+  }));
   if (!deleted) {
     const existing = await opsRepo.getFeeById(ctx.db, id);
     if (!existing) throw notFound('Fee record');
@@ -264,13 +256,6 @@ export async function deleteFee(ctx: AuthCtx, id: string) {
     }
     throw business('FEE_WRITE_REJECTED', 'Fee record could not be deleted');
   }
-  await writeAudit(ctx.db, {
-    actorUserId: ctx.actorUserId,
-    action: 'fee.deleted',
-    resourceType: 'fee_record',
-    resourceId: id,
-    requestId: ctx.requestId,
-  });
 }
 
 export async function listFees(ctx: AuthCtx, query: ListQuery, filter: { studentId?: string; status?: 'unpaid' | 'partially_paid' | 'paid' | 'overdue'; academicTerm?: string }) {
@@ -310,8 +295,8 @@ export async function adminDashboard(ctx: AuthCtx) {
 const WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'] as const;
 
 export async function facultyDashboard(ctx: AuthCtx, facultyId: string) {
-  const subjectIds = await subjectIdsForFaculty(ctx.db, facultyId);
   const subjects = await subjectsForFaculty(ctx.db, facultyId);
+  const subjectIds = subjects.map((subject) => subject.subjectId);
 
   const weekday = WEEKDAYS[new Date().getDay()];
   const classes = subjectIds.length
@@ -431,8 +416,7 @@ export async function globalSearch(ctx: AuthCtx, q: string): Promise<SearchRow[]
   }
 
   if (role === 'student') {
-    const studentId = await scopeLib.studentIdForUser(ctx.db, ctx.actorUserId!);
-    const own = studentId ? await peopleRepo.getStudentById(ctx.db, studentId) : null;
+    const own = await peopleRepo.getStudentByUserId(ctx.db, ctx.actorUserId!);
     if (own?.student.programId && own.student.currentSemester) {
       const cohort = { courseId: own.student.programId, semester: own.student.currentSemester };
       const assignments = await learningRepo.listAssignments(ctx.db, { page: 1, pageSize: 4, q }, { ...cohort, publicationState: 'published' });

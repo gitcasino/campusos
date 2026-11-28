@@ -18,6 +18,7 @@ import {
 } from '@campusos/db';
 import type { Database } from '../db/client';
 import { runAtomicBatch, type AtomicStatement } from '../db/batch';
+import { auditInsertStatement, type AuditInput } from '../lib/audit';
 import { facultySubjectLockStatement, offeringLockStatement } from '../db/offeringLock';
 import { type ListQuery, offsetFor } from '../lib/pagination';
 
@@ -43,14 +44,28 @@ export async function getCourseById(db: Database, id: string) {
   return rows[0] ?? null;
 }
 
-export async function insertCourse(db: Database, values: typeof course.$inferInsert) {
-  const [row] = await db.insert(course).values(values).returning();
-  return row;
+export async function insertCourse(db: Database, values: typeof course.$inferInsert, audit?: AuditInput) {
+  if (!audit) {
+    const [row] = await db.insert(course).values(values).returning();
+    return row;
+  }
+  const results = await runAtomicBatch(db, [
+    db.insert(course).values(values).returning(),
+    auditInsertStatement(db, audit, sql`exists (select 1 from ${course} where ${course.id} = ${cast(values.id, 'uuid')} and ${course}."xmin" = pg_current_xact_id()::xid)`),
+  ] as [AtomicStatement, AtomicStatement]);
+  return rowsFrom(results[0])[0] as typeof course.$inferSelect;
 }
 
-export async function updateCourse(db: Database, id: string, patch: Partial<typeof course.$inferInsert>) {
-  const [row] = await db.update(course).set(patch).where(eq(course.id, id)).returning();
-  return row ?? null;
+export async function updateCourse(db: Database, id: string, patch: Partial<typeof course.$inferInsert>, audit?: AuditInput) {
+  if (!audit) {
+    const [row] = await db.update(course).set(patch).where(eq(course.id, id)).returning();
+    return row ?? null;
+  }
+  const results = await runAtomicBatch(db, [
+    db.update(course).set(patch).where(eq(course.id, id)).returning(),
+    auditInsertStatement(db, audit, sql`exists (select 1 from ${course} where ${course.id} = ${cast(id, 'uuid')} and ${course}."xmin" = pg_current_xact_id()::xid)`),
+  ] as [AtomicStatement, AtomicStatement]);
+  return (rowsFrom(results[0])[0] as typeof course.$inferSelect | undefined) ?? null;
 }
 
 // Subjects -------------------------------------------------------------------
@@ -75,14 +90,28 @@ export async function getSubjectById(db: Database, id: string) {
   return rows[0] ?? null;
 }
 
-export async function insertSubject(db: Database, values: typeof subject.$inferInsert) {
-  const [row] = await db.insert(subject).values(values).returning();
-  return row;
+export async function insertSubject(db: Database, values: typeof subject.$inferInsert, audit?: AuditInput) {
+  if (!audit) {
+    const [row] = await db.insert(subject).values(values).returning();
+    return row;
+  }
+  const results = await runAtomicBatch(db, [
+    db.insert(subject).values(values).returning(),
+    auditInsertStatement(db, audit, sql`exists (select 1 from ${subject} where ${subject.id} = ${cast(values.id, 'uuid')} and ${subject}."xmin" = pg_current_xact_id()::xid)`),
+  ] as [AtomicStatement, AtomicStatement]);
+  return rowsFrom(results[0])[0] as typeof subject.$inferSelect;
 }
 
-export async function updateSubject(db: Database, id: string, patch: Partial<typeof subject.$inferInsert>) {
-  const [row] = await db.update(subject).set(patch).where(eq(subject.id, id)).returning();
-  return row ?? null;
+export async function updateSubject(db: Database, id: string, patch: Partial<typeof subject.$inferInsert>, audit?: AuditInput) {
+  if (!audit) {
+    const [row] = await db.update(subject).set(patch).where(eq(subject.id, id)).returning();
+    return row ?? null;
+  }
+  const results = await runAtomicBatch(db, [
+    db.update(subject).set(patch).where(eq(subject.id, id)).returning(),
+    auditInsertStatement(db, audit, sql`exists (select 1 from ${subject} where ${subject.id} = ${cast(id, 'uuid')} and ${subject}."xmin" = pg_current_xact_id()::xid)`),
+  ] as [AtomicStatement, AtomicStatement]);
+  return (rowsFrom(results[0])[0] as typeof subject.$inferSelect | undefined) ?? null;
 }
 
 // Subject offerings (program × subject × semester) ---------------------------
@@ -130,9 +159,16 @@ export async function getOfferingById(db: Database, id: string) {
   return rows[0]?.row ?? null;
 }
 
-export async function insertOffering(db: Database, values: typeof subjectOffering.$inferInsert) {
-  const [row] = await db.insert(subjectOffering).values(values).returning();
-  return row;
+export async function insertOffering(db: Database, values: typeof subjectOffering.$inferInsert, audit?: AuditInput) {
+  if (!audit) {
+    const [row] = await db.insert(subjectOffering).values(values).returning();
+    return row;
+  }
+  const results = await runAtomicBatch(db, [
+    db.insert(subjectOffering).values(values).returning(),
+    auditInsertStatement(db, audit, sql`exists (select 1 from ${subjectOffering} where ${subjectOffering.id} = ${cast(values.id, 'uuid')} and ${subjectOffering}."xmin" = pg_current_xact_id()::xid)`),
+  ] as [AtomicStatement, AtomicStatement]);
+  return rowsFrom(results[0])[0] as typeof subjectOffering.$inferSelect;
 }
 
 export async function deleteOffering(db: Database, id: string) {
@@ -254,11 +290,15 @@ function offeringDeleteStatement(db: Database, id: string): AtomicStatement {
   `);
 }
 
-export async function deleteOfferingAtomically(db: Database, id: string): Promise<boolean> {
-  const results = await runAtomicBatch(db, [
+export async function deleteOfferingAtomically(db: Database, id: string, audit?: AuditInput): Promise<boolean> {
+  const statements: AtomicStatement[] = [
     offeringLockStatement(db),
     offeringDeleteStatement(db, id),
-  ] as [AtomicStatement, AtomicStatement]);
+  ];
+  if (audit) {
+    statements.push(auditInsertStatement(db, audit, sql`not exists (select 1 from ${subjectOffering} where ${subjectOffering.id} = ${cast(id, 'uuid')})`));
+  }
+  const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement, ...AtomicStatement[]]);
   return rowsFrom(results[1]).length > 0;
 }
 
@@ -296,9 +336,16 @@ export async function listFacultySubjects(
   return { rows, total: Number(count) };
 }
 
-export async function insertFacultySubject(db: Database, values: typeof facultySubject.$inferInsert) {
-  const [row] = await db.insert(facultySubject).values(values).returning();
-  return row;
+export async function insertFacultySubject(db: Database, values: typeof facultySubject.$inferInsert, audit?: AuditInput) {
+  if (!audit) {
+    const [row] = await db.insert(facultySubject).values(values).returning();
+    return row;
+  }
+  const results = await runAtomicBatch(db, [
+    db.insert(facultySubject).values(values).returning(),
+    auditInsertStatement(db, audit, sql`exists (select 1 from ${facultySubject} where ${facultySubject.id} = ${cast(values.id, 'uuid')} and ${facultySubject}."xmin" = pg_current_xact_id()::xid)`),
+  ] as [AtomicStatement, AtomicStatement]);
+  return rowsFrom(results[0])[0] as typeof facultySubject.$inferSelect;
 }
 
 export async function getFacultySubjectById(db: Database, id: string) {
@@ -338,12 +385,16 @@ function facultySubjectDeleteStatement(db: Database, id: string): AtomicStatemen
   `);
 }
 
-export async function deleteFacultySubject(db: Database, id: string): Promise<boolean> {
-  const results = await runAtomicBatch(db, [
+export async function deleteFacultySubject(db: Database, id: string, audit?: AuditInput): Promise<boolean> {
+  const statements: AtomicStatement[] = [
     offeringLockStatement(db),
     facultySubjectLockStatement(db),
     facultySubjectDeleteStatement(db, id),
-  ] as [AtomicStatement, AtomicStatement, AtomicStatement]);
+  ];
+  if (audit) {
+    statements.push(auditInsertStatement(db, audit, sql`not exists (select 1 from ${facultySubject} where ${facultySubject.id} = ${cast(id, 'uuid')})`));
+  }
+  const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement, AtomicStatement]);
   return rowsFrom(results[2]).length > 0;
 }
 

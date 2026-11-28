@@ -24,6 +24,7 @@ import {
   readJson,
   resetBoundaryStubs,
   sessionHeaders,
+  uniqueIp,
 } from './test/http';
 
 vi.mock('./auth/config', async (importOriginal) => {
@@ -52,6 +53,9 @@ const logSpy = vi.hoisted(() =>
 const errorSpy = vi.hoisted(() =>
   vi.spyOn(console, 'error').mockImplementation(() => {})
 );
+const warnSpy = vi.hoisted(() =>
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+);
 
 afterAll(() => {
   vi.restoreAllMocks();
@@ -67,6 +71,19 @@ afterEach(() => {
 });
 
 const HEALTH_DIAGNOSTICS_TOKEN = 'health-diagnostics-test-token';
+
+function structuredLines(
+  spy: { mock: { calls: Array<unknown[]> } },
+  event: string
+): Array<Record<string, unknown>> {
+  return spy.mock.calls
+    .map((call) => call[0])
+    .filter(
+      (line): line is string =>
+        typeof line === 'string' && line.includes(`"event":"${event}"`)
+    )
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
 
 describe('application endpoints', () => {
   it('GET /health returns only the public liveness status', async () => {
@@ -493,11 +510,15 @@ describe('error handling', () => {
   });
 
   it('keeps CORS headers when an error occurs after the CORS middleware ran', async () => {
-    // First getSession (global context middleware) succeeds; the second
-    // (auth-route middleware) throws — both run after CORS has executed.
-    getAuthStub().api.getSession
-      .mockResolvedValueOnce(null)
-      .mockRejectedValueOnce(new Error('boom'));
+    const boomUser = {
+      id: 'user-boom',
+      get image(): string {
+        throw new Error('boom');
+      },
+    };
+    getAuthStub().api.getSession.mockResolvedValueOnce({
+      response: { session: {}, user: boomUser },
+    } as never);
 
     const res = await app.request('/api/v1/auth/me', {
       headers: { Origin: ALLOWED_ORIGIN },
@@ -505,5 +526,120 @@ describe('error handling', () => {
 
     expect(res.status).toBe(500);
     expect(res.headers.get('Access-Control-Allow-Origin')).toBe(ALLOWED_ORIGIN);
+  });
+});
+
+describe('observability', () => {
+  it('sets no-store on health and readiness responses', async () => {
+    const liveness = await app.request('/health');
+    const readiness = await app.request('/health/db');
+    const detailsDisabled = await app.request('/health/db/details');
+
+    getDbStub().execute.mockRejectedValueOnce(
+      new Error('neon connection refused')
+    );
+    const degraded = await app.request('/health/db');
+
+    for (const res of [liveness, readiness, detailsDisabled, degraded]) {
+      expect(res.headers.get('Cache-Control')).toBe('no-store');
+    }
+  });
+
+  it('sets a generated X-Request-Id and emits a safe request.completed record', async () => {
+    const res = await app.request('/health?secret=trace-secret', {
+      headers: {
+        'X-Request-Id': 'attacker-supplied',
+        Cookie: 'session=stolen-cookie',
+      },
+    });
+
+    expect(res.status).toBe(200);
+    const requestId = res.headers.get('X-Request-Id');
+    expect(requestId).toMatch(UUID_V4);
+    expect(requestId).not.toBe('attacker-supplied');
+
+    const records = structuredLines(logSpy, 'request.completed');
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      requestId,
+      method: 'GET',
+      route: '/health',
+      status: 200,
+      outcome: 'success',
+      deadlineMs: 5_000,
+      aborted: false,
+    });
+    expect(typeof records[0].durationMs).toBe('number');
+    expect(typeof records[0].deadlineUtilization).toBe('number');
+    expect(typeof records[0].activeRequests).toBe('number');
+    expect(typeof records[0].peakActiveRequests).toBe('number');
+
+    const raw = JSON.stringify(records[0]);
+    expect(raw).not.toContain('trace-secret');
+    expect(raw).not.toContain('stolen-cookie');
+    expect(raw).not.toContain('attacker-supplied');
+  });
+
+  it('sets X-Request-Id on error envelopes', async () => {
+    const res = await app.request('/api/v1/definitely-missing');
+
+    expect(res.status).toBe(404);
+    expect(res.headers.get('X-Request-Id')).toMatch(UUID_V4);
+  });
+
+  it('enriches health.db_failed with endpoint, probe, status and timing', async () => {
+    getDbStub().execute.mockRejectedValueOnce(
+      new Error('neon connection refused')
+    );
+
+    const res = await app.request('/health/db');
+
+    expect(res.status).toBe(503);
+    const records = structuredLines(errorSpy, 'health.db_failed');
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      endpoint: '/health/db',
+      probe: 'database-readiness',
+      status: 503,
+    });
+    expect(typeof records[0].durationMs).toBe('number');
+    expect(typeof records[0].message).toBe('string');
+  });
+
+  it('enriches unhandled error logs with request context', async () => {
+    getAuthStub().api.getSession.mockRejectedValueOnce(
+      new Error('boom-internal-detail')
+    );
+
+    await app.request('/api/v1');
+
+    const records = structuredLines(errorSpy, 'app.unhandled_error');
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ method: 'GET', status: 500 });
+    expect(typeof records[0].route).toBe('string');
+    expect(typeof records[0].durationMs).toBe('number');
+    expect(typeof records[0].deadlineMs).toBe('number');
+  });
+
+  it('enriches malformed JSON logs with request context', async () => {
+    const res = await app.request('/api/v1/auth/login', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'CF-Connecting-IP': uniqueIp(),
+      },
+      body: '{',
+    });
+
+    expect(res.status).toBe(400);
+    const records = structuredLines(warnSpy, 'request.malformed_json');
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      method: 'POST',
+      status: 400,
+      errorCode: 'VALIDATION_FAILED',
+    });
+    expect(typeof records[0].route).toBe('string');
+    expect(typeof records[0].durationMs).toBe('number');
   });
 });

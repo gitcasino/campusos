@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { timetableEntry } from '@campusos/db';
 import type { AuthCtx } from '../lib/auth-context';
-import { writeAudit } from '../lib/audit';
 import * as academicRepo from '../repositories/academic';
 import {
   createNeonFetchDb,
   neonBatchResponse,
+  neonErrorResponse,
   neonResponse,
   neonResult,
   restoreNeonFetch,
@@ -21,7 +21,6 @@ import {
 } from './schedule';
 
 vi.mock('../repositories/academic');
-vi.mock('../lib/audit');
 
 const ENTRY_ID = '11111111-1111-4111-8111-111111111111';
 const COURSE_ID = '22222222-2222-4222-8222-222222222222';
@@ -89,17 +88,11 @@ function conflictResult() {
 
 describe('timetable atomic writes at the Neon HTTP boundary', () => {
   let stub: NeonFetchStub | undefined;
-  let auditAtRequestCount: number | undefined;
 
   beforeEach(() => {
     vi.resetAllMocks();
-    auditAtRequestCount = undefined;
     vi.mocked(academicRepo.listOfferings).mockResolvedValue({ rows: [], total: 1 } as never);
     vi.mocked(academicRepo.listFacultySubjects).mockResolvedValue({ rows: [], total: 1 } as never);
-    vi.mocked(writeAudit).mockImplementation(() => {
-      auditAtRequestCount = stub?.requests.length;
-      return Promise.resolve(undefined as never);
-    });
   });
 
   afterEach(() => {
@@ -107,10 +100,10 @@ describe('timetable atomic writes at the Neon HTTP boundary', () => {
     stub = undefined;
   });
 
-  it('takes the lock before a guarded insert and audits after commit', async () => {
+  it('takes the lock and appends the guarded audit insert to the same batch', async () => {
     stub = createNeonFetchDb([
       () => neonResponse(emptyResult()),
-      () => neonBatchResponse([rawResult(), rawResult(), rawResult(), idResult(), timetableResult()]),
+      () => neonBatchResponse([rawResult(), rawResult(), rawResult(), idResult(), timetableResult(), rawResult()]),
     ]);
     const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
 
@@ -118,7 +111,7 @@ describe('timetable atomic writes at the Neon HTTP boundary', () => {
 
     expect(stub.batches).toHaveLength(1);
     const statements = stub.batches[0].body.queries ?? [];
-    expect(statements).toHaveLength(5);
+    expect(statements).toHaveLength(6);
     expect(statements[0].query).toContain('pg_advisory_xact_lock');
     expect(statements[1].query).toContain('pg_advisory_xact_lock');
     expect(statements[2].query).toContain('pg_advisory_xact_lock');
@@ -128,22 +121,25 @@ describe('timetable atomic writes at the Neon HTTP boundary', () => {
     expect(statements[3].query).toContain('conflicting."faculty_id"');
     expect(statements[3].query).toContain('conflicting."room"');
     expect(statements[3].query).toContain('conflicting."section" is not distinct from');
+    expect(statements[5].query).toContain('insert into "audit_event"');
+    expect(statements[5].query).toContain('exists (select 1 from "timetable_entry"');
+    expect(statements[5].query).toContain('on conflict ("id") do nothing');
     expect(stub.requests).toHaveLength(2);
-    expect(writeAudit).toHaveBeenCalledTimes(1);
-    expect(auditAtRequestCount).toBe(2);
+    expect(stub.statements).toHaveLength(1);
   });
 
-  it('updates under the lock with offering, assignment and all conflict guards', async () => {
+  it('updates under the lock with an audit guard on the post-state', async () => {
     stub = createNeonFetchDb([
       () => neonResponse(timetableResult()),
       () => neonResponse(emptyResult()),
-      () => neonBatchResponse([rawResult(), rawResult(), rawResult(), idResult(), timetableResult({ room: 'R-202' })]),
+      () => neonBatchResponse([rawResult(), rawResult(), rawResult(), idResult(), timetableResult({ room: 'R-202' }), rawResult()]),
     ]);
     const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
 
     await updateTimetableEntry(ctx, ENTRY_ID, { room: 'R-202' });
 
     const statements = stub.batches[0].body.queries ?? [];
+    expect(statements).toHaveLength(6);
     expect(statements[0].query).toContain('pg_advisory_xact_lock');
     expect(statements[1].query).toContain('pg_advisory_xact_lock');
     expect(statements[2].query).toContain('pg_advisory_xact_lock');
@@ -154,15 +150,17 @@ describe('timetable atomic writes at the Neon HTTP boundary', () => {
     expect(statements[3].query).toContain('conflicting."room"');
     expect(statements[3].query).toContain('conflicting."section" is not distinct from');
     expect(statements[3].query).toContain('"updated_at" = now()');
-    expect(writeAudit).toHaveBeenCalledTimes(1);
-    expect(auditAtRequestCount).toBe(3);
+    expect(statements[5].query).toContain('insert into "audit_event"');
+    expect(statements[5].query).toContain('exists (select 1 from "timetable_entry"');
+    expect(statements[5].query).toContain('"timetable_entry"."room" = $');
+    expect(stub.requests).toHaveLength(3);
   });
 
-  it('revalidates a conditional update miss and emits no audit event', async () => {
+  it('revalidates a conditional update miss without a separate audit request', async () => {
     stub = createNeonFetchDb([
       () => neonResponse(timetableResult()),
       () => neonResponse(emptyResult()),
-      () => neonBatchResponse([rawResult(), rawResult(), rawResult(), rawResult(), timetableResult()]),
+      () => neonBatchResponse([rawResult(), rawResult(), rawResult(), rawResult(), timetableResult(), rawResult()]),
       () => neonResponse(timetableResult()),
       () => neonResponse(conflictResult()),
     ]);
@@ -175,16 +173,19 @@ describe('timetable atomic writes at the Neon HTTP boundary', () => {
     });
 
     expect(stub.batches).toHaveLength(1);
-    expect(stub.batches[0].body.queries?.[0].query).toContain('pg_advisory_xact_lock');
-    expect(stub.batches[0].body.queries?.[1].query).toContain('pg_advisory_xact_lock');
-    expect(stub.batches[0].body.queries?.[2].query).toContain('pg_advisory_xact_lock');
-    expect(writeAudit).not.toHaveBeenCalled();
-    expect(auditAtRequestCount).toBeUndefined();
+    const statements = stub.batches[0].body.queries ?? [];
+    expect(statements).toHaveLength(6);
+    expect(statements[0].query).toContain('pg_advisory_xact_lock');
+    expect(statements[1].query).toContain('pg_advisory_xact_lock');
+    expect(statements[2].query).toContain('pg_advisory_xact_lock');
+    expect(statements[5].query).toContain('insert into "audit_event"');
+    expect(stub.requests).toHaveLength(5);
+    expect(stub.statements.filter((request) => request.body.query?.includes('audit_event'))).toHaveLength(0);
   });
 
-  it('deletes under the same lock and audits only after the batch', async () => {
+  it('deletes under the same lock with a not-exists audit guard', async () => {
     stub = createNeonFetchDb([
-      () => neonBatchResponse([rawResult(), rawResult(), rawResult(), idResult()]),
+      () => neonBatchResponse([rawResult(), rawResult(), rawResult(), idResult(), rawResult()]),
     ]);
     const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
 
@@ -192,13 +193,30 @@ describe('timetable atomic writes at the Neon HTTP boundary', () => {
 
     expect(stub.batches).toHaveLength(1);
     const statements = stub.batches[0].body.queries ?? [];
-    expect(statements).toHaveLength(4);
+    expect(statements).toHaveLength(5);
     expect(statements[0].query).toContain('pg_advisory_xact_lock');
     expect(statements[1].query).toContain('pg_advisory_xact_lock');
     expect(statements[2].query).toContain('pg_advisory_xact_lock');
     expect(statements[3].query).toContain('delete from "timetable_entry"');
+    expect(statements[4].query).toContain('insert into "audit_event"');
+    expect(statements[4].query).toContain('not exists (select 1 from "timetable_entry"');
     expect(stub.requests).toHaveLength(1);
-    expect(writeAudit).toHaveBeenCalledTimes(1);
-    expect(auditAtRequestCount).toBe(1);
+  });
+
+  it('rejects the whole batch when the guarded audit insert fails', async () => {
+    stub = createNeonFetchDb([
+      () => neonResponse(emptyResult()),
+      () => neonErrorResponse('forced audit failure'),
+    ]);
+    const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
+
+    await expect(createTimetableEntry(ctx, input)).rejects.toThrow(/forced audit failure/);
+
+    expect(stub.batches).toHaveLength(1);
+    const statements = stub.batches[0].body.queries ?? [];
+    expect(statements).toHaveLength(6);
+    expect(statements[3].query).toContain('insert into "timetable_entry"');
+    expect(statements[5].query).toContain('insert into "audit_event"');
+    expect(stub.statements).toHaveLength(1);
   });
 });

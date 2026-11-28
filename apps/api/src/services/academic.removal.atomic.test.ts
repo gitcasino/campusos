@@ -1,8 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { facultySubject } from '@campusos/db';
-import { FACULTY_SUBJECT_LOCK_KEY, OFFERING_LOCK_KEY } from '../db/offeringLock';
+import { ADVISORY_GLOBAL_NAMESPACE, FACULTY_SUBJECT_LOCK_KEY, OFFERING_LOCK_KEY } from '../db/offeringLock';
 import type { AuthCtx } from '../lib/auth-context';
-import { writeAudit } from '../lib/audit';
 import {
   createNeonFetchDb,
   neonBatchResponse,
@@ -14,8 +13,6 @@ import {
 } from '../test/neonFetch';
 import { tableRow } from '../repositories/recordingClient';
 import { deleteFacultySubject } from './academic';
-
-vi.mock('../lib/audit');
 
 const ASSIGNMENT_ID = '11111111-1111-4111-8111-111111111111';
 const FACULTY_ID = '22222222-2222-4222-8222-222222222222';
@@ -53,15 +50,9 @@ function idResult(id: string) {
 
 describe('faculty-subject removal at the Neon HTTP boundary', () => {
   let stub: NeonFetchStub | undefined;
-  let auditAtRequestCount: number | undefined;
 
   beforeEach(() => {
     vi.resetAllMocks();
-    auditAtRequestCount = undefined;
-    vi.mocked(writeAudit).mockImplementation(() => {
-      auditAtRequestCount = stub?.requests.length;
-      return Promise.resolve(undefined as never);
-    });
   });
 
   afterEach(() => {
@@ -82,14 +73,13 @@ describe('faculty-subject removal at the Neon HTTP boundary', () => {
     });
 
     expect(stub.batches).toHaveLength(0);
-    expect(writeAudit).not.toHaveBeenCalled();
   });
 
-  it('guards the delete under both locks and audits only after commit', async () => {
+  it('guards the delete under both locks and appends the audit inside the batch', async () => {
     stub = createNeonFetchDb([
       () => neonResponse(neonResult(tableFields(facultySubject), [facultySubjectRow()])),
       () => neonResponse(neonResult([{ name: 'count', dataTypeID: 25 }], [['0']])),
-      () => neonBatchResponse([rawResult(), rawResult(), idResult(ASSIGNMENT_ID)]),
+      () => neonBatchResponse([rawResult(), rawResult(), idResult(ASSIGNMENT_ID), rawResult()]),
     ]);
     const ctx: AuthCtx = { db: stub.db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
 
@@ -97,11 +87,12 @@ describe('faculty-subject removal at the Neon HTTP boundary', () => {
 
     expect(stub.batches).toHaveLength(1);
     const statements = stub.batches[0].body.queries ?? [];
-    expect(statements).toHaveLength(3);
-    expect(statements[0].params).toEqual([String(OFFERING_LOCK_KEY)]);
-    expect(statements[1].params).toEqual([String(FACULTY_SUBJECT_LOCK_KEY)]);
+    expect(statements).toHaveLength(4);
+    expect(statements[0].params).toEqual([String(ADVISORY_GLOBAL_NAMESPACE), String(OFFERING_LOCK_KEY)]);
+    expect(statements[1].params).toEqual([String(ADVISORY_GLOBAL_NAMESPACE), String(FACULTY_SUBJECT_LOCK_KEY)]);
     expect(statements[2].query).toContain('delete from "faculty_subject" as target');
     expect(statements[2].query).toContain('"timetable_entry" as dependent_entry');
-    expect(auditAtRequestCount).toBe(3);
+    expect(statements[3].query).toContain('insert into "audit_event"');
+    expect(statements[3].query).toContain('not exists (select 1 from "faculty_subject"');
   });
 });

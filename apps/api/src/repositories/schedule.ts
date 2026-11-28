@@ -1,10 +1,11 @@
 // Repository layer: class timetable entries and examination entries.
 
-import { and, asc, eq, ne, sql, type SQL } from 'drizzle-orm';
+import { and, asc, eq, ne, sql, type Column, type SQL } from 'drizzle-orm';
 import { timetableEntry, examEntry, course, subject, faculty, subjectOffering, facultySubject } from '@campusos/db';
 import type { Database } from '../db/client';
 import { runAtomicBatch, type AtomicStatement } from '../db/batch';
-import { facultySubjectLockStatement, offeringLockStatement } from '../db/offeringLock';
+import { auditInsertStatement, type AuditInput } from '../lib/audit';
+import { facultySubjectLockStatement, globalLockStatement, offeringLockStatement } from '../db/offeringLock';
 import { type ListQuery, offsetFor } from '../lib/pagination';
 
 export type TimetableRow = typeof timetableEntry.$inferSelect;
@@ -192,6 +193,7 @@ function timetableCandidateColumns(patch: TimetableAtomicPatch) {
     coalesce(${nullableCast(patch.startTime, 'time')}, target."start_time") as "start_time",
     coalesce(${nullableCast(patch.endTime, 'time')}, target."end_time") as "end_time",
     coalesce(${nullableCast(patch.room, 'text')}, target."room") as "room",
+    coalesce(${nullableCast(patch.academicTerm, 'text')}, target."academic_term") as "academic_term",
     coalesce(${nullableCast(patch.section ?? null, 'text')}, target."section") as "section"
   `;
 }
@@ -213,7 +215,7 @@ function timetableCandidateRef(alias: SQL) {
 }
 
 export function timetableLockStatement(db: Database): AtomicStatement {
-  return db.execute(sql`select pg_advisory_xact_lock(${TIMETABLE_LOCK_KEY})`);
+  return globalLockStatement(db, TIMETABLE_LOCK_KEY);
 }
 
 export function timetableInsertStatement(db: Database, values: TimetableAtomicInsert): AtomicStatement {
@@ -290,7 +292,12 @@ export function timetableDeleteStatement(db: Database, id: string): AtomicStatem
   `);
 }
 
-async function runTimetableWrite(db: Database, write: AtomicStatement, readBackId?: string): Promise<TimetableRow | null> {
+async function runTimetableWrite(
+  db: Database,
+  write: AtomicStatement,
+  readBackId?: string,
+  auditStatement?: AtomicStatement
+): Promise<TimetableRow | null> {
   const statements: AtomicStatement[] = [
     offeringLockStatement(db),
     facultySubjectLockStatement(db),
@@ -300,31 +307,47 @@ async function runTimetableWrite(db: Database, write: AtomicStatement, readBackI
   if (readBackId) {
     statements.push(db.select().from(timetableEntry).where(eq(timetableEntry.id, readBackId)).limit(1));
   }
+  if (auditStatement) statements.push(auditStatement);
   const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement, ...AtomicStatement[]]);
   if (rowsFrom(results[3]).length === 0) return null;
   if (!readBackId) return null;
   return (rowsFrom(results[4])[0] as TimetableRow | undefined) ?? null;
 }
 
-export async function createTimetableEntryAtomically(db: Database, values: TimetableAtomicInsert) {
-  return runTimetableWrite(db, timetableInsertStatement(db, values), values.id);
+export async function createTimetableEntryAtomically(
+  db: Database,
+  values: TimetableAtomicInsert,
+  audit?: AuditInput
+) {
+  const auditStatement = audit
+    ? auditInsertStatement(db, audit, sql`exists (select 1 from ${timetableEntry} where ${timetableEntry.id} = ${cast(values.id, 'uuid')} and ${timetableEntry}."xmin" = pg_current_xact_id()::xid)`)
+    : undefined;
+  return runTimetableWrite(db, timetableInsertStatement(db, values), values.id, auditStatement);
 }
 
 export async function updateTimetableEntryAtomically(
   db: Database,
   id: string,
-  patch: TimetableAtomicPatch
+  patch: TimetableAtomicPatch,
+  audit?: AuditInput
 ) {
-  return runTimetableWrite(db, timetableUpdateStatement(db, id, patch), id);
+  const auditStatement = audit
+    ? auditInsertStatement(db, audit, sql`exists (select 1 from ${timetableEntry} where ${timetableEntry.id} = ${cast(id, 'uuid')} and ${timetableEntry}."xmin" = pg_current_xact_id()::xid ${timetableStateGuard(patch)})`)
+    : undefined;
+  return runTimetableWrite(db, timetableUpdateStatement(db, id, patch), id, auditStatement);
 }
 
-export async function deleteTimetableEntryAtomically(db: Database, id: string) {
-  const results = await runAtomicBatch(db, [
+export async function deleteTimetableEntryAtomically(db: Database, id: string, audit?: AuditInput) {
+  const statements: AtomicStatement[] = [
     offeringLockStatement(db),
     facultySubjectLockStatement(db),
     timetableLockStatement(db),
     timetableDeleteStatement(db, id),
-  ] as [AtomicStatement, AtomicStatement, AtomicStatement, AtomicStatement]);
+  ];
+  if (audit) {
+    statements.push(auditInsertStatement(db, audit, sql`not exists (select 1 from ${timetableEntry} where ${timetableEntry.id} = ${cast(id, 'uuid')})`));
+  }
+  const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement, ...AtomicStatement[]]);
   return rowsFrom(results[3]).length > 0;
 }
 
@@ -450,8 +473,43 @@ function rowsFrom(result: unknown): unknown[] {
   return Array.isArray(rows) ? rows : [];
 }
 
+function auditColumnGuard(column: Column, value: unknown, type: string): SQL {
+  if (value === undefined) return sql.empty();
+  if (value === null) return sql`and ${column} is null`;
+  return sql`and ${column} = ${cast(value, type)}`;
+}
+
+function timetableStateGuard(patch: TimetableAtomicPatch): SQL {
+  return sql`
+    ${auditColumnGuard(timetableEntry.courseId, patch.courseId, 'uuid')}
+    ${auditColumnGuard(timetableEntry.semester, patch.semester, 'integer')}
+    ${auditColumnGuard(timetableEntry.subjectId, patch.subjectId, 'uuid')}
+    ${auditColumnGuard(timetableEntry.facultyId, patch.facultyId, 'uuid')}
+    ${auditColumnGuard(timetableEntry.weekday, patch.weekday, 'weekday')}
+    ${auditColumnGuard(timetableEntry.startTime, patch.startTime, 'time')}
+    ${auditColumnGuard(timetableEntry.endTime, patch.endTime, 'time')}
+    ${auditColumnGuard(timetableEntry.room, patch.room, 'text')}
+    ${auditColumnGuard(timetableEntry.academicTerm, patch.academicTerm, 'text')}
+    ${auditColumnGuard(timetableEntry.section, patch.section, 'text')}
+  `;
+}
+
+function examStateGuard(patch: ExamAtomicPatch): SQL {
+  return sql`
+    ${auditColumnGuard(examEntry.courseId, patch.courseId, 'uuid')}
+    ${auditColumnGuard(examEntry.semester, patch.semester, 'integer')}
+    ${auditColumnGuard(examEntry.subjectId, patch.subjectId, 'uuid')}
+    ${auditColumnGuard(examEntry.examDate, patch.examDate, 'date')}
+    ${auditColumnGuard(examEntry.startTime, patch.startTime, 'time')}
+    ${auditColumnGuard(examEntry.endTime, patch.endTime, 'time')}
+    ${auditColumnGuard(examEntry.venue, patch.venue, 'text')}
+    ${auditColumnGuard(examEntry.academicTerm, patch.academicTerm, 'text')}
+    ${auditColumnGuard(examEntry.publicationState, patch.publicationState, 'publication_state')}
+  `;
+}
+
 export function examLifecycleLockStatement(db: Database): AtomicStatement {
-  return db.execute(sql`select pg_advisory_xact_lock(${EXAM_LIFECYCLE_LOCK_KEY})`);
+  return globalLockStatement(db, EXAM_LIFECYCLE_LOCK_KEY);
 }
 
 export function examInsertStatement(db: Database, values: ExamAtomicInsert): AtomicStatement {
@@ -552,43 +610,75 @@ export function examDeleteStatement(db: Database, id: string): AtomicStatement {
   `);
 }
 
-async function runExamWrite(db: Database, write: AtomicStatement, readBackId?: string): Promise<ExamEntryRow | null> {
+async function runExamWrite(
+  db: Database,
+  write: AtomicStatement,
+  readBackId?: string,
+  auditStatement?: AtomicStatement
+): Promise<ExamEntryRow | null> {
   const statements: AtomicStatement[] = [offeringLockStatement(db), examLifecycleLockStatement(db), write];
   if (readBackId) {
     statements.push(db.select().from(examEntry).where(eq(examEntry.id, readBackId)).limit(1));
   }
+  if (auditStatement) statements.push(auditStatement);
   const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement, ...AtomicStatement[]]);
   if (rowsFrom(results[2]).length === 0) return null;
   if (!readBackId) return null;
   return (rowsFrom(results[3])[0] as ExamEntryRow | undefined) ?? null;
 }
 
-export async function createExamEntryAtomically(db: Database, values: ExamAtomicInsert) {
-  return runExamWrite(db, examInsertStatement(db, values), values.id);
+export async function createExamEntryAtomically(
+  db: Database,
+  values: ExamAtomicInsert,
+  audit?: AuditInput
+) {
+  const auditStatement = audit
+    ? auditInsertStatement(db, audit, sql`exists (select 1 from ${examEntry} where ${examEntry.id} = ${cast(values.id, 'uuid')} and ${examEntry}."xmin" = pg_current_xact_id()::xid)`)
+    : undefined;
+  return runExamWrite(db, examInsertStatement(db, values), values.id, auditStatement);
 }
 
 export async function updateExamEntryAtomically(
   db: Database,
   id: string,
-  patch: ExamAtomicPatch
+  patch: ExamAtomicPatch,
+  audit?: AuditInput
 ) {
-  return runExamWrite(db, examUpdateStatement(db, id, patch), id);
+  const auditStatement = audit
+    ? auditInsertStatement(db, audit, sql`exists (select 1 from ${examEntry} where ${examEntry.id} = ${cast(id, 'uuid')} and ${examEntry}."xmin" = pg_current_xact_id()::xid ${examStateGuard(patch)})`)
+    : undefined;
+  return runExamWrite(db, examUpdateStatement(db, id, patch), id, auditStatement);
 }
 
 export async function publishExamEntryAtomically(
   db: Database,
   id: string,
-  state: 'draft' | 'published' | 'archived'
+  state: 'draft' | 'published' | 'archived',
+  audit?: AuditInput
 ) {
-  return runExamWrite(db, examPublicationStatement(db, id, state), id);
+  const auditStatement = audit
+    ? auditInsertStatement(db, audit, sql`
+        exists (
+          select 1 from ${examEntry}
+          where ${examEntry.id} = ${cast(id, 'uuid')}
+            and ${examEntry}."xmin" = pg_current_xact_id()::xid
+            and ${examEntry.publicationState} = ${cast(state, 'publication_state')}
+        )
+      `)
+    : undefined;
+  return runExamWrite(db, examPublicationStatement(db, id, state), id, auditStatement);
 }
 
-export async function deleteExamEntryAtomically(db: Database, id: string) {
-  const results = await runAtomicBatch(db, [
+export async function deleteExamEntryAtomically(db: Database, id: string, audit?: AuditInput) {
+  const statements: AtomicStatement[] = [
     offeringLockStatement(db),
     examLifecycleLockStatement(db),
     examDeleteStatement(db, id),
-  ] as [AtomicStatement, AtomicStatement, AtomicStatement]);
+  ];
+  if (audit) {
+    statements.push(auditInsertStatement(db, audit, sql`not exists (select 1 from ${examEntry} where ${examEntry.id} = ${cast(id, 'uuid')})`));
+  }
+  const results = await runAtomicBatch(db, statements as [AtomicStatement, AtomicStatement, ...AtomicStatement[]]);
   return rowsFrom(results[2]).length > 0;
 }
 

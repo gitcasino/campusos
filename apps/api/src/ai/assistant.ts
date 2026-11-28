@@ -18,7 +18,6 @@ import {
   faculty,
   feeRecord,
   result,
-  circular,
   note,
   submission,
   assignment,
@@ -28,8 +27,10 @@ import {
   course,
 } from '@campusos/db';
 import type { Database } from '../db/client';
+import { AI_PROVIDER_TIMEOUT_MS, AiProviderTimeoutError } from '../lib/timeouts';
 import { facultyIdForUser, studentIdForUser } from '../lib/scope';
 import { subjectIdsForFaculty } from '../repositories/academic';
+import { listPublishedCircularFeeds } from '../repositories/ops';
 import { logWarn } from '../lib/log';
 
 export type Role = 'admin' | 'faculty' | 'student';
@@ -79,6 +80,7 @@ export interface AssistantContext {
   question: string;
   requestId: string;
   history?: ChatMessage[];
+  signal?: AbortSignal;
 }
 
 interface ToolResult {
@@ -313,12 +315,7 @@ const tools: ToolDef[] = [
     description: 'List currently valid published circulars and recent study notes visible to you.',
     args: 'none',
     run: async (ctx) => {
-      const circulars = await ctx.db
-        .select({ kind: sql<string>`'circular'`, title: circular.title, publishedAt: circular.publishedAt, expiresAt: circular.expiresAt })
-        .from(circular)
-        .where(and(eq(circular.state, 'published'), sql`(${circular.expiresAt} is null or ${circular.expiresAt} > now())`))
-        .orderBy(desc(circular.publishedAt))
-        .limit(6);
+      const circulars = await listPublishedCircularFeeds(ctx.db);
 
       let notes: Array<Record<string, unknown>> = [];
       if (ctx.user.role === 'student') {
@@ -718,7 +715,20 @@ async function openRouterMessage(
   options: { tools?: unknown[]; temperature?: number; maxTokens?: number } = {}
 ): Promise<{ content: string | null; toolCalls: AssistantToolCall[] }> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 20000);
+  let providerTimedOut = false;
+  const timeout = setTimeout(() => {
+    providerTimedOut = true;
+    controller.abort(new AiProviderTimeoutError());
+  }, AI_PROVIDER_TIMEOUT_MS);
+  const requestSignal = ctx.signal;
+  const relayAbort = () => controller.abort(new AiProviderTimeoutError());
+  if (requestSignal) {
+    if (requestSignal.aborted) {
+      relayAbort();
+    } else {
+      requestSignal.addEventListener('abort', relayAbort, { once: true });
+    }
+  }
   try {
     const payload: Record<string, unknown> = {
       model: ctx.model,
@@ -749,8 +759,12 @@ async function openRouterMessage(
     const raw = data.choices?.[0]?.message;
     if (!raw) throw new Error('Empty OpenRouter response');
     return { content: normalizeContent(raw.content), toolCalls: normalizeToolCalls(raw.tool_calls) };
+  } catch (err) {
+    if (providerTimedOut || requestSignal?.aborted) throw new AiProviderTimeoutError();
+    throw err;
   } finally {
     clearTimeout(timeout);
+    if (requestSignal) requestSignal.removeEventListener('abort', relayAbort);
   }
 }
 
@@ -769,6 +783,12 @@ function providerError(ctx: AssistantContext, err: unknown): Outcome {
   const detail = err instanceof Error ? err.message : 'unknown error';
   const providerStatus = err instanceof ProviderHttpError ? err.status : undefined;
   const rateLimited = providerStatus === 429;
+  const timedOut = err instanceof AiProviderTimeoutError;
+  const code = timedOut
+    ? 'AI_PROVIDER_TIMEOUT'
+    : rateLimited
+      ? 'AI_PROVIDER_RATE_LIMITED'
+      : 'AI_PROVIDER_ERROR';
 
   // Provider, parser and network details stay server-side. Clients only see a
   // stable code/message so upstream internals can never leak.
@@ -776,13 +796,22 @@ function providerError(ctx: AssistantContext, err: unknown): Outcome {
     requestId: ctx.requestId,
     providerStatus,
     detail,
-    code: rateLimited ? 'AI_PROVIDER_RATE_LIMITED' : 'AI_PROVIDER_ERROR',
+    code,
   });
+
+  if (timedOut) {
+    return {
+      ok: false,
+      code,
+      message:
+        'The AI provider took too long to respond. Please try again. Core CampusOS features are unaffected.',
+    };
+  }
 
   if (rateLimited) {
     return {
       ok: false,
-      code: 'AI_PROVIDER_RATE_LIMITED',
+      code,
       message:
         'The AI provider is temporarily rate limited. Please try again later. Core CampusOS features are unaffected.',
     };
@@ -790,7 +819,7 @@ function providerError(ctx: AssistantContext, err: unknown): Outcome {
 
   return {
     ok: false,
-    code: 'AI_PROVIDER_ERROR',
+    code,
     message:
       'The AI assistant is unavailable right now. Core CampusOS features are unaffected.',
   };

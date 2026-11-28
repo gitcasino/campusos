@@ -2,12 +2,15 @@
 // Extracts and validates session from request cookies/headers
 
 import { createMiddleware } from 'hono/factory';
-import type { Auth, Session, User } from './config';
+import type { Auth, Session, SessionResolution, User } from './config';
+import { writeBestEffortAudit } from '../lib/audit';
+import { logWarn } from '../lib/log';
 import type { Database } from '../db/client';
 
 type AuthVariables = {
   user?: User;
   session?: Session;
+  sessionResolution?: SessionResolution;
   requestId: string;
   db?: Database;
 };
@@ -26,9 +29,13 @@ export const forwardAuthCookies = (c: HeaderWriter, headers: Headers) => {
 
 export const authMiddleware = (auth: Auth) =>
   createMiddleware<{ Variables: AuthVariables }>(async (c, next) => {
-    const sessionData = await auth.api.getSession({
-      headers: c.req.raw.headers,
-    });
+    const resolved = c.get('sessionResolution');
+    const sessionData =
+      resolved !== undefined
+        ? resolved?.response
+        : await auth.api.getSession({
+            headers: c.req.raw.headers,
+          });
 
     if (sessionData?.session && sessionData?.user) {
       c.set('user', sessionData.user);
@@ -43,6 +50,10 @@ export const requireAuth = createMiddleware<{ Variables: AuthVariables }>(async 
   const session = c.get('session');
 
   if (!user || !session) {
+    logWarn('auth.request_denied', {
+      requestId: c.get('requestId'),
+      reason: 'unauthenticated',
+    });
     return c.json(
       {
         error: {
@@ -57,6 +68,10 @@ export const requireAuth = createMiddleware<{ Variables: AuthVariables }>(async 
 
   const db = c.get('db');
   if (!db) {
+    logWarn('auth.request_denied', {
+      requestId: c.get('requestId'),
+      reason: 'auth_unavailable',
+    });
     return c.json(
       {
         error: {
@@ -72,6 +87,10 @@ export const requireAuth = createMiddleware<{ Variables: AuthVariables }>(async 
   try {
     const { isUserDisabled } = await import('../repositories/accounts');
     if (await isUserDisabled(db, user.id)) {
+      logWarn('auth.request_denied', {
+        requestId: c.get('requestId'),
+        reason: 'account_disabled',
+      });
       return c.json(
         {
           error: {
@@ -84,6 +103,10 @@ export const requireAuth = createMiddleware<{ Variables: AuthVariables }>(async 
       );
     }
   } catch {
+    logWarn('auth.request_denied', {
+      requestId: c.get('requestId'),
+      reason: 'disabled_check_failed',
+    });
     return c.json(
       {
         error: {
@@ -104,6 +127,10 @@ export const requireRole = (...roles: Array<'admin' | 'faculty' | 'student'>) =>
     const user = c.get('user');
 
     if (!user) {
+      logWarn('auth.request_denied', {
+        requestId: c.get('requestId'),
+        reason: 'unauthenticated',
+      });
       return c.json(
         {
           error: {
@@ -117,6 +144,16 @@ export const requireRole = (...roles: Array<'admin' | 'faculty' | 'student'>) =>
     }
 
     if (!roles.includes(user.role as 'admin' | 'faculty' | 'student')) {
+      await writeBestEffortAudit(c.get('db'), {
+        actorUserId: user.id,
+        action: 'auth.access_denied',
+        resourceType: 'user',
+        resourceId: user.id,
+        requestId: c.get('requestId'),
+        role: user.role,
+        outcome: 'denied',
+        metadata: { reason: 'insufficient_permissions' },
+      });
       return c.json(
         {
           error: {

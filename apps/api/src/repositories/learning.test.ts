@@ -6,17 +6,21 @@
 
 import { describe, expect, it } from 'vitest';
 import { assignment, note, result, submission } from '@campusos/db';
+import { ADVISORY_GLOBAL_NAMESPACE, ADVISORY_RESOURCE_NAMESPACE, advisoryKey, OFFERING_LOCK_KEY } from '../db/offeringLock';
+import { auditFromContext, prepareAuditEvent } from '../lib/audit';
 import type { ListQuery } from '../lib/pagination';
 import {
   archiveAssignmentAtomically,
   archiveNoteAtomically,
   archiveResultAtomically,
   createAssignmentAtomically,
+  createResultAtomically,
   createNoteAtomically,
   countSubmissionsForAssignment,
   deleteAssignmentAtomically,
   deleteNoteAtomically,
   deleteResult,
+  deleteResultAtomically,
   findResultByBusinessKey,
   getAssignmentById,
   getNoteById,
@@ -35,6 +39,7 @@ import {
   updateNote,
   updateNoteAtomically,
   updateResult,
+  updateResultAtomically,
   updateSubmission,
   upsertSubmission,
 } from './learning';
@@ -305,8 +310,8 @@ describe('archiveResultAtomically', () => {
 
     expect(row?.publicationState).toBe('archived');
     expect(queries).toHaveLength(4);
-    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
-    expect(queries[1].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[0].params).toEqual([ADVISORY_GLOBAL_NAMESPACE, OFFERING_LOCK_KEY]);
+    expect(queries[1].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, advisoryKey('result-id', 'r1')]);
     expect(queries[2].sql).toContain('update "result" as target');
     expect(queries[2].sql).toContain('"publication_state" = \'archived\'');
   });
@@ -341,12 +346,12 @@ describe('listNotes', () => {
     expect(queries[0].params).toEqual(['%hw%', 's1', 's2', 3, 'published', 20]);
   });
 
-  it('counts with only the course join while rows join three tables', async () => {
+  it('counts without joins while the row query joins three tables', async () => {
     const { db, queries } = createRecordingDb([[joinedRow()], [countRow(4)]]);
     await listNotes(db, page1, { subjectId: 's1' });
     expect(queries[0].sql.match(/inner join/g)).toHaveLength(3);
-    expect(queries[1].sql).toContain('select count(*) from "note" inner join "course" on "course"."id" = "note"."course_id"');
-    expect(queries[1].sql.match(/inner join/g)).toHaveLength(1);
+    expect(queries[1].sql).toContain('select count(*) from "note" where');
+    expect(queries[1].sql).not.toContain('inner join');
     expect(queries[1].params).toEqual(['s1']);
   });
 
@@ -357,7 +362,8 @@ describe('listNotes', () => {
     expect(queries).toHaveLength(2);
     expect(queries[0].sql.match(/inner join/g)).toHaveLength(3);
     expect(queries[0].params).toEqual(['none', 20]);
-    expect(queries[1].sql).toContain('select count(*) from "note" inner join "course" on "course"."id" = "note"."course_id"');
+    expect(queries[1].sql).toContain('select count(*) from "note" where');
+    expect(queries[1].sql).not.toContain('inner join');
     expect(queries[1].params).toEqual(['none']);
   });
 });
@@ -410,8 +416,8 @@ describe('insertNote', () => {
 });
 
 describe('createNoteAtomically', () => {
-  it('takes the offering lock and inserts only when the offering exists', async () => {
-    const { db, queries } = createRecordingDb([[], [], [oneRow('n1')], [noteRow()]]);
+  it('takes the offering lock before sorted offering and row locks and inserts only when the offering exists', async () => {
+    const { db, queries } = createRecordingDb([[], [], [], [oneRow('n1')], [noteRow()]]);
 
     const row = await createNoteAtomically(db, {
       id: 'n1',
@@ -425,16 +431,18 @@ describe('createNoteAtomically', () => {
     });
 
     expect(row).toMatchObject({ id: 'n1' });
-    expect(queries).toHaveLength(4);
-    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
-    expect(queries[1].sql).toContain('pg_advisory_xact_lock');
-    expect(queries[2].sql).toContain('insert into "note"');
-    expect(queries[2].sql).toContain('"subject_offering" as offering');
-    expect(queries[3].sql).toContain('from "note" where "note"."id" = $1 limit $2');
+    expect(queries).toHaveLength(5);
+    expect(queries[0].params).toEqual([ADVISORY_GLOBAL_NAMESPACE, OFFERING_LOCK_KEY]);
+    const narrowKeys = [advisoryKey('note', 'c1', 's1', '3'), advisoryKey('note-id', 'n1')].sort((a, b) => a - b);
+    expect(queries[1].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, narrowKeys[0]]);
+    expect(queries[2].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, narrowKeys[1]]);
+    expect(queries[3].sql).toContain('insert into "note"');
+    expect(queries[3].sql).toContain('"subject_offering" as offering');
+    expect(queries[4].sql).toContain('from "note" where "note"."id" = $1 limit $2');
   });
 
   it('returns null when the guarded insert matches no offering', async () => {
-    const { db, queries } = createRecordingDb([[], [], [], [noteRow()]]);
+    const { db, queries } = createRecordingDb([[], [], [], [], [noteRow()]]);
 
     await expect(
       createNoteAtomically(db, {
@@ -448,7 +456,7 @@ describe('createNoteAtomically', () => {
         publicationState: 'published',
       })
     ).resolves.toBeNull();
-    expect(queries).toHaveLength(4);
+    expect(queries).toHaveLength(5);
   });
 });
 
@@ -476,8 +484,8 @@ describe('updateNote', () => {
 });
 
 describe('updateNoteAtomically', () => {
-  it('updates all note fields under the offering lock', async () => {
-    const { db, queries } = createRecordingDb([[], [], [oneRow('n1')], [noteRow({ title: 'New title' })]]);
+  it('updates all note fields under the offering lock and sorted narrow locks', async () => {
+    const { db, queries } = createRecordingDb([[], [], [], [oneRow('n1')], [noteRow({ title: 'New title' })]]);
 
     const row = await updateNoteAtomically(db, 'n1', {
       title: 'New title',
@@ -489,13 +497,15 @@ describe('updateNoteAtomically', () => {
     });
 
     expect(row?.title).toBe('New title');
-    expect(queries).toHaveLength(4);
-    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
-    expect(queries[1].sql).toContain('pg_advisory_xact_lock');
-    expect(queries[2].sql).toContain('update "note" as target');
-    expect(queries[2].sql).toContain('"subject_offering" as offering');
-    expect(queries[2].sql).toContain('"updated_at" = now()');
-    expect(queries[3].sql).toContain('from "note" where "note"."id" = $1 limit $2');
+    expect(queries).toHaveLength(5);
+    expect(queries[0].params).toEqual([ADVISORY_GLOBAL_NAMESPACE, OFFERING_LOCK_KEY]);
+    const narrowKeys = [advisoryKey('note', 'c1', 's1', '3'), advisoryKey('note-id', 'n1')].sort((a, b) => a - b);
+    expect(queries[1].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, narrowKeys[0]]);
+    expect(queries[2].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, narrowKeys[1]]);
+    expect(queries[3].sql).toContain('update "note" as target');
+    expect(queries[3].sql).toContain('"subject_offering" as offering');
+    expect(queries[3].sql).toContain('"updated_at" = now()');
+    expect(queries[4].sql).toContain('from "note" where "note"."id" = $1 limit $2');
   });
 });
 
@@ -512,8 +522,8 @@ describe('deleteNoteAtomically', () => {
 
     expect(row).toMatchObject({ id: 'n1' });
     expect(queries).toHaveLength(4);
-    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
-    expect(queries[1].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[0].params).toEqual([ADVISORY_GLOBAL_NAMESPACE, OFFERING_LOCK_KEY]);
+    expect(queries[1].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, advisoryKey('note-id', 'n1')]);
     expect(queries[2].sql).toContain('delete from "note" as target');
     expect(queries[2].sql).toContain('"publication_state" = \'draft\'');
   });
@@ -631,8 +641,8 @@ describe('insertAssignment', () => {
 });
 
 describe('createAssignmentAtomically', () => {
-  it('takes the offering lock and inserts only when the offering exists', async () => {
-    const { db, queries } = createRecordingDb([[], [], [oneRow('a1')], [assignmentRow()]]);
+  it('takes the offering lock before sorted offering and row locks and inserts only when the offering exists', async () => {
+    const { db, queries } = createRecordingDb([[], [], [], [oneRow('a1')], [assignmentRow()]]);
 
     const row = await createAssignmentAtomically(db, {
       id: 'a1',
@@ -649,12 +659,14 @@ describe('createAssignmentAtomically', () => {
     });
 
     expect(row).toMatchObject({ id: 'a1' });
-    expect(queries).toHaveLength(4);
-    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
-    expect(queries[1].sql).toContain('pg_advisory_xact_lock');
-    expect(queries[2].sql).toContain('insert into "assignment"');
-    expect(queries[2].sql).toContain('"subject_offering" as offering');
-    expect(queries[3].sql).toContain('from "assignment" where "assignment"."id" = $1 limit $2');
+    expect(queries).toHaveLength(5);
+    expect(queries[0].params).toEqual([ADVISORY_GLOBAL_NAMESPACE, OFFERING_LOCK_KEY]);
+    const narrowKeys = [advisoryKey('assignment', 'c1', 's1', '3'), advisoryKey('assignment-id', 'a1')].sort((a, b) => a - b);
+    expect(queries[1].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, narrowKeys[0]]);
+    expect(queries[2].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, narrowKeys[1]]);
+    expect(queries[3].sql).toContain('insert into "assignment"');
+    expect(queries[3].sql).toContain('"subject_offering" as offering');
+    expect(queries[4].sql).toContain('from "assignment" where "assignment"."id" = $1 limit $2');
   });
 });
 
@@ -681,8 +693,9 @@ describe('updateAssignment', () => {
 });
 
 describe('updateAssignmentAtomically', () => {
-  it('updates all assignment fields under the offering lock', async () => {
+  it('updates all assignment fields under the offering lock and sorted narrow locks', async () => {
     const { db, queries } = createRecordingDb([
+      [],
       [],
       [],
       [oneRow('a1')],
@@ -702,13 +715,15 @@ describe('updateAssignmentAtomically', () => {
     });
 
     expect(row?.title).toBe('HW 1 (revised)');
-    expect(queries).toHaveLength(4);
-    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
-    expect(queries[1].sql).toContain('pg_advisory_xact_lock');
-    expect(queries[2].sql).toContain('update "assignment" as target');
-    expect(queries[2].sql).toContain('"subject_offering" as offering');
-    expect(queries[2].sql).toContain('"updated_at" = now()');
-    expect(queries[3].sql).toContain('from "assignment" where "assignment"."id" = $1 limit $2');
+    expect(queries).toHaveLength(5);
+    expect(queries[0].params).toEqual([ADVISORY_GLOBAL_NAMESPACE, OFFERING_LOCK_KEY]);
+    const narrowKeys = [advisoryKey('assignment', 'c1', 's1', '3'), advisoryKey('assignment-id', 'a1')].sort((a, b) => a - b);
+    expect(queries[1].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, narrowKeys[0]]);
+    expect(queries[2].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, narrowKeys[1]]);
+    expect(queries[3].sql).toContain('update "assignment" as target');
+    expect(queries[3].sql).toContain('"subject_offering" as offering');
+    expect(queries[3].sql).toContain('"updated_at" = now()');
+    expect(queries[4].sql).toContain('from "assignment" where "assignment"."id" = $1 limit $2');
   });
 });
 
@@ -735,8 +750,8 @@ describe('deleteAssignmentAtomically', () => {
 
     expect(row).toMatchObject({ id: 'a1' });
     expect(queries).toHaveLength(4);
-    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
-    expect(queries[1].sql).toContain('pg_advisory_xact_lock');
+    expect(queries[0].params).toEqual([ADVISORY_GLOBAL_NAMESPACE, OFFERING_LOCK_KEY]);
+    expect(queries[1].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, advisoryKey('assignment-id', 'a1')]);
     expect(queries[2].sql).toContain('delete from "assignment" as target');
     expect(queries[2].sql).toContain('"publication_state" = \'draft\'');
     expect(queries[2].sql).toContain('not exists (select 1 from "submission"');
@@ -843,9 +858,10 @@ describe('getSubmissionForStudent', () => {
 });
 
 describe('upsertSubmission', () => {
-  it('guards the upsert with the assignment lock and a published-assignment check', async () => {
+  it('guards the upsert with sorted assignment and submission locks and a published-assignment check', async () => {
     const submittedAt = new Date('2026-01-14T00:00:00.000Z');
     const { db, queries } = createRecordingDb([
+      [],
       [],
       [['a1', 'st1']],
       [submissionRow({ submittedAt })],
@@ -859,44 +875,168 @@ describe('upsertSubmission', () => {
       status: 'submitted',
     });
     expect(row).toMatchObject({ id: 'sub1', status: 'submitted' });
-    const sqlText = queries[1].sql;
+    const narrowKeys = [advisoryKey('assignment-id', 'a1'), advisoryKey('submission', 'a1', 'st1')].sort((a, b) => a - b);
+    expect(queries[0].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, narrowKeys[0]]);
+    expect(queries[1].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, narrowKeys[1]]);
+    const sqlText = queries[2].sql;
     expect(sqlText).toContain('insert into "submission"');
     expect(sqlText).toContain('"assignment" as target');
     expect(sqlText).toContain('"publication_state" = \'published\'');
     expect(sqlText).toContain('on conflict ("assignment_id", "student_id") do update');
+    expect(sqlText).toContain('"status" in (');
     expect(sqlText).toContain('returning "assignment_id", "student_id"');
-    expect(queries).toHaveLength(3);
+    expect(queries).toHaveLength(4);
     expect(queries[0].sql).toContain('pg_advisory_xact_lock');
   });
 
+  it('appends a business-key xmin-guarded audit statement to the same batch', async () => {
+    const audit = auditFromContext(
+      { actorUserId: 'u1', requestId: 'req-1', role: 'student' },
+      { action: 'submission.created', resourceType: 'submission', resourceId: 'sub1', outcome: 'success' }
+    );
+    const { db, queries } = createRecordingDb([
+      [],
+      [],
+      [['a1', 'st1']],
+      [submissionRow()],
+      [],
+    ]);
+
+    await expect(upsertSubmission(db, {
+      id: 'sub1',
+      assignmentId: 'a1',
+      studentId: 'st1',
+      content: 'my work',
+      submittedAt: new Date('2026-01-14T00:00:00.000Z'),
+      status: 'submitted',
+    }, audit)).resolves.toMatchObject({ id: 'sub1' });
+
+    expect(queries).toHaveLength(5);
+    expect(queries[4].sql).toContain('insert into "audit_event"');
+    expect(queries[4].sql).toMatch(/exists \(\s*select 1 from "submission"\s+where "submission"\."assignment_id" =/);
+    expect(queries[4].sql).toContain('"submission"."student_id" =');
+    expect(queries[4].sql).toContain('"submission"."xmin" = pg_current_xact_id()::xid');
+    expect(queries[4].params[0]).toBe(prepareAuditEvent(audit).id);
+  });
+
   it('returns null when the assignment is unavailable', async () => {
-    const { db, queries } = createRecordingDb([[], [], [submissionRow()]]);
+    const { db, queries } = createRecordingDb([[], [], [], [submissionRow()]]);
 
     await expect(
       upsertSubmission(db, { assignmentId: 'a1', studentId: 'st1', status: 'not_submitted' })
     ).resolves.toBeNull();
-    expect(queries).toHaveLength(3);
+    expect(queries).toHaveLength(4);
   });
 });
 
 describe('updateSubmission', () => {
-  it('updates under the assignment lock and returns the row', async () => {
+  it('updates under the same submission-scoped keys as an upsert and returns the row', async () => {
     const { db, queries } = createRecordingDb([
+      [oneRow('a1', 'st1')],
+      [],
       [],
       [submissionRow({ status: 'graded', marks: '9.00', feedback: 'good' })],
       [submissionRow({ status: 'graded', marks: '9.00', feedback: 'good' })],
     ]);
     const row = await updateSubmission(db, 'sub1', { status: 'graded', marks: '9.00', feedback: 'good' });
     expect(row).toMatchObject({ status: 'graded', marks: '9.00' });
-    expect(queries).toHaveLength(3);
-    expect(queries[0].sql).toContain('pg_advisory_xact_lock');
-    expect(queries[1].sql).toContain('update "submission" set');
-    expect(queries[1].sql).toContain('exists (select 1 from "assignment"');
+    expect(queries).toHaveLength(5);
+    expect(queries[0].sql).toContain('from "submission" where "submission"."id" = $1 limit $2');
+    const narrowKeys = [advisoryKey('assignment-id', 'a1'), advisoryKey('submission', 'a1', 'st1')].sort((a, b) => a - b);
+    expect(queries[1].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, narrowKeys[0]]);
+    expect(queries[2].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, narrowKeys[1]]);
+    expect(queries[3].sql).toContain('update "submission" set');
+    expect(queries[3].sql).toContain('exists (select 1 from "assignment"');
   });
 
   it('returns null when the update matches no submission', async () => {
-    const { db, queries } = createRecordingDb([[], [], []]);
+    const { db, queries } = createRecordingDb([[], [], [], []]);
     await expect(updateSubmission(db, 'missing', { status: 'late' })).resolves.toBeNull();
-    expect(queries).toHaveLength(3);
+    expect(queries).toHaveLength(4);
+    expect(queries[1].params).toEqual([ADVISORY_RESOURCE_NAMESPACE, advisoryKey('submission-id', 'missing')]);
+  });
+});
+
+describe('audited atomic learning writes', () => {
+  const audit = auditFromContext(
+    { actorUserId: 'u1', requestId: 'req-1', role: 'admin' },
+    { action: 'result.created', resourceType: 'result', resourceId: 'r1', outcome: 'success' }
+  );
+  const values = {
+    id: 'r1',
+    studentId: 'st1',
+    subjectId: 's1',
+    academicTerm: '2026S',
+    assessmentType: 'exam' as const,
+    marksObtained: '85.50',
+    maxMarks: '100.00',
+    grade: 'A',
+    publicationState: 'draft' as const,
+  };
+
+  it('appends a deterministic guarded audit statement after the result read-back', async () => {
+    const { db, queries } = createRecordingDb([[], [], [oneRow('r1')], [resultRow()], []]);
+
+    await expect(createResultAtomically(db, values, audit)).resolves.toMatchObject({ id: 'r1' });
+
+    expect(queries).toHaveLength(5);
+    expect(queries[4].sql).toContain('insert into "audit_event"');
+    expect(queries[4].sql).toContain('exists (select 1 from "result" where "result"."id"');
+    expect(queries[4].params[0]).toBe(prepareAuditEvent(audit).id);
+  });
+
+  it('propagates a failing audit statement from the same batch', async () => {
+    const { db, queries } = createRecordingDb([
+      [],
+      [],
+      [oneRow('r1')],
+      [resultRow()],
+      new Error('audit down'),
+    ]);
+
+    await expect(createResultAtomically(db, values, audit)).rejects.toThrow('audit down');
+    expect(queries).toHaveLength(5);
+  });
+
+  it('guards the audit statement when the business write misses', async () => {
+    const { db, queries } = createRecordingDb([[], [], [], [resultRow()], []]);
+
+    await expect(createResultAtomically(db, values, audit)).resolves.toBeNull();
+    expect(queries[4].sql).toContain('exists (select 1 from "result" where "result"."id"');
+  });
+
+  it('guards audit statements for result updates and archives on the post-write state', async () => {
+    const { db: updateDb, queries: updateQueries } = createRecordingDb([
+      [],
+      [],
+      [oneRow('r1')],
+      [resultRow({ publicationState: 'published' })],
+      [],
+    ]);
+    await updateResultAtomically(
+      updateDb,
+      'r1',
+      { publicationState: 'published' },
+      { ...audit, action: 'result.updated' }
+    );
+    expect(updateQueries[4].sql).toContain('"result"."publication_state" =');
+
+    const { db: archiveDb, queries: archiveQueries } = createRecordingDb([
+      [],
+      [],
+      [oneRow('r1')],
+      [resultRow({ publicationState: 'archived' })],
+      [],
+    ]);
+    await archiveResultAtomically(archiveDb, 'r1', { ...audit, action: 'result.archived' });
+    expect(archiveQueries[4].sql).toContain('archived_result."publication_state" = \'archived\'');
+  });
+
+  it('guards the audit statement for result deletes on the row being gone', async () => {
+    const { db, queries } = createRecordingDb([[], [], [oneRow('r1')], []]);
+
+    await expect(deleteResultAtomically(db, 'r1', { ...audit, action: 'result.deleted' })).resolves.toBe(true);
+    expect(queries).toHaveLength(4);
+    expect(queries[3].sql).toContain('not exists (select 1 from "result" where "result"."id"');
   });
 });

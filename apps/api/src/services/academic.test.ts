@@ -8,7 +8,6 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Database } from '../db/client';
-import { writeAudit } from '../lib/audit';
 import type { ListQuery } from '../lib/pagination';
 import * as academicRepo from '../repositories/academic';
 import * as peopleRepo from '../repositories/people';
@@ -30,11 +29,47 @@ import {
 
 vi.mock('../repositories/academic');
 vi.mock('../repositories/people');
-vi.mock('../lib/audit');
 
 const db = {} as Database;
 const ctx: AuthCtx = { db, actorUserId: 'user-1', requestId: 'req-1', role: 'admin' };
 const query: ListQuery = { page: 2, pageSize: 10 };
+const NEW_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+type MockWithCalls = { mock: { calls: unknown[][] } };
+
+const auditedWrites: unknown[] = [
+  academicRepo.insertCourse,
+  academicRepo.updateCourse,
+  academicRepo.insertSubject,
+  academicRepo.updateSubject,
+  academicRepo.insertOffering,
+  academicRepo.deleteOfferingAtomically,
+  academicRepo.insertFacultySubject,
+  academicRepo.deleteFacultySubject,
+];
+
+function lastAuditArg(write: unknown, index = 0) {
+  const call = (write as MockWithCalls).mock.calls[index];
+  return call?.[call.length - 1];
+}
+
+function expectAudit(write: unknown, expected: Record<string, unknown>, index = 0) {
+  expect(lastAuditArg(write, index)).toEqual(expect.objectContaining({
+    actorUserId: 'user-1',
+    requestId: 'req-1',
+    role: 'admin',
+    outcome: 'success',
+    ...expected,
+  }));
+}
+
+function expectNoAudit() {
+  for (const write of auditedWrites) {
+    for (const call of (write as MockWithCalls).mock.calls) {
+      expect(call[call.length - 1]).toBeUndefined();
+    }
+  }
+}
 
 /** Assert mocks were invoked in the given order (strictly increasing). */
 function expectSequence(...mocks: Array<{ mock: { invocationCallOrder: number[] } }>) {
@@ -46,30 +81,32 @@ function expectSequence(...mocks: Array<{ mock: { invocationCallOrder: number[] 
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.spyOn(crypto, 'randomUUID').mockReturnValue(NEW_ID);
 });
 
 describe('createCourse', () => {
   const input = { code: 'CS', name: 'Computer Science', durationSemesters: 8 };
 
-  it('inserts the program, audits course.created, and returns the row', async () => {
-    const created = { id: 'c-1', code: 'CS', name: 'Computer Science', durationSemesters: 8, isActive: true };
+  it('inserts the program with a generated id and audits course.created in the write call', async () => {
+    const created = { id: NEW_ID, code: 'CS', name: 'Computer Science', durationSemesters: 8, isActive: true };
     vi.mocked(academicRepo.insertCourse).mockResolvedValue(created as never);
 
     const out = await createCourse(ctx, input);
 
     expect(out).toEqual(created);
     expect(academicRepo.insertCourse).toHaveBeenCalledTimes(1);
-    expect(academicRepo.insertCourse).toHaveBeenCalledWith(db, input);
-    expect(writeAudit).toHaveBeenCalledTimes(1);
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    expect(academicRepo.insertCourse).toHaveBeenCalledWith(db, { id: NEW_ID, ...input }, expect.objectContaining({
       action: 'course.created',
       resourceType: 'course',
-      resourceId: 'c-1',
-      requestId: 'req-1',
+      resourceId: NEW_ID,
+      metadata: { code: 'CS' },
+    }));
+    expectAudit(academicRepo.insertCourse, {
+      action: 'course.created',
+      resourceType: 'course',
+      resourceId: NEW_ID,
       metadata: { code: 'CS' },
     });
-    expectSequence(vi.mocked(academicRepo.insertCourse), vi.mocked(writeAudit));
   });
 
   it('rejects durationSemesters < 1 before touching the database', async () => {
@@ -79,7 +116,7 @@ describe('createCourse', () => {
       message: 'Program duration must be at least 1 semester',
     });
     expect(academicRepo.insertCourse).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('propagates insert failures without writing an audit entry', async () => {
@@ -87,7 +124,12 @@ describe('createCourse', () => {
     vi.mocked(academicRepo.insertCourse).mockRejectedValue(err);
 
     await expect(createCourse(ctx, input)).rejects.toBe(err);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectAudit(academicRepo.insertCourse, {
+      action: 'course.created',
+      resourceType: 'course',
+      resourceId: NEW_ID,
+      metadata: { code: 'CS' },
+    });
   });
 });
 
@@ -100,18 +142,19 @@ describe('updateCourse', () => {
     const out = await updateCourse(ctx, 'c-1', patch);
 
     expect(out).toBe(patched);
-    expect(academicRepo.updateCourse).toHaveBeenCalledWith(db, 'c-1', patch);
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    expect(academicRepo.updateCourse).toHaveBeenCalledWith(db, 'c-1', patch, expect.objectContaining({
       action: 'course.updated',
       resourceType: 'course',
       resourceId: 'c-1',
-      requestId: 'req-1',
+    }));
+    expectAudit(academicRepo.updateCourse, {
+      action: 'course.updated',
+      resourceType: 'course',
+      resourceId: 'c-1',
     });
-    expectSequence(vi.mocked(academicRepo.updateCourse), vi.mocked(writeAudit));
   });
 
-  it('throws NOT_FOUND when the program does not exist and skips the audit', async () => {
+  it('throws NOT_FOUND when the program does not exist with a guarded audit descriptor', async () => {
     vi.mocked(academicRepo.updateCourse).mockResolvedValue(null as never);
 
     await expect(updateCourse(ctx, 'missing', { name: 'x' })).rejects.toMatchObject({
@@ -119,7 +162,11 @@ describe('updateCourse', () => {
       status: 404,
       message: 'Program not found',
     });
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectAudit(academicRepo.updateCourse, {
+      action: 'course.updated',
+      resourceType: 'course',
+      resourceId: 'missing',
+    });
   });
 
   it('propagates repository failures without auditing', async () => {
@@ -127,7 +174,11 @@ describe('updateCourse', () => {
     vi.mocked(academicRepo.updateCourse).mockRejectedValue(err);
 
     await expect(updateCourse(ctx, 'c-1', { name: 'x' })).rejects.toBe(err);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectAudit(academicRepo.updateCourse, {
+      action: 'course.updated',
+      resourceType: 'course',
+      resourceId: 'c-1',
+    });
   });
 });
 
@@ -142,29 +193,31 @@ describe('listCourses', () => {
     expect(out).toEqual({ data: rows, total: 42, page: 2, pageSize: 10 });
     expect(academicRepo.listCourses).toHaveBeenCalledTimes(1);
     expect(academicRepo.listCourses).toHaveBeenCalledWith(db, query, filter);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 });
 
 describe('createSubject', () => {
-  it('inserts the subject, audits subject.created, and returns the row', async () => {
-    const created = { id: 's-1', code: 'CS101', name: 'Intro', isActive: true };
+  it('inserts the subject with a generated id and audits subject.created in the write call', async () => {
+    const created = { id: NEW_ID, code: 'CS101', name: 'Intro', isActive: true };
     vi.mocked(academicRepo.insertSubject).mockResolvedValue(created as never);
     const input = { code: 'CS101', name: 'Intro' };
 
     const out = await createSubject(ctx, input);
 
     expect(out).toEqual(created);
-    expect(academicRepo.insertSubject).toHaveBeenCalledWith(db, input);
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    expect(academicRepo.insertSubject).toHaveBeenCalledWith(db, { id: NEW_ID, ...input }, expect.objectContaining({
       action: 'subject.created',
       resourceType: 'subject',
-      resourceId: 's-1',
-      requestId: 'req-1',
+      resourceId: NEW_ID,
+      metadata: { code: 'CS101' },
+    }));
+    expectAudit(academicRepo.insertSubject, {
+      action: 'subject.created',
+      resourceType: 'subject',
+      resourceId: NEW_ID,
       metadata: { code: 'CS101' },
     });
-    expectSequence(vi.mocked(academicRepo.insertSubject), vi.mocked(writeAudit));
   });
 });
 
@@ -177,18 +230,19 @@ describe('updateSubject', () => {
     const out = await updateSubject(ctx, 's-1', patch);
 
     expect(out).toBe(patched);
-    expect(academicRepo.updateSubject).toHaveBeenCalledWith(db, 's-1', patch);
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    expect(academicRepo.updateSubject).toHaveBeenCalledWith(db, 's-1', patch, expect.objectContaining({
       action: 'subject.updated',
       resourceType: 'subject',
       resourceId: 's-1',
-      requestId: 'req-1',
+    }));
+    expectAudit(academicRepo.updateSubject, {
+      action: 'subject.updated',
+      resourceType: 'subject',
+      resourceId: 's-1',
     });
-    expectSequence(vi.mocked(academicRepo.updateSubject), vi.mocked(writeAudit));
   });
 
-  it('throws NOT_FOUND when the subject does not exist and skips the audit', async () => {
+  it('throws NOT_FOUND when the subject does not exist with a guarded audit descriptor', async () => {
     vi.mocked(academicRepo.updateSubject).mockResolvedValue(null as never);
 
     await expect(updateSubject(ctx, 'missing', { name: 'x' })).rejects.toMatchObject({
@@ -196,7 +250,11 @@ describe('updateSubject', () => {
       status: 404,
       message: 'Subject not found',
     });
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectAudit(academicRepo.updateSubject, {
+      action: 'subject.updated',
+      resourceType: 'subject',
+      resourceId: 'missing',
+    });
   });
 });
 
@@ -210,7 +268,7 @@ describe('listSubjects', () => {
 
     expect(out).toEqual({ data: rows, total: 7, page: 2, pageSize: 10 });
     expect(academicRepo.listSubjects).toHaveBeenCalledWith(db, query, filter);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 });
 
@@ -224,27 +282,31 @@ describe('createOffering', () => {
     vi.mocked(academicRepo.getSubjectById).mockResolvedValue(subject as never);
   }
 
-  it('validates both rows, inserts the offering, and audits with codes/semester', async () => {
+  it('validates both rows, inserts the offering with a generated id, and audits with codes/semester', async () => {
     mockLookups();
-    const created = { id: 'o-1', courseId: 'c-1', subjectId: 's-1', semester: 3, isRequired: true, credits: 4 };
+    const created = { id: NEW_ID, courseId: 'c-1', subjectId: 's-1', semester: 3, isRequired: true, credits: 4 };
     vi.mocked(academicRepo.insertOffering).mockResolvedValue(created as never);
 
     const out = await createOffering(ctx, input);
 
     expect(out).toEqual(created);
     expect(academicRepo.insertOffering).toHaveBeenCalledWith(db, {
+      id: NEW_ID,
       courseId: 'c-1',
       subjectId: 's-1',
       semester: 3,
       isRequired: true,
       credits: 4,
-    });
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    }, expect.objectContaining({
       action: 'offering.created',
       resourceType: 'subject_offering',
-      resourceId: 'o-1',
-      requestId: 'req-1',
+      resourceId: NEW_ID,
+      metadata: { course: 'CS', subject: 'CS101', semester: 3 },
+    }));
+    expectAudit(academicRepo.insertOffering, {
+      action: 'offering.created',
+      resourceType: 'subject_offering',
+      resourceId: NEW_ID,
       metadata: { course: 'CS', subject: 'CS101', semester: 3 },
     });
     expect(academicRepo.getCourseById).toHaveBeenCalledWith(db, 'c-1');
@@ -253,7 +315,6 @@ describe('createOffering', () => {
       vi.mocked(academicRepo.getCourseById),
       vi.mocked(academicRepo.getSubjectById),
       vi.mocked(academicRepo.insertOffering),
-      vi.mocked(writeAudit),
     );
   });
 
@@ -270,7 +331,7 @@ describe('createOffering', () => {
     expect(academicRepo.getSubjectById).toHaveBeenCalledWith(db, 's-1');
     expect(academicRepo.getSubjectById).toHaveBeenCalledTimes(1);
     expect(academicRepo.insertOffering).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('throws NOT_FOUND for a missing subject', async () => {
@@ -283,7 +344,7 @@ describe('createOffering', () => {
       message: 'Subject not found',
     });
     expect(academicRepo.insertOffering).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('rejects semester below 1 with SEMESTER_OUT_OF_RANGE', async () => {
@@ -295,7 +356,7 @@ describe('createOffering', () => {
       message: 'Semester must be between 1 and 8 for CS',
     });
     expect(academicRepo.insertOffering).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('rejects semester above the program duration with SEMESTER_OUT_OF_RANGE', async () => {
@@ -306,7 +367,7 @@ describe('createOffering', () => {
       status: 422,
     });
     expect(academicRepo.insertOffering).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('defaults a missing semester to 1 before inserting', async () => {
@@ -318,6 +379,7 @@ describe('createOffering', () => {
     expect(academicRepo.insertOffering).toHaveBeenCalledWith(
       db,
       expect.objectContaining({ semester: 1 }),
+      expect.objectContaining({ action: 'offering.created', resourceId: NEW_ID }),
     );
   });
 
@@ -331,7 +393,12 @@ describe('createOffering', () => {
       status: 409,
       message: 'This subject is already offered in that program/semester',
     });
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectAudit(academicRepo.insertOffering, {
+      action: 'offering.created',
+      resourceType: 'subject_offering',
+      resourceId: NEW_ID,
+      metadata: { course: 'CS', subject: 'CS101', semester: 3 },
+    });
   });
 
   it('rethrows non-unique database errors unchanged', async () => {
@@ -340,7 +407,12 @@ describe('createOffering', () => {
     vi.mocked(academicRepo.insertOffering).mockRejectedValue(pgErr);
 
     await expect(createOffering(ctx, input)).rejects.toBe(pgErr);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectAudit(academicRepo.insertOffering, {
+      action: 'offering.created',
+      resourceType: 'subject_offering',
+      resourceId: NEW_ID,
+      metadata: { course: 'CS', subject: 'CS101', semester: 3 },
+    });
   });
 });
 
@@ -360,7 +432,7 @@ describe('deleteOffering', () => {
     results: 0,
   };
 
-  it('checks dependencies, deletes atomically, then audits offering.deleted in order', async () => {
+  it('checks dependencies, deletes atomically, and passes offering.deleted into the write', async () => {
     vi.mocked(academicRepo.getOfferingById).mockResolvedValue(offering as never);
     vi.mocked(academicRepo.countOfferingDependencies).mockResolvedValue(zeroDependencies);
     vi.mocked(academicRepo.deleteOfferingAtomically).mockResolvedValue(true);
@@ -369,19 +441,20 @@ describe('deleteOffering', () => {
 
     expect(academicRepo.getOfferingById).toHaveBeenCalledWith(db, 'o-1');
     expect(academicRepo.countOfferingDependencies).toHaveBeenCalledWith(db, offering);
-    expect(academicRepo.deleteOfferingAtomically).toHaveBeenCalledWith(db, 'o-1');
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    expect(academicRepo.deleteOfferingAtomically).toHaveBeenCalledWith(db, 'o-1', expect.objectContaining({
       action: 'offering.deleted',
       resourceType: 'subject_offering',
       resourceId: 'o-1',
-      requestId: 'req-1',
+    }));
+    expectAudit(academicRepo.deleteOfferingAtomically, {
+      action: 'offering.deleted',
+      resourceType: 'subject_offering',
+      resourceId: 'o-1',
     });
     expectSequence(
       vi.mocked(academicRepo.getOfferingById),
       vi.mocked(academicRepo.countOfferingDependencies),
       vi.mocked(academicRepo.deleteOfferingAtomically),
-      vi.mocked(writeAudit),
     );
   });
 
@@ -395,7 +468,7 @@ describe('deleteOffering', () => {
     });
     expect(academicRepo.countOfferingDependencies).not.toHaveBeenCalled();
     expect(academicRepo.deleteOfferingAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it.each([
@@ -418,10 +491,10 @@ describe('deleteOffering', () => {
     });
 
     expect(academicRepo.deleteOfferingAtomically).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
-  it('rechecks a conditional delete miss and rejects without auditing', async () => {
+  it('rechecks a conditional delete miss that leaves the guarded audit unwritten', async () => {
     vi.mocked(academicRepo.getOfferingById)
       .mockResolvedValueOnce(offering as never)
       .mockResolvedValueOnce(offering as never);
@@ -433,7 +506,11 @@ describe('deleteOffering', () => {
     });
 
     expect(academicRepo.countOfferingDependencies).toHaveBeenCalledTimes(2);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectAudit(academicRepo.deleteOfferingAtomically, {
+      action: 'offering.deleted',
+      resourceType: 'subject_offering',
+      resourceId: 'o-1',
+    });
   });
 });
 
@@ -447,7 +524,7 @@ describe('listOfferings', () => {
 
     expect(out).toEqual({ data: rows, total: 3, page: 2, pageSize: 10 });
     expect(academicRepo.listOfferings).toHaveBeenCalledWith(db, query, filter);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 });
 
@@ -459,21 +536,24 @@ describe('createFacultySubject', () => {
     vi.mocked(academicRepo.getSubjectById).mockResolvedValue({ id: 's-1', code: 'CS101' } as never);
   }
 
-  it('validates both rows, inserts the assignment, and audits with staffId/code', async () => {
+  it('validates both rows, inserts the assignment with a generated id, and audits with staffId/code', async () => {
     mockLookups();
-    const created = { id: 'fs-1', facultyId: 'f-1', subjectId: 's-1' };
+    const created = { id: NEW_ID, facultyId: 'f-1', subjectId: 's-1' };
     vi.mocked(academicRepo.insertFacultySubject).mockResolvedValue(created as never);
 
     const out = await createFacultySubject(ctx, input);
 
     expect(out).toEqual(created);
-    expect(academicRepo.insertFacultySubject).toHaveBeenCalledWith(db, input);
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    expect(academicRepo.insertFacultySubject).toHaveBeenCalledWith(db, { id: NEW_ID, ...input }, expect.objectContaining({
       action: 'faculty_subject.created',
       resourceType: 'faculty_subject',
-      resourceId: 'fs-1',
-      requestId: 'req-1',
+      resourceId: NEW_ID,
+      metadata: { faculty: 'STAFF-9', subject: 'CS101' },
+    }));
+    expectAudit(academicRepo.insertFacultySubject, {
+      action: 'faculty_subject.created',
+      resourceType: 'faculty_subject',
+      resourceId: NEW_ID,
       metadata: { faculty: 'STAFF-9', subject: 'CS101' },
     });
     expect(peopleRepo.getFacultyById).toHaveBeenCalledWith(db, 'f-1');
@@ -482,7 +562,6 @@ describe('createFacultySubject', () => {
       vi.mocked(peopleRepo.getFacultyById),
       vi.mocked(academicRepo.getSubjectById),
       vi.mocked(academicRepo.insertFacultySubject),
-      vi.mocked(writeAudit),
     );
   });
 
@@ -499,7 +578,7 @@ describe('createFacultySubject', () => {
     expect(academicRepo.getSubjectById).toHaveBeenCalledWith(db, 's-1');
     expect(academicRepo.getSubjectById).toHaveBeenCalledTimes(1);
     expect(academicRepo.insertFacultySubject).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('throws NOT_FOUND for a missing subject', async () => {
@@ -512,7 +591,7 @@ describe('createFacultySubject', () => {
       message: 'Subject not found',
     });
     expect(academicRepo.insertFacultySubject).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('maps a duplicate assignment (23505) to CONFLICT without auditing', async () => {
@@ -525,7 +604,12 @@ describe('createFacultySubject', () => {
       status: 409,
       message: 'Faculty member is already assigned to this subject',
     });
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectAudit(academicRepo.insertFacultySubject, {
+      action: 'faculty_subject.created',
+      resourceType: 'faculty_subject',
+      resourceId: NEW_ID,
+      metadata: { faculty: 'STAFF-9', subject: 'CS101' },
+    });
   });
 
   it('rethrows non-unique database errors unchanged', async () => {
@@ -534,14 +618,19 @@ describe('createFacultySubject', () => {
     vi.mocked(academicRepo.insertFacultySubject).mockRejectedValue(pgErr);
 
     await expect(createFacultySubject(ctx, input)).rejects.toBe(pgErr);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectAudit(academicRepo.insertFacultySubject, {
+      action: 'faculty_subject.created',
+      resourceType: 'faculty_subject',
+      resourceId: NEW_ID,
+      metadata: { faculty: 'STAFF-9', subject: 'CS101' },
+    });
   });
 });
 
 describe('deleteFacultySubject', () => {
   const assignment = { id: 'fs-1', facultyId: 'f-1', subjectId: 's-1' };
 
-  it('checks dependencies, deletes atomically, then audits', async () => {
+  it('checks dependencies, deletes atomically, and passes faculty_subject.deleted into the write', async () => {
     vi.mocked(academicRepo.getFacultySubjectById).mockResolvedValue(assignment as never);
     vi.mocked(academicRepo.countFacultySubjectTimetableEntries).mockResolvedValue(0);
     vi.mocked(academicRepo.deleteFacultySubject).mockResolvedValue(true);
@@ -549,20 +638,20 @@ describe('deleteFacultySubject', () => {
     await deleteFacultySubject(ctx, 'fs-1');
 
     expect(academicRepo.countFacultySubjectTimetableEntries).toHaveBeenCalledWith(db, 'fs-1');
-    expect(academicRepo.deleteFacultySubject).toHaveBeenCalledWith(db, 'fs-1');
-    expect(writeAudit).toHaveBeenCalledTimes(1);
-    expect(writeAudit).toHaveBeenCalledWith(db, {
-      actorUserId: 'user-1',
+    expect(academicRepo.deleteFacultySubject).toHaveBeenCalledWith(db, 'fs-1', expect.objectContaining({
       action: 'faculty_subject.deleted',
       resourceType: 'faculty_subject',
       resourceId: 'fs-1',
-      requestId: 'req-1',
+    }));
+    expectAudit(academicRepo.deleteFacultySubject, {
+      action: 'faculty_subject.deleted',
+      resourceType: 'faculty_subject',
+      resourceId: 'fs-1',
     });
     expectSequence(
       vi.mocked(academicRepo.getFacultySubjectById),
       vi.mocked(academicRepo.countFacultySubjectTimetableEntries),
       vi.mocked(academicRepo.deleteFacultySubject),
-      vi.mocked(writeAudit)
     );
   });
 
@@ -576,7 +665,7 @@ describe('deleteFacultySubject', () => {
       details: { timetableEntries: 2 },
     });
     expect(academicRepo.deleteFacultySubject).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
   it('does not audit a missing assignment', async () => {
@@ -587,10 +676,10 @@ describe('deleteFacultySubject', () => {
       status: 404,
     });
     expect(academicRepo.deleteFacultySubject).not.toHaveBeenCalled();
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 
-  it('revalidates a conditional delete miss without auditing success', async () => {
+  it('revalidates a conditional delete miss that leaves the guarded audit unwritten', async () => {
     vi.mocked(academicRepo.getFacultySubjectById)
       .mockResolvedValueOnce(assignment as never)
       .mockResolvedValueOnce(assignment as never);
@@ -601,7 +690,11 @@ describe('deleteFacultySubject', () => {
       code: 'FACULTY_SUBJECT_DELETE_REJECTED',
       status: 422,
     });
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectAudit(academicRepo.deleteFacultySubject, {
+      action: 'faculty_subject.deleted',
+      resourceType: 'faculty_subject',
+      resourceId: 'fs-1',
+    });
   });
 });
 
@@ -615,6 +708,6 @@ describe('listFacultySubjects', () => {
 
     expect(out).toEqual({ data: rows, total: 5, page: 2, pageSize: 10 });
     expect(academicRepo.listFacultySubjects).toHaveBeenCalledWith(db, query, filter);
-    expect(writeAudit).not.toHaveBeenCalled();
+    expectNoAudit();
   });
 });

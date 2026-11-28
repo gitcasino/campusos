@@ -18,6 +18,14 @@ interface ApiErrorBody {
   message?: string;
 }
 
+export interface ApiRequestOptions {
+  signal?: AbortSignal;
+}
+
+export function isAbortError(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && 'name' in err && err.name === 'AbortError';
+}
+
 async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(path, {
     credentials: 'include',
@@ -43,10 +51,12 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   return (await response.json()) as T;
 }
 
-export const get = <T>(path: string) => api<T>(path);
-export const post = <T>(path: string, data: unknown) => api<T>(path, { method: 'POST', body: JSON.stringify(data) });
-export const patch = <T>(path: string, data: unknown) => api<T>(path, { method: 'PATCH', body: JSON.stringify(data) });
-export const del = <T>(path: string) => api<T>(path, { method: 'DELETE' });
+export const get = <T>(path: string, options: ApiRequestOptions = {}) => api<T>(path, options);
+export const post = <T>(path: string, data: unknown, options: ApiRequestOptions = {}) =>
+  api<T>(path, { ...options, method: 'POST', body: JSON.stringify(data) });
+export const patch = <T>(path: string, data: unknown, options: ApiRequestOptions = {}) =>
+  api<T>(path, { ...options, method: 'PATCH', body: JSON.stringify(data) });
+export const del = <T>(path: string, options: ApiRequestOptions = {}) => api<T>(path, { ...options, method: 'DELETE' });
 
 // ---------------------------------------------------------------------
 // Shared list response + pagination types (spec.md section 8)

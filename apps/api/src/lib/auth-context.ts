@@ -27,6 +27,8 @@ export interface RouteVariables {
   user?: User;
   session?: Session;
   requestId: string;
+  requestSignal?: AbortSignal;
+  requestDeadlineMs?: number;
   db: Database;
 }
 

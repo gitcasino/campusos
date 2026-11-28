@@ -19,6 +19,7 @@ import { isUserDisabled } from '../repositories/accounts';
 import {
   ApiErrorBody,
   UUID_V4,
+  getAuthStub,
   installTestEnv,
   jsonInit,
   readJson,
@@ -451,6 +452,7 @@ describe('POST /api/v1/ai/assistant — successful provider response', () => {
       },
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(getAuthStub().api.getSession).toHaveBeenCalledTimes(1);
   });
 
   it('falls back to the JSON protocol when the provider rejects tools with 400', async () => {
@@ -500,6 +502,8 @@ describe('POST /api/v1/ai/assistant — provider failures', () => {
     'The AI assistant is unavailable right now. Core CampusOS features are unaffected.';
   const PROVIDER_RATE_LIMITED_MESSAGE =
     'The AI provider is temporarily rate limited. Please try again later. Core CampusOS features are unaffected.';
+  const PROVIDER_TIMEOUT_MESSAGE =
+    'The AI provider took too long to respond. Please try again. Core CampusOS features are unaffected.';
 
   it('maps a provider HTTP failure to a sanitized 502 without exposing the API key', async () => {
     fetchMock.mockResolvedValueOnce(llmError(500));
@@ -591,14 +595,49 @@ describe('POST /api/v1/ai/assistant — provider failures', () => {
     const res = await pending;
     const body = await readJson<ApiErrorBody>(res);
 
-    expect(res.status).toBe(502);
+    expect(res.status).toBe(504);
     expect(body.error).toEqual({
-      code: 'AI_PROVIDER_ERROR',
-      message: PROVIDER_ERROR_MESSAGE,
+      code: 'AI_PROVIDER_TIMEOUT',
+      message: PROVIDER_TIMEOUT_MESSAGE,
       requestId: expect.stringMatching(UUID_V4),
     });
     expect(JSON.stringify(body)).not.toContain('The operation was aborted');
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts provider work when the client disconnects', async () => {
+    const controller = new AbortController();
+    let providerSignal: AbortSignal | undefined;
+    fetchMock.mockImplementation(
+      (_url: string, init: FetchInit) => {
+        providerSignal = init.signal;
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            reject(new Error('The operation was aborted.'));
+          });
+        });
+      }
+    );
+
+    const incoming = new Request(`http://localhost${AI_PATH}`, {
+      ...jsonInit('POST', { question: QUESTION }, admin()),
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': uniqueIp(), ...admin() },
+      signal: controller.signal,
+    });
+    const pending = app.request(incoming);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    controller.abort();
+
+    const res = await pending;
+    const body = await readJson<ApiErrorBody>(res);
+
+    expect(res.status).toBe(504);
+    expect(body.error).toEqual({
+      code: 'REQUEST_TIMEOUT',
+      message: 'Request deadline exceeded',
+      requestId: expect.stringMatching(UUID_V4),
+    });
+    expect(providerSignal?.aborted).toBe(true);
   });
 
   it('maps an empty provider payload to a sanitized 502', async () => {
