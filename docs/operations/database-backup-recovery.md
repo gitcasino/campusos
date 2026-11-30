@@ -10,9 +10,9 @@
 | Recovery ownership | NOT VERIFIED |
 | Approved RTO/RPO | NOT VERIFIED |
 | Restore procedure | Documented here; execution NOT VERIFIED |
-| Restore drill performed | NOT VERIFIED |
+| Restore drill performed | BLOCKED — no isolated target/approval; not performed |
 | Backup independence from primary failure domain | NOT VERIFIED |
-| Workstream status | RUNBOOK COMPLETE — RESTORE NOT YET VERIFIED |
+| Workstream status | RUNBOOK COMPLETE — PROVIDER VERIFICATION AND RESTORE BLOCKED |
 
 This document records repository evidence and defines a safe recovery procedure. It does not claim that a backup exists or that a restore has succeeded. Provider-side facts must be verified in the Neon dashboard or provider API by an authorized operator before this runbook can be treated as operationally ready.
 
@@ -70,6 +70,18 @@ The following cannot be verified from the repository. An authorized Neon project
 | Audit logging | Provider-side audit events for restore/config changes, if available | Pending |
 
 Do not mark any item complete based on provider capability alone. Record the actual setting and timestamp for the production project. No provider dashboard or provider API was accessed during this repository work; provider verification is explicitly **NOT CLAIMED**.
+
+## Operational verification attempt (2026-11-30)
+
+At `2026-11-30T08:05:53Z`, on branch `main` at HEAD `2bc76f5423d2391f5ad32eae6528b4ee60df9c65`:
+
+- The provider remains Neon according to repository documentation and environment-variable names. No connection string, credential, or database value was printed or used for production access.
+- `gh` authentication was available, but GitHub access does not provide Neon backup/PITR settings.
+- No `neonctl` binary, Neon config directory, `NEON_*` API token variable, isolated restore target, or written drill approval was available.
+- Therefore backup automation, retention, PITR availability, recovery window, and restore capability remain **BLOCKED**, not verified and not failed.
+- No restore drill was performed. No production database was read from, written to, migrated, dumped, restored over, or deleted. No ambiguous database URL was touched.
+
+To unblock, an authorized Neon administrator must supply dated provider evidence for every row in the provider-side table above and approve a provably isolated restore target. After that, run Steps 1–8 of this runbook and record a signed PASS/FAIL/ABORTED drill result with duration and sanitized verification output.
 
 ## Operator evidence checklist (DB-03)
 

@@ -29,6 +29,7 @@ or a secret manager at execution time.
 | Named recovery roles | Incident commander | Roles in `docs/operations/database-backup-recovery.md` mapped to people |
 | Provider escalation path | Neon/Vercel administrator | Support plan and contact route confirmed |
 | Browser verification target | Application owner | Loopback runtime only; never a deployed URL |
+| Hosted smoke target and test accounts | Application owner | Approved deployed URL/alias and explicitly designated admin, faculty, and student test accounts |
 
 ## Safety invariants
 
@@ -71,6 +72,22 @@ or from a different commit.
 
 Record the commit SHA, CI run URL, and operator. Do not use a dirty working tree
 for a release.
+
+## Hosted verification status (2026-11-30)
+
+At `2026-11-30T08:05:53Z`, branch `main` at HEAD
+`2bc76f5423d2391f5ad32eae6528b4ee60df9c65` had hosted `checks` and `security`
+check runs completed with `success`. The GitHub commit status context `Vercel`
+was also `success` at `2026-11-30T07:41:08Z`, with deployment ID
+`8TFQEjLNpjHdkYAta2cBfGvFnrXG`. No deployment was performed during this
+verification.
+
+Hosted smoke tests and deployed browser QA remain **BLOCKED**: no approved
+production URL/alias, hosted test account, or designated test fixture was
+available in this environment. The local `.env` is development-scoped and was
+not used as a production target. Steps 7 and 8 must be executed by an
+authorized operator against the approved deployed origin before hosted behavior
+is considered verified.
 
 ## 2. Environment configuration
 

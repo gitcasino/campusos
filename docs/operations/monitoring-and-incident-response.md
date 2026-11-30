@@ -182,3 +182,23 @@ operationally available, configure:
 
 Without those external systems, logs exist only in the provider's transient
 runtime output and no in-repo alert will fire.
+
+## Verification status (2026-11-30)
+
+At `2026-11-30T08:05:53Z`, repository inspection found no Sentry, Datadog,
+Logtail, Better Stack, PagerDuty, Slack, Prometheus, or Grafana dependency and
+no corresponding provider credential variable. `wrangler.toml` enables local
+Wrangler observability only; it is not a Vercel log drain or alert destination.
+No Vercel CLI/token was available to inspect a hosted log drain or alert rule.
+
+Local tests and disposable Chromium E2E output confirm that structured JSON
+events and `requestId` correlation are emitted by the application. Hosted log
+delivery, dashboard queries, alert rules, routing, and a controlled harmless
+alert delivery are **BLOCKED**, not passed. No provider setting or integration
+was created, changed, or tested against production.
+
+To unblock, an authorized operator must provide the configured provider name,
+read access to log-drain status and retention, alert rules with destinations,
+and approval for a harmless controlled test event. Record the delivery
+destination, timestamp, request/event ID, and sanitized payload; do not paste
+tokens, headers, cookies, raw logs, or personal data into the evidence record.
