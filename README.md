@@ -218,11 +218,16 @@ Quality checks:
 pnpm typecheck
 pnpm lint
 pnpm test
-pnpm build
+pnpm build:api
+pnpm build:web
+pnpm build:parity
 ```
 
-The API and web app both use Vitest. CI runs typecheck, lint, tests, the web
-build, a production dependency audit, and a Gitleaks history scan.
+The API and web app both use Vitest. Deployment-parity unit tests use isolated
+fixtures, so `pnpm test` does not require a local `.wrangler` directory. Run
+`pnpm build:api` before `pnpm build:parity` so the validator inspects the real
+Worker artifact. CI runs those commands in the same order, followed by the
+production dependency audit and Gitleaks history scan.
 
 ## Production / Deployment
 

@@ -47,14 +47,17 @@ The API package has a `build` script for the Worker dry-run. This is intentional
   - CI installs with `pnpm install --frozen-lockfile`;
   - CI runs `pnpm build:api`, `pnpm build:web`, and `pnpm build:parity`.
 - Worker artifact:
-  - `.wrangler/build/index.js` and `.wrangler/build/README.md` exist and are non-empty after `pnpm build:api`.
+  - `.wrangler/build/index.js` and `.wrangler/build/README.md` exist and are non-empty after `pnpm build:api`;
+  - unit tests create deterministic fixture files instead of depending on a local build.
 - Vercel output:
   - if `.vercel/output/functions` exists, it must contain at least one function entry file;
   - if `.vercel/output` is absent, the check reports `Vercel build output not present; Vercel build unverified` and still succeeds for repository-level parity.
 
 ## Local verification
 
-Run after installing dependencies and building the API:
+Unit tests are self-contained: `pnpm test` copies tracked configuration and source fixtures into a temporary directory and writes deterministic `.wrangler/build` fixture files. It does not require or read a developer's local `.wrangler` directory.
+
+Build the real artifacts before repository-level parity validation:
 
 ```sh
 pnpm build:api
@@ -70,11 +73,15 @@ deployment build parity: Worker build artifact validated
 deployment build parity: Vercel build output not present; Vercel build unverified
 ```
 
+## CI execution order
+
+The `checks` job runs `pnpm test` before `pnpm build:api` because deployment-parity unit tests use isolated fixtures. It then runs `pnpm build:api`, `pnpm build:web`, and `pnpm build:parity` in that order so the parity validator inspects the real Worker artifact produced in the same job. `.wrangler/` is git-ignored and is never committed.
+
 The validator writes nothing to the repository and does not read connection strings, tokens, or secrets. It accepts `--repo-root <path>` for tests and temporary fixtures.
 
 ## Failure behavior
 
-The parity check exits non-zero when the Vercel backend contract, entry point, runtime compatibility, toolchain, CI wiring, or Worker artifact is invalid or missing. Unit tests use temporary fixtures to cover:
+The parity check exits non-zero when the Vercel backend contract, entry point, runtime compatibility, toolchain, CI wiring, or Worker artifact is invalid or missing. Unit tests use temporary fixtures with a deterministic Worker artifact to cover:
 
 - a valid repository;
 - a missing Worker artifact;

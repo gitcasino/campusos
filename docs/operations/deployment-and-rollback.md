@@ -58,6 +58,11 @@ pnpm build:web
 pnpm build:parity
 ```
 
+`pnpm test` uses isolated parity fixtures and does not require a local
+`.wrangler` directory. `pnpm build:parity` must run after `pnpm build:api`
+because it validates the real, git-ignored Worker artifact produced by that
+build.
+
 The CI `checks` job must pass typecheck, lint, tests, PostgreSQL integration
 tests, disposable migration validation, both builds, parity validation, and
 browser E2E. The CI `security` job must pass the production dependency audit

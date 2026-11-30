@@ -21,9 +21,12 @@ const FIXTURE_FILES = [
   'apps/api/src/index.ts',
   'apps/api/src/lib/security.ts',
   'apps/api/src/lib/rateLimit.ts',
-  '.wrangler/build/README.md',
-  '.wrangler/build/index.js',
 ];
+
+const WORKER_FIXTURE_FILES: Record<string, string> = {
+  '.wrangler/build/README.md': 'Deployment parity test Worker fixture.\n',
+  '.wrangler/build/index.js': 'export default { fetch() { return new Response("fixture"); } };\n',
+};
 
 const tempRoots: string[] = [];
 
@@ -42,6 +45,11 @@ function fixtureRoot() {
     mkdirSync(dirname(target), { recursive: true });
     cpSync(join(REPO_ROOT, file), target);
   }
+  for (const [file, contents] of Object.entries(WORKER_FIXTURE_FILES)) {
+    const target = join(root, file);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, contents);
+  }
   return root;
 }
 
@@ -54,7 +62,7 @@ function replace(root: string, file: string, search: string, replacement: string
 
 describe('deployment build parity validation', () => {
   it('accepts the current repository and reports Vercel build output as unverified when absent', () => {
-    const result = validateDeploymentParity(REPO_ROOT);
+    const result = validateDeploymentParity(fixtureRoot());
     expect(result.repositoryConfig).toBe('validated');
     expect(result.workerArtifact).toBe('validated');
     expect(result.vercelBuildOutput).toBe('not-present');
