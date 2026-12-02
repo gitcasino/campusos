@@ -1,4 +1,4 @@
-// Unit tests for the centralized grade calculation (spec.md §5.8 / §7.8).
+// Unit tests for the centralized grade calculation.
 
 import { describe, expect, it } from 'vitest';
 import { computeGrade } from './grades';

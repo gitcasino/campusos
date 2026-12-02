@@ -1,4 +1,4 @@
-// Students page — admin/faculty roster with filters, archive flow (spec 5.2).
+// Students page — admin/faculty roster with filters and archive flow.
 
 import { useMemo, useState } from 'react';
 import { useAuth } from '../hooks/useAuth';

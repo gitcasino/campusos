@@ -1,5 +1,5 @@
 // Submissions page — faculty grading queue per assignment; students see
-// their own submission statuses and feedback (spec 5.12).
+// their own submission statuses and feedback.
 
 import { useState } from 'react';
 import { useAuth } from '../hooks/useAuth';

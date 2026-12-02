@@ -24,7 +24,7 @@ const AuditPage = lazy(() => import('./pages/Audit').then(({ AuditPage }) => ({ 
 const Settings = lazy(() => import('./pages/Settings').then(({ Settings }) => ({ default: Settings })));
 
 /*
- * UI-level route guards for usability (spec.md 10.4 + section 4.2/4.3).
+ * UI-level route guards for usability; the API remains authoritative.
  * Server-side authorization remains authoritative — this only keeps the
  * browser UX sane: a URL opened by the wrong role lands on the dashboard
  * instead of a shell full of 403/empty errors.

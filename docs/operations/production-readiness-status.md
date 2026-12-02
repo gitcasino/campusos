@@ -4,7 +4,7 @@
 
 `CONDITIONALLY READY — RECOVERY, HOSTED SMOKE, AND ALERT DELIVERY UNVERIFIED`
 
-Evidence captured at `2026-11-30T08:05:53Z` for branch `main`, HEAD `2bc76f5423d2391f5ad32eae6528b4ee60df9c65`.
+Evidence captured at `2026-11-30T08:05:53Z` for branch `main`, HEAD `2bc76f5423d2391f5ad32eae6528b4ee60df9c65`. This is historical evidence for that commit; later repository changes require fresh verification before release.
 
 GitHub Actions `checks` and `security` are green for this HEAD. The Vercel commit status is `success` with deployment ID `8TFQEjLNpjHdkYAta2cBfGvFnrXG`. These facts verify code, security gates, and deployment integration. They do not prove recoverability, hosted application behavior, or operational visibility, so this is not an unconditional production-ready verdict.
 

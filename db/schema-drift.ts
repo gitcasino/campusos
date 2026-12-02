@@ -690,10 +690,3 @@ export function inspectSchemaDifferences(actual: unknown, expected: unknown): st
   diffValues(actual, expected, '', differences);
   return differences;
 }
-
-export function canonicalizeSnapshotForComparison(snapshot: unknown): Record<string, unknown> {
-  const record = asRecord(snapshot, 'snapshot');
-  delete record.id;
-  delete record.prevId;
-  return record;
-}

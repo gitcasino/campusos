@@ -550,7 +550,7 @@ describe('runAssistant — assignment authorization', () => {
     }
     expect(queries).toHaveLength(3);
     expect(queries[1].sql).toContain('"current_semester"');
-    expect(queries[1].params[0]).toBe('student-1');
+    expect(queries[1].params[0]).toBe('user-1');
     expect(queries[2].sql).toContain('"assignment"."course_id"');
     expect(queries[2].sql).toContain('"assignment"."semester"');
     expect(queries[2].sql).toContain('"assignment"."publication_state"');

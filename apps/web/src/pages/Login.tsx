@@ -11,7 +11,7 @@ import logo204Png from '../assets/campusos_logo_204.png';
  * Login page. Form submissions go to the CampusOS auth API through useAuth
  * (Better Auth backend).
  * Social/OAuth logins are intentionally absent: CampusOS authentication is
- * email/password only per spec (§4). Auth pages render on a light-only
+ * email/password only. Auth pages render on a light-only
  * white canvas with burgundy primary and slate secondary accents.
  */
 
@@ -103,7 +103,7 @@ export function Login() {
                 <input type="checkbox" defaultChecked />
                 Remember me
               </label>
-              {/* Spec §4: password resets are admin-mediated; no public flow. */}
+              {/* No public password-reset flow. */}
               <button
                 type="button"
                 className="forgot-link"

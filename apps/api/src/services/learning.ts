@@ -3,7 +3,7 @@
 
 import type { Result, Note, Assignment, Submission } from '@campusos/db';
 import * as academicRepo from '../repositories/academic';
-import { assertOfferingContext } from './academic';
+import { assertOfferingContext, SUBJECT_NOT_OFFERED_MESSAGE } from './academic';
 import * as peopleRepo from '../repositories/people';
 import * as learningRepo from '../repositories/learning';
 import * as scope from '../lib/scope';
@@ -18,7 +18,6 @@ const numOf = (value: string | number | null | undefined): number | null =>
   value === null || value === undefined ? null : Number(value);
 
 const RESULT_CONTEXT_QUERY: ListQuery = { page: 1, pageSize: 1 };
-const SUBJECT_NOT_OFFERED_MESSAGE = 'Subject is not offered for this program/semester';
 
 function duplicateResultError(existingId?: string) {
   return business(
@@ -47,7 +46,7 @@ async function assertStudentOfferingContext(db: Database, studentId: string, sub
 
 /**
  * Subject-level write authorization: admins manage any subject, faculty only
- * subjects they are assigned to (spec.md §3.1/§3.2).
+ * subjects they are assigned to.
  */
 async function assertCanManageSubject(ctx: AuthCtx, userId: string, subjectId: string): Promise<void> {
   if (ctx.role === 'admin') return;
@@ -81,7 +80,7 @@ function validateResult(input: ResultInput) {
 
 export async function createResult(ctx: AuthCtx, input: ResultInput): Promise<Result> {
   // Subject-level write authorization: admins manage any subject, faculty
-  // only subjects they are assigned to (spec.md §3.1/§3.2).
+  // only subjects they are assigned to.
   await assertCanManageSubject(ctx, ctx.actorUserId ?? '', input.subjectId);
   validateResult(input);
   const key = {
@@ -98,7 +97,7 @@ export async function createResult(ctx: AuthCtx, input: ResultInput): Promise<Re
     ...input,
     marksObtained: String(input.marksObtained),
     maxMarks: String(input.maxMarks),
-    // Grade is derived centrally when not entered manually (spec.md §5.8).
+    // Grade is derived centrally when not entered manually.
     grade: input.grade ?? computeGrade(input.marksObtained, input.maxMarks),
     publicationState: 'draft',
   }, auditFromContext(ctx, {

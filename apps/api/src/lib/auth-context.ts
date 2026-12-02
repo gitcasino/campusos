@@ -11,7 +11,7 @@
 import type { Session, User } from '../auth/config';
 import type { Database } from '../db/client';
 
-/** Roles an authenticated actor can have (spec.md §3.1). */
+/** Roles an authenticated actor can have. */
 export type ActorRole = 'admin' | 'faculty' | 'student';
 
 export interface AuthCtx {

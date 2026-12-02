@@ -1,4 +1,4 @@
-// Deterministic development seed (spec.md §11.3/§19/§20: `pnpm db:seed`).
+// Deterministic development seed (`pnpm db:seed`).
 // Seeds a small, realistic, internally consistent CampusOS dataset for
 // local development: programs, subjects, offerings, timetable, exams,
 // results, notes, assignments, submissions, fees and circulars — sized for
@@ -8,16 +8,18 @@
 // They must be inserted manually into PostgreSQL before this script runs;
 // academic rows reference the deterministic ids used by that manual setup.
 //
-// Rules enforced by the spec:
+// Rules enforced here:
 //  - Development data only — never required for production and never
-//    presented as real institutional data (campusdemo.edu domain).
+//    presented as real institutional data.
 //  - Deterministic + idempotent: row ids derive from stable keys, so a
 //    re-run against a seeded database is a no-op.
 //
 // Reset (development only): `SEED_RESET=1 pnpm db:seed` clears the seeded
-// academic tables (never identity/profile tables, schema or migrations) and
-// re-inserts the dataset in one transaction. The destructive pass is opt-in
-// only and seeding is refused outright when APP_ENV/NODE_ENV is production.
+// academic tables and development audit events (never identity/profile
+// tables, schema or migrations) and re-inserts the dataset in one transaction.
+// The destructive pass is opt-in
+// only and seeding is refused outright when APP_ENV/NODE_ENV/VERCEL_ENV is
+// production.
 
 import 'dotenv/config';
 import dotenv from 'dotenv';
@@ -31,7 +33,6 @@ import * as schema from '../schema/index';
 // Workspace packages run with db/ as cwd; fall back to the repo-root .env.
 dotenv.config({ path: fileURLToPath(new URL('../../.env', import.meta.url)), override: false });
 
-const DEMO_DOMAIN = 'campusdemo.edu';
 const TERM = '2026-27 Odd Term';
 const SEED_NAMESPACE = 'campusos:dev-seed:v1';
 
@@ -100,54 +101,11 @@ function computeGrade(marks: number, maxMarks: number): string | null {
   return null;
 }
 
-const demoEmail = (local: string) => `${local}@${DEMO_DOMAIN}`;
 const uid = (key: string) => detId('user', key);
 const profileStudentId = (key: string) => detId('student', key);
 const profileFacultyId = (key: string) => detId('faculty', key);
 const courseId = (key: string) => detId('course', key);
 const subjectId = (key: string) => detId('subject', key);
-
-// ---------------------------------------------------------------------------
-// People (admin + faculty exist because infrastructure requires them:
-// circular authorship, timetable faculty, note/assignment authorship)
-// ---------------------------------------------------------------------------
-
-const FACULTY_SEED = [
-  { key: 'kulkarni', name: 'Rajat Kulkarni', email: demoEmail('rajat.kulkarni'), staffId: 'CA/STF/011', department: 'Computer Applications', phone: '+91 98201 45710' },
-  { key: 'iyer', name: 'Meenakshi Iyer', email: demoEmail('meenakshi.iyer'), staffId: 'CA/STF/012', department: 'Computer Applications', phone: '+91 98334 21906' },
-  { key: 'verma', name: 'Sunita Verma', email: demoEmail('sunita.verma'), staffId: 'CA/STF/013', department: 'Computer Applications', phone: '+91 97690 55184' },
-  { key: 'nambiar', name: 'Arjun Nambiar', email: demoEmail('arjun.nambiar'), staffId: 'CA/STF/014', department: 'Computer Applications', phone: '+91 99872 30417' },
-  { key: 'sheikh', name: 'Fatima Sheikh', email: demoEmail('fatima.sheikh'), staffId: 'CA/STF/015', department: 'Humanities and Social Sciences', phone: '+91 98923 76150' },
-];
-
-type StudentSeed = {
-  key: string;
-  name: string;
-  email: string;
-  reg: string;
-  semester: number;
-  admissionYear: number;
-  dob: string;
-  phone: string;
-  bio: string;
-};
-
-const STUDENT_SEED: StudentSeed[] = [
-  { key: 'aarav', name: 'Aarav Sharma', email: demoEmail('aarav.sharma'), reg: 'BCA/2025/0101', semester: 3, admissionYear: 2025, dob: '2006-03-14', phone: '+91 98214 76503', bio: 'Third-semester BCA student; interested in backend development and cricket.' },
-  { key: 'priya', name: 'Priya Nair', email: demoEmail('priya.nair'), reg: 'BCA/2025/0102', semester: 3, admissionYear: 2025, dob: '2005-11-02', phone: '+91 99305 41287', bio: 'Data analytics and interface design; member of the college coding club.' },
-  { key: 'rohan', name: 'Rohan Gupta', email: demoEmail('rohan.gupta'), reg: 'BCA/2025/0103', semester: 3, admissionYear: 2025, dob: '2006-07-21', phone: '+91 97677 23815', bio: 'Aspiring software engineer; regularly participates in programming contests.' },
-  { key: 'ananya', name: 'Ananya Deshpande', email: demoEmail('ananya.deshpande'), reg: 'BCA/2025/0104', semester: 3, admissionYear: 2025, dob: '2005-12-09', phone: '+91 88793 60244', bio: 'Volunteer with the environmental society; keen on databases and reporting.' },
-  { key: 'karthik', name: 'Karthik Reddy', email: demoEmail('karthik.reddy'), reg: 'BCA/2025/0105', semester: 3, admissionYear: 2025, dob: '2006-01-27', phone: '+91 96199 44027', bio: 'Plays for the college football team; building a small inventory app.' },
-  { key: 'sneha', name: 'Sneha Joshi', email: demoEmail('sneha.joshi'), reg: 'BCA/2025/0106', semester: 3, admissionYear: 2025, dob: '2005-09-30', phone: '+91 78940 61502', bio: 'Systems programming enthusiast and NSS volunteer.' },
-  { key: 'imran', name: 'Imran Qureshi', email: demoEmail('imran.qureshi'), reg: 'BCA/2025/0107', semester: 3, admissionYear: 2025, dob: '2006-05-18', phone: '+91 90045 88271', bio: 'Writes Android utilities in the free time; third-semester BCA.' },
-  { key: 'tanvi', name: 'Tanvi Bhosale', email: demoEmail('tanvi.bhosale'), reg: 'BCA/2025/0108', semester: 3, admissionYear: 2025, dob: '2006-08-05', phone: '+91 99302 76645', bio: 'Interested in software quality and testing; part of the literary committee.' },
-  { key: 'aditya', name: 'Aditya Menon', email: demoEmail('aditya.menon'), reg: 'BCA/2025/0109', semester: 3, admissionYear: 2025, dob: '2007-01-08', phone: '+91 85916 33078', bio: 'Learning full-stack development; photography and photo walks on weekends.' },
-  { key: 'ishita', name: 'Ishita Chakraborty', email: demoEmail('ishita.chakraborty'), reg: 'BCA/2026/0101', semester: 1, admissionYear: 2026, dob: '2007-04-19', phone: '+91 91678 20493', bio: 'First-semester BCA student; programming and classical dance.' },
-  { key: 'vivaan', name: 'Vivaan Patil', email: demoEmail('vivaan.patil'), reg: 'BCA/2026/0102', semester: 1, admissionYear: 2026, dob: '2006-10-30', phone: '+91 98207 66410', bio: 'School coding champion; plays chess for the district team.' },
-  { key: 'ritika', name: 'Ritika Agarwal', email: demoEmail('ritika.agarwal'), reg: 'BCA/2026/0103', semester: 1, admissionYear: 2026, dob: '2007-07-12', phone: '+91 77109 32864', bio: 'Graphic design hobbyist; first-semester BCA.' },
-  { key: 'zaid', name: 'Mohammed Zaid', email: demoEmail('mohammed.zaid'), reg: 'BCA/2026/0104', semester: 1, admissionYear: 2026, dob: '2007-03-05', phone: '+91 99673 48152', bio: 'Cross-country runner; strongest interest is mathematics.' },
-  { key: 'kavya', name: 'Kavya Srinivasan', email: demoEmail('kavya.srinivasan'), reg: 'BCA/2026/0105', semester: 1, admissionYear: 2026, dob: '2006-12-22', phone: '+91 90218 74536', bio: 'Aspiring UX designer; active quizzer on the inter-college circuit.' },
-];
 
 // ---------------------------------------------------------------------------
 // Programs and subjects

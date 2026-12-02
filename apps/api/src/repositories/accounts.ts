@@ -1,5 +1,5 @@
 // Repository layer: account reads, sessions, own-profile rows.
-// Data access only — business rules live in services (spec.md §15/§22).
+// Data access only — business rules live in services.
 
 import { and, desc, eq, gt, sql } from 'drizzle-orm';
 import { course, faculty, session, student, user } from '@campusos/db';

@@ -19,6 +19,7 @@ export class BuildParityError extends Error {
 const PRODUCTION_SOURCE_DIRS = ['apps/api/src'];
 const IGNORED_SOURCE_SUFFIXES = ['.test.ts', '.test.tsx'];
 const REQUIRED_API_DEPENDENCIES = [
+  '@better-auth/drizzle-adapter',
   '@campusos/db',
   '@hono/zod-validator',
   '@neondatabase/serverless',

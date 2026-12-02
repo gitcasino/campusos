@@ -21,7 +21,7 @@ type AuthVariables = {
   db?: Database;
 };
 
-// Per-route rate limits (spec.md §16: login/password endpoints).
+// Per-route rate limits (login/password endpoints).
 const RATE_WINDOW_MS = 15 * 60 * 1000;
 
 // Factory function to create routes with auth getter
@@ -425,7 +425,7 @@ export function createAuthRoutes(getAuth: (_c: { get: (_key: string) => Auth }) 
   );
 
   // ------------------------------------------------------------------
-  // Own sessions (spec.md §4.3: list/revoke the signed-in user's sessions)
+  // Own sessions (list/revoke the signed-in user's sessions)
   // ------------------------------------------------------------------
 
   // GET /api/v1/auth/my-sessions

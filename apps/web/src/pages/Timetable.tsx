@@ -1,11 +1,11 @@
 // Timetable page — weekly class schedule grid.
-// Students/faculty get a scoped view; admins manage entries (spec 5.6).
+// Students/faculty get a scoped view; admins manage entries.
 
 import { useState } from 'react';
 import { useAuth } from '../hooks/useAuth';
 import { useResource } from '../hooks/useResource';
 import { del, errorMessage, patch, post } from '../api/client';
-import type { Course, Subject, TimetableEntry } from '../api/types';
+import type { Course, Faculty, Subject, TimetableEntry } from '../api/types';
 import {
   ErrorBanner,
   LoadingBar,
@@ -15,7 +15,6 @@ import {
   TableCard,
   type FieldDef,
 } from '../components/ui';
-import type { FacultyMember } from './Offerings';
 
 const weekdays = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
 
@@ -30,7 +29,7 @@ export function TimetablePage() {
 
   const courses = useResource<Course>('/api/v1/academic/courses', { enabled: isAdmin });
   const subjects = useResource<Subject>('/api/v1/academic/subjects', { filters: { isActive: 'true' }, enabled: isAdmin });
-  const faculty = useResource<FacultyMember>('/api/v1/people/faculty', { enabled: isAdmin });
+  const faculty = useResource<Faculty>('/api/v1/people/faculty', { enabled: isAdmin });
 
   // Role scoping is enforced by the API; the student's own cohort timetable
   // arrives pre-filtered without explicit course/semester params.

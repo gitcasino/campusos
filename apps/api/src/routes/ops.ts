@@ -31,7 +31,7 @@ export function createOpsRoutes() {
     const ctx = authCtxFor(c);
     const query = listQueryFromRequest(c);
     const user = c.get('user')!;
-    // Students/faculty see only currently-valid published circulars (spec 5.9).
+    // Students/faculty see only currently-valid published circulars.
     const filter = user.role === 'admin' ? { state: c.req.query('state') as 'draft' | 'published' | 'archived' | undefined } : { currentlyValidPublished: true };
     return c.json(await ops.listCirculars(ctx, query, filter));
   });
@@ -151,7 +151,7 @@ export function createOpsRoutes() {
     return c.json(await ops.reportData(ctx));
   });
 
-  // Global search for the navbar (spec.md §4.2; role-scoped server-side) ------
+  // Global search for the navbar (role-scoped server-side) -------------------
   routes.get('/search', async (c) => {
     const ctx = authCtxFor(c);
     const q = (c.req.query('q') ?? '').trim().slice(0, 100);

@@ -1,4 +1,4 @@
-// Unit tests for the structured JSON logger (spec.md §17/§19).
+// Unit tests for the structured JSON logger.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MockInstance } from 'vitest';

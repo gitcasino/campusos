@@ -1,4 +1,4 @@
-// Dashboard page — live, role-aware metrics from the real API (spec 5.1).
+// Dashboard page — live, role-aware metrics from the real API.
 // Admins see institutional KPIs + recent circulars; faculty see their
 // subject scope; students see their own fees and last published results.
 

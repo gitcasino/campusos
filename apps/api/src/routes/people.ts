@@ -52,7 +52,7 @@ export function createPeopleRoutes() {
   routes.use('*', requireAuth);
 
   // ------------------------------------------------------------------
-  // Own profile (any authenticated role; spec.md §4.3)
+  // Own profile (any authenticated role)
   // ------------------------------------------------------------------
   routes.get('/profile', async (c) => {
     const ctx = authCtxFor(c);

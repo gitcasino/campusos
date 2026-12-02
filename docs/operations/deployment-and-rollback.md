@@ -77,7 +77,9 @@ for a release.
 
 At `2026-11-30T08:05:53Z`, branch `main` at HEAD
 `2bc76f5423d2391f5ad32eae6528b4ee60df9c65` had hosted `checks` and `security`
-check runs completed with `success`. The GitHub commit status context `Vercel`
+check runs completed with `success`. This is historical evidence for that commit;
+later repository changes require fresh checks and deployment evidence. The
+GitHub commit status context `Vercel`
 was also `success` at `2026-11-30T07:41:08Z`, with deployment ID
 `8TFQEjLNpjHdkYAta2cBfGvFnrXG`. No deployment was performed during this
 verification.

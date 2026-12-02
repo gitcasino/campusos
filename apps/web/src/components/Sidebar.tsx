@@ -1,5 +1,5 @@
 // Sidebar — application shell with role-filtered navigation
-// (spec.md sections 3/12: UI adapts to role; the API remains authoritative).
+// The UI adapts to role; the API remains authoritative.
 
 import { NavLink, Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';

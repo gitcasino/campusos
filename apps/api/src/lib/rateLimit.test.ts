@@ -1,4 +1,4 @@
-// Unit tests for the per-IP fixed-window rate limiter (spec.md §16).
+// Unit tests for the per-IP fixed-window rate limiter.
 // Exercised through real Hono requests; time is controlled deterministically
 // with Date-only fake timers so no test depends on wall-clock elapsed time.
 

@@ -1,5 +1,5 @@
 // Service layer: student and faculty profiles, own profile.
-// Business rules + authorization + audit chronology (spec.md 5.2/5.3/§3).
+// Business rules + authorization + audit chronology.
 
 import { sql, type SQL } from 'drizzle-orm';
 import { student, faculty, user, type Student, type Faculty } from '@campusos/db';
@@ -11,8 +11,6 @@ import { type ListQuery } from '../lib/pagination';
 import { business, notFound } from '../lib/errors';
 import type { AuthCtx } from '../lib/auth-context';
 
-// The authentication context is shared by every domain service; it is
-// re-exported here for the modules that already import it from here.
 export type { AuthCtx } from '../lib/auth-context';
 
 // Students -------------------------------------------------------------------
@@ -121,7 +119,7 @@ export async function getFaculty(ctx: AuthCtx, id: string): Promise<Faculty> {
   return row;
 }
 
-// Own profile (spec.md §4.3: profile update API + Settings persistence) --------
+// Own profile ------------------------------------------------------------------
 
 export interface ProfilePatchInput {
   firstName?: string;

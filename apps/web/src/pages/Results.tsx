@@ -1,5 +1,5 @@
 // Results page — faculty/admin manage draft results then publish; students
-// see only their own published results (spec 5.8 + 14.1).
+// see only their own published results.
 
 import { useState } from 'react';
 import { useAuth } from '../hooks/useAuth';

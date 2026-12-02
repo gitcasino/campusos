@@ -1,4 +1,4 @@
-// Shared request-validation primitives (spec.md §6.2).
+// Shared request-validation primitives.
 //
 // The route modules and the service layer enforce the same domain rules —
 // identifier shape, semester bounds, name/email/phone limits. When both
@@ -19,10 +19,10 @@ export const uuidSchema = z.string().uuid('Invalid id');
  */
 export const uuidReferenceSchema = z.string().uuid();
 
-/** Publication state of learning content (spec.md §5.8/§5.9). */
+/** Publication state of learning content. */
 export const publicationStateSchema = z.enum(['draft', 'published', 'archived']);
 
-/** Weekday of a timetable entry (spec.md §5.5). */
+/** Weekday of a timetable entry. */
 export const weekdaySchema = z.enum([
   'monday',
   'tuesday',

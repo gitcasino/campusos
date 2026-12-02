@@ -1,5 +1,5 @@
 // Exams page — exam schedule with draft → publish → archive lifecycle
-// (spec 5.6). Students only ever see published entries for their cohort.
+// Students only ever see published entries for their cohort.
 
 import { useState } from 'react';
 import { useAuth } from '../hooks/useAuth';

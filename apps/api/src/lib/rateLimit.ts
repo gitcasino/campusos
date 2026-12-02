@@ -1,4 +1,4 @@
-// Per-IP fixed-window rate limiting for sensitive endpoints (spec.md §16).
+// Per-IP fixed-window rate limiting for sensitive endpoints.
 // Non-production uses an isolate-local counter for fast tests/local work;
 // production uses the existing shared Postgres database so every serverless
 // instance sees the same bucket. Missing client identity or a failing store

@@ -1,5 +1,5 @@
 // Assistant page — the conversational, authorized, DB-grounded AI companion
-// (spec.md section 7). Sends bounded conversation history for contextual
+// Sends bounded conversation history for contextual
 // follow-ups, persists turns across navigation (sessionStorage, per account),
 // renders tool rows as structured tables, maps error codes to friendly copy —
 // raw server traces are never shown — and renders answers with a small

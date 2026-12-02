@@ -1,5 +1,5 @@
 // Notes page — faculty-authored study material with draft → publish
-// lifecycle (spec 5.10). Students see only published notes for their scope.
+// lifecycle. Students see only published notes for their scope.
 
 import { useState } from 'react';
 import { useAuth } from '../hooks/useAuth';

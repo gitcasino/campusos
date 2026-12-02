@@ -1,4 +1,4 @@
-// Faculty page — admin-managed directory of teaching staff (spec 5.3).
+// Faculty page — admin-managed directory of teaching staff.
 
 import { useState } from 'react';
 import { useAuth } from '../hooks/useAuth';

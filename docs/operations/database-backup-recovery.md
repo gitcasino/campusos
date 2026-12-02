@@ -37,7 +37,8 @@ Secrets must be supplied through the deployment provider or a secret manager. Co
 
 ## Verified repository facts
 
-These facts were verified by inspecting the repository at branch `main`, HEAD `dd324fe`, with DB-01 and DB-02 changes preserved in the working tree.
+These facts were verified by inspecting the repository. They describe repository
+behavior only and do not assert any provider-side backup state.
 
 - Production database provider is PostgreSQL on Neon (`README.md`, `spec.md`).
 - Runtime API connects with the Neon serverless driver through `DATABASE_URL` (`apps/api/src/db/client.ts`, `apps/api/src/index.ts`, `spec.md`).
@@ -48,7 +49,7 @@ These facts were verified by inspecting the repository at branch `main`, HEAD `d
 - CI provisions an ephemeral local PostgreSQL service for typecheck/lint/tests/integration tests and performs a secret scan; it does not back up or restore any production database (`.github/workflows/ci.yml`).
 - README/spec document liveness (`/health`), database readiness (`/health/db`), and token-protected diagnostics (`/health/db/details`). Detailed diagnostics are disabled when the token is unset (`README.md`, `spec.md`, `apps/api/src/index.ts`).
 - The schema declares 20 base tables in `public`: `user`, `session`, `account`, `verification`, `course`, `subject`, `student`, `faculty`, `subject_offering`, `faculty_subject`, `timetable_entry`, `exam_entry`, `result`, `circular`, `note`, `assignment`, `submission`, `fee_record`, `audit_event`, `rate_limit_counter` (`db/schema/index.ts`, `spec.md`).
-- `pnpm db:seed` refuses all seeding when `APP_ENV`, `NODE_ENV`, or `VERCEL_ENV` is `production`; its reset mode truncates only seeded academic tables (`db/scripts/seed.ts`, `README.md`).
+- `pnpm db:seed` refuses all seeding when `APP_ENV`, `NODE_ENV`, or `VERCEL_ENV` is `production`; its reset mode truncates seeded academic tables and development audit events only (`db/scripts/seed.ts`, `README.md`).
 - No repository documentation or automation was found for backup schedules, PITR, retention, restore, RTO, RPO, recovery ownership, migration-failure recovery, destructive-operation recovery, or backup independence.
 - No secret values were read or recorded during this workstream.
 

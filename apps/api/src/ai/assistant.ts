@@ -28,37 +28,22 @@ import {
 } from '@campusos/db';
 import type { Database } from '../db/client';
 import { AI_PROVIDER_TIMEOUT_MS, AiProviderTimeoutError } from '../lib/timeouts';
-import { facultyIdForUser, studentIdForUser } from '../lib/scope';
+import {
+  facultyIdForUser,
+  studentCohortForUser as resolveStudentCohortForUser,
+  studentIdForUser,
+  type StudentCohort,
+} from '../lib/scope';
 import { subjectIdsForFaculty } from '../repositories/academic';
 import { listPublishedCircularFeeds } from '../repositories/ops';
 import { logWarn } from '../lib/log';
 
 export type Role = 'admin' | 'faculty' | 'student';
 
-interface StudentCohort {
-  programId: string;
-  currentSemester: number;
-}
-
 /** Authoritative cohort for the authenticated student; null means fail closed. */
 async function studentCohortForUser(db: Database, userId: string): Promise<StudentCohort | null> {
   const studentId = await studentIdForUser(db, userId);
-  if (!studentId) return null;
-  const rows = await db
-    .select({ programId: student.programId, currentSemester: student.currentSemester })
-    .from(student)
-    .where(eq(student.id, studentId))
-    .limit(1);
-  const row = rows[0];
-  if (
-    !row?.programId ||
-    row.currentSemester === null ||
-    !Number.isInteger(row.currentSemester) ||
-    row.currentSemester < 1
-  ) {
-    return null;
-  }
-  return { programId: row.programId, currentSemester: row.currentSemester };
+  return studentId ? resolveStudentCohortForUser(db, userId) : null;
 }
 
 /** Subjects the authenticated faculty member may teach; empty means fail closed. */

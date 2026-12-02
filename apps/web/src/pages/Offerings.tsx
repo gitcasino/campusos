@@ -5,7 +5,7 @@ import { useState } from 'react';
 import { useAuth } from '../hooks/useAuth';
 import { useResource } from '../hooks/useResource';
 import { del, errorMessage, post } from '../api/client';
-import type { Course, FacultySubject, Subject, SubjectOffering } from '../api/types';
+import type { Course, Faculty, FacultySubject, Subject, SubjectOffering } from '../api/types';
 import { ErrorBanner, LoadingBar, Modal, PageHeader, RecordForm, TableCard, type FieldDef } from '../components/ui';
 type OfferingsTab = 'offerings' | 'assignments';
 
@@ -19,7 +19,7 @@ export function OfferingsPage({ tab }: { tab: OfferingsTab }) {
 
   const courses = useResource<Course>('/api/v1/academic/courses');
   const subjects = useResource<Subject>('/api/v1/academic/subjects');
-  const faculty = useResource<FacultyMember>('/api/v1/people/faculty');
+  const faculty = useResource<Faculty>('/api/v1/people/faculty');
 
   const isOfferings = tab === 'offerings';
   const list = useResource<SubjectOffering | FacultySubject>(
@@ -152,11 +152,4 @@ export function OfferingsPage({ tab }: { tab: OfferingsTab }) {
       </Modal>
     </div>
   );
-}
-
-export interface FacultyMember {
-  id: string;
-  staffId: string;
-  firstName: string;
-  lastName: string;
 }

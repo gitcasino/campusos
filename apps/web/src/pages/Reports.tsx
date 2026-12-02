@@ -1,12 +1,12 @@
 // Reports page — admin analytics aggregations
-// (spec.md sections 5.1 metrics + §20/§30 data).
+// Institutional aggregates come from the reporting API.
 
 import { useEndpoint } from '../hooks/useResource';
 import type { ReportAggregates } from '../api/types';
 import { ErrorBanner, LoadingBar, PageHeader, TableCard } from '../components/ui';
 
 export function ReportsPage() {
-  const { data, loading: reportsLoading, error: reportsError, refresh: reportsRefresh } = useEndpoint<ReportAggregates>('/api/v1/ops/dashboard/reports');
+  const { data, loading: reportsLoading, error: reportsError, dismissError } = useEndpoint<ReportAggregates>('/api/v1/ops/dashboard/reports');
 
   const feeTotals = data?.feeTotals ?? [];
   const totals = feeTotals.reduce(
@@ -19,7 +19,7 @@ export function ReportsPage() {
       <PageHeader title="Reports" subtitle="Aggregated, live institutional data — students per program, fee ledger totals, published results." />
 
       <LoadingBar show={reportsLoading} />
-      {reportsError ? <ErrorBanner message={reportsError} onDismiss={reportsRefresh} /> : null}
+      {reportsError ? <ErrorBanner message={reportsError} onDismiss={dismissError} /> : null}
 
       <div className="stats-grid">
         <div className="surface-card stat-card">

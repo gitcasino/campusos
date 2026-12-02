@@ -1,4 +1,4 @@
-// Centralized grade calculation (spec.md §5.8 / §7.8): letter grades are
+// Centralized grade calculation: letter grades are
 // derived in exactly one place so result entry and any future caller never
 // disagree. Scale matches the seeded records (92%→A, 84%→B, 72%→C).
 

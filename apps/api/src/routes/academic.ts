@@ -180,7 +180,7 @@ export function createScheduleRoutes() {
       weekday: (c.req.query('weekday') as 'monday' | 'tuesday' | 'wednesday' | 'thursday' | 'friday' | 'saturday' | 'sunday') || undefined,
     };
 
-    // Role scoping (spec 5.6: role-appropriate visibility).
+    // Role scoping is enforced server-side.
     if (user.role === 'student') {
       const cohort = await scopeLib.studentCohortForUser(ctx.db, user.id);
       if (!cohort) {

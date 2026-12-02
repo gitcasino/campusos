@@ -1856,15 +1856,13 @@ select {
   text-align: center;
 }
 
-.login-footer a,
-.auth-inline-link {
+.login-footer a {
   color: var(--burgundy);
   font-weight: 600;
   text-decoration: none;
 }
 
-.login-footer a:hover,
-.auth-inline-link:hover {
+.login-footer a:hover {
   text-decoration: underline;
 }
 

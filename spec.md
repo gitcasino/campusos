@@ -3,7 +3,7 @@
 **Document status:** Current implementation contract
 **Product:** CampusOS
 **Repository:** `gitcasino/campusos`
-**Last synchronized:** 2026-11-15
+**Last synchronized:** 2026-11-30
 **License:** Proprietary / All Rights Reserved
 
 ## 1. Purpose
@@ -334,6 +334,7 @@ The REST API is versioned under `/api/v1`.
 | Group | Responsibilities |
 |---|---|
 | `/api/v1/auth` | login, logout, current user, password change, own sessions, admin session management |
+| `/api/v1/internal` | authenticated cron cleanup for expired rate-limit counters |
 | `/api/v1/people` | own profile, students, students/me, faculty |
 | `/api/v1/academic` | courses, subjects, subject offerings, faculty subjects |
 | `/api/v1/schedule` | timetable and exams |
@@ -402,33 +403,37 @@ Migrations are version-controlled:
 0000_opposite_nebula.sql
 0001_cooing_shockwave.sql
 0002_breezy_the_enforcers.sql
+0003_illegal_morbius.sql
 ```
 
 `0001` adds profile/account fields (`bio`, `phone`, `disabled_at`). `0002` adds
-the shared rate-limit counter infrastructure. Applied migrations are never
-edited; schema changes generate new migrations through
-`pnpm db:generate`.
+the shared rate-limit counter infrastructure. `0003` adds the `btree_gist`
+extension, uniqueness for result and fee business keys, and database-enforced
+non-overlap constraints for faculty, room, cohort timetables, and published
+exams. Applied migrations are never edited; schema changes generate new
+migrations through `pnpm db:generate`.
 
 ### 7.3 Development seed
 
 `pnpm db:seed` creates a deterministic, internally consistent academic
 development dataset: programs and subjects, offerings, faculty assignments,
 timetable entries, exams, results, notes, assignments, submissions, fees,
-circulars, and audit events. User, credential, and student/faculty profile rows
-must be provisioned manually before seeding; academic rows reference their
-deterministic IDs.
+circulars, and development audit events. User, credential, and student/faculty
+profile rows must be provisioned manually before seeding; academic rows
+reference their deterministic IDs.
 
 - The seed never creates accounts, credentials, sessions, or profiles.
 - Re-running the seed is safe and idempotent.
-- `SEED_RESET=1 pnpm db:seed` truncates seeded academic tables only; identity,
-  credential, and profile tables are never truncated.
-- Seeding is refused when `APP_ENV` or `NODE_ENV` is `production`.
+- `SEED_RESET=1 pnpm db:seed` truncates seeded academic tables and development
+  audit events only; identity, credential, and profile tables are never
+  truncated.
+- Seeding is refused when `APP_ENV`, `NODE_ENV`, or `VERCEL_ENV` is `production`.
 - Seed data is never required in production and is never presented as real
   institutional data.
 
 ## 8. Frontend
 
-Frontend stack: React 18, TypeScript, Vite, and React Router.
+Frontend stack: React 19, TypeScript, Vite, and React Router.
 
 ### 8.1 Architecture
 
@@ -586,7 +591,8 @@ images. It does not permit `unsafe-eval` or wildcard sources.
 - Requests carry a correlation/request ID.
 - Audit events cover privileged and security-sensitive mutations.
 - Health probes expose only status; detailed diagnostics are token-protected.
-- Normal CRUD requests should complete within about one second under low load.
+- The performance target for normal CRUD requests is about one second under low
+  load; this is a target, not a measured production guarantee.
 - Queries select only required columns and list endpoints paginate.
 - AI latency may be higher but never blocks the rest of the application.
 - Core functionality must not depend on OpenRouter.
@@ -594,13 +600,17 @@ images. It does not permit `unsafe-eval` or wildcard sources.
 ## 13. Testing and quality
 
 - TypeScript is strict.
-- API and web workspaces use Vitest.
+- API and web workspaces use Vitest; the E2E workspace uses Playwright with
+  Chromium.
 - Test coverage includes signup rejection, existing-account login, middleware,
   validation, pagination, security configuration, route
   authorization, services, repositories, scheduling conflicts, learning rules,
-  audit logging, rate limiting, AI tools, cron cleanup, and frontend
-  smoke/security tests.
-- Required gates: typecheck, lint, tests, and production build.
+  audit logging, rate limiting, AI tools, cron cleanup, frontend
+  smoke/security tests, PostgreSQL integration behavior, migration validation,
+  deployment build parity, and disposable browser E2E flows.
+- Required gates: typecheck, lint, tests, PostgreSQL integration tests,
+  disposable migration validation, Worker and frontend builds, deployment build
+  parity, and browser E2E.
 - CI runs those gates plus a production dependency audit and a Gitleaks history
   scan on pushes to `main` and pull requests.
 - Routes, services, repositories, and frontend API types remain separated by

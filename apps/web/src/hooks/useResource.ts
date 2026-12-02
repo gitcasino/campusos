@@ -108,6 +108,7 @@ export function useEndpoint<T>(path: string, options: { enabled?: boolean } = {}
   error: string | null;
   errorCode: string | null;
   refresh: () => void;
+  dismissError: () => void;
 } {
   const enabled = options.enabled !== false;
   const [data, setData] = useState<T | undefined>(undefined);
@@ -117,6 +118,10 @@ export function useEndpoint<T>(path: string, options: { enabled?: boolean } = {}
   const [tick, setTick] = useState(0);
 
   const refresh = useCallback(() => setTick((t) => t + 1), []);
+  const dismissError = useCallback(() => {
+    setError(null);
+    setErrorCode(null);
+  }, []);
 
   useEffect(() => {
     if (!enabled) return;
@@ -150,5 +155,5 @@ export function useEndpoint<T>(path: string, options: { enabled?: boolean } = {}
     };
   }, [path, enabled, tick]);
 
-  return { data, loading, error, errorCode, refresh };
+  return { data, loading, error, errorCode, refresh, dismissError };
 }

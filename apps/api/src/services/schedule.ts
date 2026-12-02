@@ -42,7 +42,7 @@ function validateTimetableInput(input: TimetableInput) {
   }
 }
 
-/** Subject is offered for the given program/semester (spec 5.6 validation). */
+/** Subject is offered for the given program/semester. */
 async function assertSubjectOffered(db: Database, courseId: string, subjectId: string, semester: number) {
   const offerings = await academicRepo.listOfferings(db, { page: 1, pageSize: 1, q: undefined }, { courseId, subjectId, semester });
   if (offerings.total === 0) {
@@ -275,7 +275,7 @@ export async function updateExamEntry(ctx: AuthCtx, id: string, patch: Partial<E
   return updated;
 }
 
-/** Publish/unpublish an exam entry (spec 5.7). */
+/** Publish/unpublish an exam entry. */
 export async function publishExamEntry(ctx: AuthCtx, id: string, state: 'draft' | 'published' | 'archived'): Promise<ExamEntry> {
   const existing = await scheduleRepo.getExamEntryById(ctx.db, id);
   if (!existing) throw notFound('Exam entry');

@@ -1,5 +1,5 @@
 // Audit page — admin-only operational trail (no ordinary user may view
-// audit data, spec.md sections 14.1/5.13.2).
+// audit data.
 
 import { useResource } from '../hooks/useResource';
 import type { AuditEvent } from '../api/types';

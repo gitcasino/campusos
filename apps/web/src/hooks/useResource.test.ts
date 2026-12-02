@@ -86,6 +86,33 @@ describe('useResource error handling', () => {
     });
   });
 
+  it('dismissError clears useEndpoint errors without refetching', async () => {
+    getMock.mockRejectedValueOnce(new ApiError(500, 'HTTP_500', 'Server error'));
+
+    let state: ReturnType<typeof useEndpoint<{ value: string }>> | undefined;
+    let dismissError: (() => void) | undefined;
+    function EndpointProbe() {
+      const endpointState = useEndpoint<{ value: string }>('/api/v1/test');
+      state = endpointState;
+      dismissError = endpointState.dismissError;
+      return null;
+    }
+
+    const { root } = await renderAndFlush(createElement(EndpointProbe));
+    expect(state?.error).toBe('Server error');
+    expect(state?.errorCode).toBe('HTTP_500');
+
+    await act(async () => {
+      dismissError?.();
+    });
+    expect(state?.error).toBeNull();
+    expect(state?.errorCode).toBeNull();
+    expect(getMock).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
   it('resets error state before retry and clears it after success', async () => {
     let resolveRequest: (value: { value: string }) => void;
     getMock.mockRejectedValueOnce(new ApiError(500, 'HTTP_500', 'Server error'));

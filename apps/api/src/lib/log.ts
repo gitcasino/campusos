@@ -1,4 +1,4 @@
-// Structured JSON server-side logging (spec.md §17/§19).
+// Structured JSON server-side logging.
 // One JSON object per line with timestamp, level, event and safe fields.
 // Never pass passwords, session cookies or API keys here.
 

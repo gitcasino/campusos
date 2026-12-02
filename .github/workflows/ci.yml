@@ -1,4 +1,4 @@
-# Required quality gates (spec.md §4.3/§20): typecheck, lint, test, build.
+# Required quality gates (spec.md §13): typecheck, lint, test, build.
 # Runs the same pnpm commands developers run locally.
 name: CI
 

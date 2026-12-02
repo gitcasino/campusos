@@ -13,7 +13,7 @@ import { type ListQuery } from '../lib/pagination';
 import { business, notFound } from '../lib/errors';
 import type { AuthCtx } from '../lib/auth-context';
 
-// Circulars (spec 5.9) --------------------------------------------------------
+// Circulars -------------------------------------------------------------------
 
 export interface CircularInput {
   title: string;
@@ -101,7 +101,7 @@ export async function listCirculars(ctx: AuthCtx, query: ListQuery, filter: opsR
   return { data: rows, total, page: query.page, pageSize: query.pageSize };
 }
 
-// Fees (ledger, spec 5.13) ----------------------------------------------------
+// Fees (ledger) ---------------------------------------------------------------
 
 export interface FeeInput {
   studentId: string;
@@ -343,7 +343,7 @@ export async function reportData(ctx: AuthCtx) {
   return opsRepo.reportAggregates(ctx.db);
 }
 
-// Global navbar search (spec.md §4.2: search box wired to the API) ------------
+// Global navbar search --------------------------------------------------------
 
 export interface SearchRow {
   type: 'student' | 'faculty' | 'program' | 'subject' | 'assignment' | 'note' | 'circular';
