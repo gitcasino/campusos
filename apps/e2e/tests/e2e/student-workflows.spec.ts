@@ -54,5 +54,5 @@ test('student workflows render live records and accept an assignment submission'
     .toBe(submissionContent);
 
   await openNav(page, 'Submissions');
-  await expect(tableRow(page, 'submitted')).toBeVisible();
+  await expect(page.locator('tbody').getByRole('row').filter({ hasText: 'submitted' })).toBeVisible();
 });

@@ -64,9 +64,10 @@ test('faculty publishes an assignment, student submits, and faculty grades it', 
     await expect(tableRow(faculty.page, runtime.identities.student.name).getByText('returned')).toBeVisible();
 
     await openNav(student.page, 'Submissions');
-    await expect(tableRow(student.page, 'Clear browser E2E feedback')).toBeVisible();
-    await expect(tableRow(student.page, '42')).toBeVisible();
-    await expect(tableRow(student.page, 'returned')).toBeVisible();
+    const gradedRow = tableRow(student.page, 'Clear browser E2E feedback');
+    await expect(gradedRow).toBeVisible();
+    await expect(gradedRow.getByRole('cell', { name: '42.00', exact: true })).toBeVisible();
+    await expect(gradedRow.getByText('returned')).toBeVisible();
   } finally {
     await faculty.context.close();
     await student.context.close();
